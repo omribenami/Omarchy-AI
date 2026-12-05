@@ -2,6 +2,7 @@
 
 import json
 import tempfile
+import time
 import unittest
 import urllib.request
 import uuid
@@ -204,6 +205,12 @@ class FakeMyApiTest(unittest.TestCase):
         self.assertEqual(
             self.client.request("GET", "/services")["data"][0]["id"], "notion"
         )
+
+    def test_closes_without_waiting_out_a_poll_interval(self):
+        fake = FakeMyApi()
+        started = time.monotonic()
+        fake.close()
+        self.assertLess(time.monotonic() - started, 0.25)
 
 
 if __name__ == "__main__":
