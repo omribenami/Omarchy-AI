@@ -44,16 +44,29 @@ class PhonePresenceTests(unittest.TestCase):
     def test_idle_is_allowed_again_when_the_phone_goes_quiet(self):
         presence._last_seen = presence.time.monotonic()
         presence._update()
-        presence._last_seen -= presence.CONNECTED_SECONDS + 1
+        presence._last_seen -= presence.RELEASE_SECONDS + 1
         presence._update()
         self.assertEqual(self.calls[-1], "allow-idle")
         self.assertFalse(presence._OWNED.exists())
+
+    def test_a_short_gap_in_polling_keeps_the_hold(self):
+        """2026-12: two in three releases were followed by the phone coming back within a minute."""
+        presence._last_seen = presence.time.monotonic()
+        presence._update()
+        presence._last_seen -= presence.CONNECTED_SECONDS + 1
+        presence._update()
+        self.assertFalse(presence.connected())
+        presence._last_seen = presence.time.monotonic()
+        presence._update()
+        self.assertEqual(self.calls, ["status", "stay-awake"])
+        self.assertTrue(presence._OWNED.exists())
+        self.dpms.assert_called_once()
 
     def test_the_users_own_stay_awake_is_left_alone(self):
         self.user_stay_awake = True
         presence._last_seen = presence.time.monotonic()
         presence._update()
-        presence._last_seen -= presence.CONNECTED_SECONDS + 1
+        presence._last_seen -= presence.RELEASE_SECONDS + 1
         presence._update()
         self.assertEqual(self.calls, ["status"])
 
