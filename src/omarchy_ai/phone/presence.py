@@ -11,6 +11,9 @@ we turned Stay Awake on: a Stay Awake the user set themselves is left alone.
 
 "Connected" = a paired request within CONNECTED_SECONDS. The open phone
 page polls /api/audio/status every 2s; a locked phone or closed tab stops.
+A hold is released only after RELEASE_SECONDS of quiet: in a week of logs
+(2026-12) two in three releases were followed by the phone polling again
+within a minute, and each one toggled Stay Awake and forced the panel on.
 """
 from __future__ import annotations
 
@@ -25,6 +28,7 @@ from ..execution.desktop_env import desktop_env
 log = logging.getLogger(__name__)
 
 CONNECTED_SECONDS = 20.0
+RELEASE_SECONDS = 90.0
 CHECK_SECONDS = 5.0
 # Present while *we* hold Stay Awake: survives a daemon restart or crash, so
 # the next start can release it instead of leaving the machine awake forever.
@@ -46,9 +50,9 @@ def seen() -> None:
         threading.Thread(target=_update, daemon=True, name="phone-presence-now").start()
 
 
-def connected() -> bool:
+def connected(within: float = CONNECTED_SECONDS) -> bool:
     with _lock:
-        return bool(_last_seen) and time.monotonic() - _last_seen < CONNECTED_SECONDS
+        return bool(_last_seen) and time.monotonic() - _last_seen < within
 
 
 def _run(*argv: str) -> subprocess.CompletedProcess | None:
@@ -95,6 +99,8 @@ def _update() -> None:
         if now and not _holding:
             _hold()
         elif not now and (_holding or _OWNED.exists()):
+            if _holding and connected(RELEASE_SECONDS):
+                return  # a short gap in the phone's polling: keep holding
             _release()
         _holding = now
 
