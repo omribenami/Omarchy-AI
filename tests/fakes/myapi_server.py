@@ -137,8 +137,14 @@ class FakeMyApi:
 
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self._server.daemon_threads = True
+        # shutdown() waits for serve_forever's next poll; the default half
+        # second made every fake cost 0.5 s to close (35 s over the injection
+        # evals, which open one per fixture).
         self._thread = threading.Thread(
-            target=self._server.serve_forever, name="fake-myapi", daemon=True
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.02},
+            name="fake-myapi",
+            daemon=True,
         )
         self._thread.start()
 
