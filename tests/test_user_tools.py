@@ -1,4 +1,5 @@
 import json
+import time
 import stat
 import unittest
 from pathlib import Path
@@ -81,6 +82,46 @@ class UserToolTests(unittest.TestCase):
             self.assertEqual(user_tools.context_texts(), {"wifi_health": "Lights: Hall light.hall"})
         user_tools._context.clear()
 
+    def test_a_failed_action_names_what_the_tool_can_act_on(self):
+        # Journal to 2026-11-24: 32 smart-home calls failed with the tool's own parser
+        # ("not aware of any area called ..."); she rephrased instead of calling the exact id.
+        self.contextual()
+        (self.src / "run").write_text(
+            "#!/bin/sh\nread args\ncase \"$args\" in *call*) echo 'Sorry, I could not understand that'; exit 1;; "
+            "*) echo 'Lights: Hall light.hall'; exit 1;; esac\n")
+        self.assertTrue(user_tools.propose(self.src)[0])
+        self.assertTrue(user_tools.install("wifi_health")[0])
+        user_tools._context.clear()
+        failed = actions.run_action("wifi_health", {"operation": "call"})
+        self.assertFalse(failed.ok)
+        self.assertNotIn("live context", failed.message)            # nothing kept yet: never fetched here
+        user_tools._context["wifi_health"] = (__import__("time").monotonic(), "Lights: Hall light.hall")
+        self.addCleanup(user_tools._context.clear)
+        failed = actions.run_action("wifi_health", {"operation": "call"})
+        self.assertFalse(failed.ok)
+        self.assertIn("could not understand", failed.message)
+        self.assertIn("live context", failed.message)
+        self.assertIn("light.hall", failed.message)
+        # A failed lookup is not an action: no context added.
+        self.assertNotIn("live context", actions.run_action("wifi_health", {"operation": "devices"}).message)
+
+    def test_the_argument_filler_sees_the_tool_s_live_context(self):
+        self.contextual()
+        self.assertTrue(user_tools.propose(self.src)[0])
+        self.assertTrue(user_tools.install("wifi_health")[0])
+        user_tools._context["wifi_health"] = (__import__("time").monotonic(), "Lights: Hall light.hall")
+        self.addCleanup(user_tools._context.clear)
+        sent = []
+        tool = catalog.catalog()["wifi_health"]
+        catalog.fill_args(tool, "turn on the hall light", "", lambda system, user: sent.append((system, user)) or {})
+        self.assertEqual(sent[0][1]["tool_context"], "Lights: Hall light.hall")
+        self.assertIn("`tool_context`", sent[0][0])
+        # A tool without a context: none sent.
+        sent.clear()
+        catalog.fill_args({"name": "volume_up", "description": ""}, "louder", "",
+                          lambda system, user: sent.append((system, user)) or {})
+        self.assertNotIn("tool_context", sent[0][1])
+
     def test_a_context_call_that_changes_something_is_refused(self):
         self.contextual(operation="call")
         ok, message = user_tools.propose(self.src)
@@ -99,6 +140,15 @@ class UserToolTests(unittest.TestCase):
         self.assertIn("'look' is not one of: describe_camera, status", result.message)
         self.assertNotIn("errors=0", result.message)                 # the tool itself never ran
         self.assertTrue(actions.run_action("wifi_health", {"operation": "status"}).ok)
+
+    def test_an_optional_choice_with_auto_takes_auto_instead_of_refusing(self):
+        make_tool(self.src)
+        spec = json.loads((self.src / "tool.json").read_text())
+        spec["parameters"]["properties"]["kind"] = {"type": "string", "enum": ["auto", "track", "album"]}
+        (self.src / "tool.json").write_text(json.dumps(spec))
+        self.assertTrue(user_tools.propose(self.src)[0])
+        self.assertTrue(user_tools.install("wifi_health")[0])
+        self.assertTrue(actions.run_action("wifi_health", {"kind": "music"}).ok)
 
     def test_arguments_under_another_name_reach_the_declared_key_and_a_miss_says_which_key(self):
         make_tool(self.src)
@@ -354,3 +404,74 @@ class PhoneInstallApprovalTests(unittest.TestCase):
         self.assertTrue(user_tools.decide_install(rid, True, "approved with a fingerprint on the phone"))
         self.assertFalse(user_tools.decide_install(rid, False, "again"))
         self.assertFalse(user_tools.decide_install("nope", True, "x"))
+
+
+class ReconcileTests(UserToolTests.__base__):
+    """2026-11-24: an approved tool edited in place dropped out of her tools
+    with only a log line, and a proposal nobody ran `install` on waited for
+    days. The heartbeat (user_tools.reconcile) keeps both in front of the user."""
+
+    def setUp(self):
+        self.temp = TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        root = Path(self.temp.name)
+        tools = root / "config" / "tools"
+        tools.mkdir(parents=True)
+        for attr, value in (("TOOLS_DIR", tools), ("PROPOSED_DIR", tools / "_proposed"),
+                            ("LEDGER", tools / "approvals.json"),
+                            ("INSTALL_REQUESTS", root / "state" / "requests.json"),
+                            ("DECLINED", root / "state" / "declined.json")):
+            p = patch.object(user_tools, attr, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.src = root / "work" / "wifi_health"
+
+    def waiting(self):
+        return [r for r in user_tools.pending_install_requests() if r["name"] == "wifi_health"]
+
+    def answer(self, approve):
+        (request,) = self.waiting()
+        self.assertTrue(user_tools.decide_install(request["id"], approve, "on the phone"))
+
+    def test_a_proposal_nobody_installed_is_asked_and_installed_on_yes(self):
+        make_tool(self.src)
+        self.assertTrue(user_tools.propose(self.src)[0])
+        user_tools.reconcile()
+        user_tools.reconcile()  # asked once, not again while it waits
+        self.assertEqual(len(self.waiting()), 1)
+        # still waiting long after a CLI install would have given up
+        later = time.time() + user_tools.APPROVAL_SECONDS * 3
+        with patch.object(user_tools.time, "time", return_value=later):
+            self.assertEqual(len(self.waiting()), 1)
+        self.assertFalse(user_tools.exists("wifi_health"))
+        self.answer(True)
+        user_tools.reconcile()
+        self.assertTrue(user_tools.exists("wifi_health"))
+        self.assertEqual(self.waiting(), [])
+
+    def test_an_edited_approved_tool_is_staged_and_asked_again(self):
+        make_tool(self.src)
+        user_tools.propose(self.src)
+        user_tools.install("wifi_health")
+        (user_tools.TOOLS_DIR / "wifi_health" / "run").write_text("#!/bin/sh\nread args\necho edited\n")
+        self.assertFalse(user_tools.exists("wifi_health"))  # unapproved change: not offered
+        user_tools.reconcile()
+        (request,) = self.waiting()
+        self.assertIn("updates the approved tool", request["summary"])
+        self.answer(True)
+        user_tools.reconcile()
+        self.assertTrue(user_tools.exists("wifi_health"))
+        self.assertIn("edited", actions.run_action("wifi_health", {}).message)
+
+    def test_a_decline_is_remembered_for_that_version_only(self):
+        make_tool(self.src)
+        user_tools.propose(self.src)
+        user_tools.reconcile()
+        self.answer(False)
+        user_tools.reconcile()
+        user_tools.reconcile()
+        self.assertEqual(self.waiting(), [])
+        self.assertFalse(user_tools.exists("wifi_health"))
+        (user_tools.PROPOSED_DIR / "wifi_health" / "run").write_text("#!/bin/sh\nread args\necho v2\n")
+        user_tools.reconcile()
+        self.assertEqual(len(self.waiting()), 1)  # a new version is asked again

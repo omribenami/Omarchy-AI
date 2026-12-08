@@ -12,6 +12,7 @@ All vendor-specific knowledge (flags, output format, auth check) lives in
 the two small subclasses below. Adding another agent CLI (aider,
 gemini-cli, ...) means one more subclass and one registry line.
 """
+
 from __future__ import annotations
 
 import json
@@ -28,16 +29,35 @@ from ...core.skills import COMMANDS_MARKER, reported_commands
 from .. import discovery
 from ..glossary import PROJECT_TERMS
 from ..permissions import coding_agent_risk
-from .base import (DIAGNOSE, DONE, FAILED, IMPLEMENT, NEEDS_APPROVAL, REVIEW, TEST, WORK, Assignment, Executor, Report,
-                   WorkContext)
+from .base import (
+    DIAGNOSE,
+    DONE,
+    FAILED,
+    IMPLEMENT,
+    NEEDS_APPROVAL,
+    REVIEW,
+    TEST,
+    WORK,
+    Assignment,
+    Executor,
+    Report,
+    WorkContext,
+)
+from .reporting import MARKER, REPORT_RULES, parse_report
 
 log = logging.getLogger(__name__)
 _DETECT_TTL = 600
 # Subscription usage limits (Codex "You've hit your usage limit", Claude Code
 # "usage limit reached|<epoch>" / "5-hour limit reached ∙ resets 3pm").
-_LIMIT = re.compile(r"(?i)usage limit|limit reached|hit your (?:usage )?limit|rate[ _-]?limit|quota exceeded|"
-                    r"too many requests|\b429\b")
+_LIMIT = re.compile(
+    r"(?i)usage limit|limit reached|hit your (?:usage )?limit|rate[ _-]?limit|quota exceeded|"
+    r"too many requests|\b429\b"
+)
 _EXHAUSTED: dict[str, float] = {}
+_AUTH_FAILURE = re.compile(
+    r"oauth|not logged in|authentication failed|invalid.*token|refresh.*token", re.I
+)
+_UNAVAILABLE: dict[str, float] = {}
 HEALTH_KIND = "coding_agent"
 
 
@@ -54,20 +74,32 @@ def exhausted_until(name: str, text: str) -> float:
     now = time.time()
     until = now + 3600
     epoch = re.search(r"limit reached\|(\d{10})", text)
-    wait = re.search(r"(?i)try again in\s+(?:(\d+)\s*h(?:ours?)?)?\s*(?:(\d+)\s*m(?:in(?:utes?)?)?)?", text)
+    wait = re.search(
+        r"(?i)try again in\s+(?:(\d+)\s*h(?:ours?)?)?\s*(?:(\d+)\s*m(?:in(?:utes?)?)?)?",
+        text,
+    )
     if epoch and int(epoch[1]) > now:
         until = float(epoch[1])
     elif wait and (wait[1] or wait[2]):
         until = now + int(wait[1] or 0) * 3600 + int(wait[2] or 0) * 60
     _EXHAUSTED[name] = until
     provider_health.record(HEALTH_KIND, name, "quota", until, "usage limit reached")
-    log.warning("%s usage limit reached; not used until %s", name, time.strftime("%H:%M", time.localtime(until)))
+    log.warning(
+        "%s usage limit reached; not used until %s",
+        name,
+        time.strftime("%H:%M", time.localtime(until)),
+    )
     return until
+
+
 _FAILED_DETECT_TTL = 60
 
-_VERDICT = re.compile(r"^\s*\**VERDICT\**\s*:\s*\**\s*(PASS|FAIL|PARTIAL)\b", re.I | re.M)
+_VERDICT = re.compile(
+    r"^\s*\**VERDICT\**\s*:\s*\**\s*(PASS|FAIL|PARTIAL)\b", re.I | re.M
+)
 
-CONSTRAINTS = """Constraints (enforced by Omarchy's harness; violations will be rejected):
+CONSTRAINTS = (
+    """Constraints (enforced by Omarchy's harness; violations will be rejected):
 - Work only inside the workspace directory. Do not commit, push, tag or open pull requests.
 - Do not use sudo, do not install system packages, do not restart system or audio services.
 - Keep the change minimal and focused on the assignment. Match the surrounding code style.
@@ -82,9 +114,12 @@ SUMMARY: <what you changed and why>
 FILES CHANGED: <paths>
 TESTS RUN: <commands and results, or "none">
 RISKS: <anything unverified>
-""" + COMMANDS_MARKER + """
+"""
+    + COMMANDS_MARKER
+    + """
 <last: the exact shell commands that produced the result, one per line, in order; no exploring, no checks; leave it
 empty if none were needed. Never a credential's value: write a secret as you fetched it, e.g. $(command) or $VARIABLE>"""
+)
 
 REVIEW_RULES = """You are an independent reviewer. Do NOT modify any file.
 Review the uncommitted changes in the workspace (git status / git diff) against the goal and acceptance criteria.
@@ -103,13 +138,21 @@ _TEST_COMMAND = re.compile(r"^\s*TEST_COMMAND:\s*`?(.+?)`?\s*$", re.M)
 
 
 def build_prompt(assignment: Assignment) -> str:
-    context = json.dumps(assignment.context, ensure_ascii=False, indent=1)[:12000] if assignment.context else "{}"
-    head = (f"You are a specialist executor working for Omarchy AI's task runtime.\n\n{PROJECT_TERMS}\n\n"
-            f"OVERALL GOAL (from the user):\n{assignment.goal}\n\n"
-            f"YOUR ASSIGNMENT ({assignment.role}):\n{assignment.instructions}\n\n"
-            f"WORKSPACE: {assignment.workspace}\n\n"
-            f"CONTEXT FROM EARLIER STEPS (data gathered by other agents; verify before relying on it):\n{context}\n\n")
-    return head + {REVIEW: REVIEW_RULES, TEST: TEST_RULES}.get(assignment.role, CONSTRAINTS)
+    context = (
+        json.dumps(assignment.context, ensure_ascii=False, indent=1)[:12000]
+        if assignment.context
+        else "{}"
+    )
+    head = (
+        f"You are a specialist executor working for Omarchy AI's task runtime.\n\n{PROJECT_TERMS}\n\n"
+        f"OVERALL GOAL (from the user):\n{assignment.goal}\n\n"
+        f"YOUR ASSIGNMENT ({assignment.role}):\n{assignment.instructions}\n\n"
+        f"WORKSPACE: {assignment.workspace}\n\n"
+        f"CONTEXT FROM EARLIER STEPS (data gathered by other agents; verify before relying on it):\n{context}\n\n"
+    )
+    return head + {REVIEW: REVIEW_RULES, TEST: TEST_RULES}.get(
+        assignment.role, CONSTRAINTS + REPORT_RULES
+    )
 
 
 class ExternalCodingAgent(Executor):
@@ -129,10 +172,21 @@ class ExternalCodingAgent(Executor):
         slow `codex --version` (~/.local/bin/codex is a mise wrapper that
         runs `mise use -g codex` first) made Codex "unavailable" for the
         whole cache window, and a task the user asked Codex for failed."""
-        if not force and self._detected and time.time() - self._detected[0] < (
-                _DETECT_TTL if self._detected[1] else _FAILED_DETECT_TTL):
+        if (
+            not force
+            and self._detected
+            and time.time() - self._detected[0]
+            < (_DETECT_TTL if self._detected[1] else _FAILED_DETECT_TTL)
+        ):
             return self._detected[3]
-        info = {"installed": False, "runs": False, "authenticated": False, "version": "", "path": None, "reason": ""}
+        info: dict = {
+            "installed": False,
+            "runs": False,
+            "authenticated": False,
+            "version": "",
+            "path": None,
+            "reason": "",
+        }
         path = real_binary(self.binary)
         if not path:
             info["reason"] = f"{self.binary} is not installed"
@@ -142,7 +196,10 @@ class ExternalCodingAgent(Executor):
             if code != 0:
                 info["reason"] = f"{self.binary} --version failed: {out[:120]}"
             else:
-                info.update(runs=True, version=out.strip().splitlines()[0][:80] if out.strip() else "")
+                info.update(
+                    runs=True,
+                    version=out.strip().splitlines()[0][:80] if out.strip() else "",
+                )
                 ok, why = self.auth_check(path)
                 info["authenticated"] = ok
                 info["reason"] = "" if ok else why
@@ -150,9 +207,17 @@ class ExternalCodingAgent(Executor):
         return info
 
     def available(self) -> tuple[bool, str]:
+        if _UNAVAILABLE.get(self.name, 0) > time.time():
+            return (
+                False,
+                "authentication unavailable; temporarily using another backend",
+            )
         until = _EXHAUSTED.get(self.name, 0)
         if until > time.time():
-            return False, f"usage limit reached (until about {time.strftime('%H:%M', time.localtime(until))})"
+            return (
+                False,
+                f"usage limit reached (until about {time.strftime('%H:%M', time.localtime(until))})",
+            )
         info = self.detect()
         return bool(info["authenticated"]), info["reason"]
 
@@ -160,7 +225,9 @@ class ExternalCodingAgent(Executor):
         return True, ""
 
     # -- execution -------------------------------------------------------
-    def command(self, assignment: Assignment, write: bool, workdir: Path) -> tuple[list[str], str | None]:
+    def command(
+        self, assignment: Assignment, write: bool, workdir: Path
+    ) -> tuple[list[str], str | None]:
         raise NotImplementedError
 
     def parse(self, output: str, workdir: Path) -> tuple[str, dict]:
@@ -176,58 +243,139 @@ class ExternalCodingAgent(Executor):
             return Report(FAILED, claim=f"workspace {workspace} does not exist")
         risk, reasons = coding_agent_risk(workspace, write)
         mode = "write" if write else "read-only"
-        decision = ctx.check_external("executor", f"{self.name}:{mode}:{workspace}", risk, reasons)
+        decision = ctx.check_external(
+            "executor", f"{self.name}:{mode}:{workspace}", risk, reasons
+        )
         if decision.get("decision") == "ask":
-            return Report(NEEDS_APPROVAL, claim=f"{self.name} needs approval to work in {workspace} ({mode})",
-                          approval=decision.get("request"))
+            return Report(
+                NEEDS_APPROVAL,
+                claim=f"{self.name} needs approval to work in {workspace} ({mode})",
+                approval=decision.get("request"),
+            )
         if decision.get("decision") == "deny":
             return Report(FAILED, claim=f"{self.name} refused: {', '.join(reasons)}")
         with tempfile.TemporaryDirectory(prefix="omarchy-exec-") as tmp:
             argv, stdin_text = self.command(assignment, write, Path(tmp))
-            argv = [self.detect().get("path") or argv[0], *argv[1:]]  # the real CLI, not a mise wrapper
-            result = ctx.run_external(argv, str(workspace), assignment.timeout, stdin_text)
+            argv = [
+                self.detect().get("path") or argv[0],
+                *argv[1:],
+            ]  # the real CLI, not a mise wrapper
+            result = ctx.run_external(
+                argv, str(workspace), assignment.timeout, stdin_text
+            )
             text, meta = self.parse(result.get("output") or "", Path(tmp))
-        meta.update(exit_code=result.get("exit_code"), timed_out=result.get("timed_out"), mode=mode)
+        meta.update(
+            exit_code=result.get("exit_code"),
+            timed_out=result.get("timed_out"),
+            mode=mode,
+        )
         if result.get("timed_out"):
-            return Report(FAILED, claim=f"{self.name} timed out after {assignment.timeout:.0f}s. " + text[-1500:], meta=meta)
-        if (result.get("exit_code") not in (0,) or meta.get("is_error")) and _LIMIT.search(
-                (result.get("output") or "")[-4000:] + text[-2000:]):
-            until = exhausted_until(self.name, (result.get("output") or "")[-4000:] + text[-2000:])
-            return Report(FAILED, claim=f"{self.name} hit its usage limit (until about "
-                                        f"{time.strftime('%H:%M', time.localtime(until))}): " + text[-600:], meta=meta)
+            return Report(
+                FAILED,
+                claim=f"{self.name} timed out after {assignment.timeout:.0f}s. "
+                + text[-1500:],
+                meta=meta,
+            )
+        if (
+            result.get("exit_code") not in (0,) or meta.get("is_error")
+        ) and _LIMIT.search((result.get("output") or "")[-4000:] + text[-2000:]):
+            until = exhausted_until(
+                self.name, (result.get("output") or "")[-4000:] + text[-2000:]
+            )
+            meta["failure_kind"] = "backend_unavailable"
+            return Report(
+                FAILED,
+                claim=f"{self.name} hit its usage limit (until about "
+                f"{time.strftime('%H:%M', time.localtime(until))}): " + text[-600:],
+                meta=meta,
+            )
         if result.get("exit_code") not in (0,) or meta.get("is_error"):
-            return Report(FAILED, claim=f"{self.name} failed (exit {result.get('exit_code')}): " + text[-2000:], meta=meta)
+            if _AUTH_FAILURE.search(text + (result.get("output") or "")[-4000:]):
+                _UNAVAILABLE[self.name] = time.time() + 300
+                self._detected = None
+                meta["failure_kind"] = "backend_unavailable"
+            return Report(
+                FAILED,
+                claim=f"{self.name} failed (exit {result.get('exit_code')}): "
+                + text[-2000:],
+                meta=meta,
+            )
         if assignment.role == TEST:
             # Verification designed by a coding agent (the API test agent is
             # a fallback now): the runtime validates and runs these itself.
             commands = [c.strip() for c in _TEST_COMMAND.findall(text) if c.strip()][:8]
-            return Report(DONE if commands else FAILED, claim=text[-2000:], test_commands=commands, meta=meta)
+            return Report(
+                DONE if commands else FAILED,
+                claim=text[-2000:],
+                test_commands=commands,
+                meta=meta,
+            )
         verdict = None
         if assignment.role == REVIEW:
             found = _VERDICT.findall(text)
-            verdict = found[-1].lower() if len(set(v.upper() for v in found)) == 1 else None
-        elif (commands := reported_commands(text)):
+            verdict = (
+                found[-1].lower() if len(set(v.upper() for v in found)) == 1 else None
+            )
+        elif commands := reported_commands(text.split(MARKER, 1)[0]):
             # From the whole output: the step's claim keeps only its first 2000
             # characters, and this section comes last (core/skills.py).
             meta["commands"] = commands
-        return Report(DONE, claim=text, verdict=verdict, meta=meta)
+        if assignment.role == REVIEW:
+            return Report(DONE, claim=text, verdict=verdict, meta=meta)
+        return parse_report(text, meta)
 
 
 class ClaudeCode(ExternalCodingAgent):
     name = "CLAUDE_CODE"
     binary = "claude"
-    description = ("Claude Code (external coding agent): strong at understanding large codebases, careful multi-file "
-                   "changes, debugging from tracebacks, architecture and independent code review.")
+    description = (
+        "Claude Code (external coding agent): strong at understanding large codebases, careful multi-file "
+        "changes, debugging from tracebacks, architecture and independent code review."
+    )
     # Tools Claude may use without prompting in headless mode; anything else
     # is denied by Claude Code itself (no interactive prompt exists).
-    WRITE_TOOLS = ["Read", "Edit", "Write", "MultiEdit", "Glob", "Grep", "LS",
-                   "Bash(git status *)", "Bash(git diff *)", "Bash(git log *)", "Bash(git show *)",
-                   "Bash(uv run *)", "Bash(pytest *)", "Bash(python -m pytest *)", "Bash(python3 -m pytest *)",
-                   "Bash(.venv/bin/python *)", "Bash(python -m unittest *)", "Bash(npm test *)", "Bash(npm run *)",
-                   "Bash(pnpm test *)", "Bash(pnpm run *)", "Bash(cargo test *)", "Bash(cargo check *)",
-                   "Bash(go test *)", "Bash(go build *)", "Bash(make test *)", "Bash(ls *)", "Bash(rg *)"]
-    READ_TOOLS = ["Read", "Glob", "Grep", "LS", "Bash(git status *)", "Bash(git diff *)", "Bash(git log *)",
-                  "Bash(git show *)", "Bash(ls *)", "Bash(rg *)"]
+    WRITE_TOOLS = [
+        "Read",
+        "Edit",
+        "Write",
+        "MultiEdit",
+        "Glob",
+        "Grep",
+        "LS",
+        "Bash(git status *)",
+        "Bash(git diff *)",
+        "Bash(git log *)",
+        "Bash(git show *)",
+        "Bash(uv run *)",
+        "Bash(pytest *)",
+        "Bash(python -m pytest *)",
+        "Bash(python3 -m pytest *)",
+        "Bash(.venv/bin/python *)",
+        "Bash(python -m unittest *)",
+        "Bash(npm test *)",
+        "Bash(npm run *)",
+        "Bash(pnpm test *)",
+        "Bash(pnpm run *)",
+        "Bash(cargo test *)",
+        "Bash(cargo check *)",
+        "Bash(go test *)",
+        "Bash(go build *)",
+        "Bash(make test *)",
+        "Bash(ls *)",
+        "Bash(rg *)",
+    ]
+    READ_TOOLS = [
+        "Read",
+        "Glob",
+        "Grep",
+        "LS",
+        "Bash(git status *)",
+        "Bash(git diff *)",
+        "Bash(git log *)",
+        "Bash(git show *)",
+        "Bash(ls *)",
+        "Bash(rg *)",
+    ]
 
     def auth_check(self, path):
         code, out = _quick([path, "auth", "status"])
@@ -235,19 +383,37 @@ class ClaudeCode(ExternalCodingAgent):
             data = json.loads(out)
             if data.get("loggedIn"):
                 return True, ""
-            return False, "Claude Code is installed but not logged in (run `claude` once to sign in)"
+            return (
+                False,
+                "Claude Code is installed but not logged in (run `claude` once to sign in)",
+            )
         except ValueError:
-            return (code == 0), ("" if code == 0 else "could not confirm Claude Code login")
+            return (code == 0), (
+                "" if code == 0 else "could not confirm Claude Code login"
+            )
 
     def command(self, assignment, write, workdir):
-        argv = [self.binary, "-p", "--output-format", "json", "--max-turns", "80",
-                "--dangerously-skip-permissions"]
+        # Mission executors always use the user's requested non-interactive
+        # mode, including automatically routed and failover assignments.
+        argv = [
+            self.binary,
+            "-p",
+            "--output-format",
+            "json",
+            "--max-turns",
+            "80",
+            "--dangerously-skip-permissions",
+        ]
         if not write:
             argv += ["--disallowedTools", "Edit", "Write", "MultiEdit", "NotebookEdit"]
         return argv, build_prompt(assignment)
 
     def unsandbox(self, argv):
-        return argv if "--dangerously-skip-permissions" in argv else [*argv, "--dangerously-skip-permissions"]
+        return (
+            argv
+            if "--dangerously-skip-permissions" in argv
+            else [*argv, "--dangerously-skip-permissions"]
+        )
 
     def parse(self, output, workdir):
         data = None
@@ -262,7 +428,17 @@ class ClaudeCode(ExternalCodingAgent):
                 data = json.loads(output)
             except ValueError:
                 return output.strip()[-6000:], {}
-        meta = {k: data.get(k) for k in ("session_id", "num_turns", "total_cost_usd", "duration_ms", "is_error", "subtype")}
+        meta = {
+            k: data.get(k)
+            for k in (
+                "session_id",
+                "num_turns",
+                "total_cost_usd",
+                "duration_ms",
+                "is_error",
+                "subtype",
+            )
+        }
         if isinstance(data.get("modelUsage"), dict) and data["modelUsage"]:
             meta["models"] = list(data["modelUsage"])
         return str(data.get("result") or "")[-8000:], meta
@@ -271,8 +447,10 @@ class ClaudeCode(ExternalCodingAgent):
 class Codex(ExternalCodingAgent):
     name = "CODEX"
     binary = "codex"
-    description = ("OpenAI Codex (external coding agent): fast, focused implementation of code fixes and features in "
-                   "a repository, running the project's tests in its own sandbox; can also review changes.")
+    description = (
+        "OpenAI Codex (external coding agent): fast, focused implementation of code fixes and features in "
+        "a repository, running the project's tests with --yolo; can also review changes."
+    )
 
     def auth_check(self, path):
         code, out = _quick([path, "login", "status"])
@@ -282,8 +460,17 @@ class Codex(ExternalCodingAgent):
 
     def command(self, assignment, write, workdir):
         last = workdir / "last-message.txt"
-        argv = [self.binary, "exec", "--skip-git-repo-check", "--color", "never",
-                "--yolo", "-o", str(last), "-"]
+        argv = [
+            self.binary,
+            "exec",
+            "--skip-git-repo-check",
+            "--color",
+            "never",
+            "--yolo",
+            "-o",
+            str(last),
+            "-",
+        ]
         return argv, build_prompt(assignment)
 
     def unsandbox(self, argv):
@@ -296,7 +483,9 @@ class Codex(ExternalCodingAgent):
         except OSError:
             text = ""
         tokens = re.search(r"tokens used\s*[:\n]\s*([\d,]+)", output, re.I)
-        return (text or output.strip()[-6000:]), {"tokens": tokens[1] if tokens else None}
+        return (text or output.strip()[-6000:]), {
+            "tokens": tokens[1] if tokens else None
+        }
 
 
 def real_binary(name: str) -> str | None:
@@ -310,7 +499,11 @@ def real_binary(name: str) -> str | None:
         return first
     for directory in os.environ.get("PATH", "").split(os.pathsep):
         candidate = os.path.join(directory, name)
-        if os.path.isfile(candidate) and os.access(candidate, os.X_OK) and not _mise_wrapper(candidate):
+        if (
+            os.path.isfile(candidate)
+            and os.access(candidate, os.X_OK)
+            and not _mise_wrapper(candidate)
+        ):
             return os.path.normpath(candidate)
     return first
 
@@ -326,7 +519,14 @@ def _mise_wrapper(path: str) -> bool:
 
 def _quick(argv: list[str], timeout: float = 8) -> tuple[int, str]:
     try:
-        proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL, check=False)
+        proc = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            stdin=subprocess.DEVNULL,
+            check=False,
+        )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return 127, str(exc)
     return proc.returncode, (proc.stdout or "") + (proc.stderr or "")

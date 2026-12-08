@@ -1,5 +1,6 @@
 """A voice task outlives its conversation and is reported in the next one,
 and the user can ask which model is doing it (real gaps, 2026-09-26)."""
+
 import json
 import tempfile
 import unittest
@@ -30,27 +31,38 @@ class FollowUpTests(RuntimeHarness):
         agenda._briefed.clear()
 
     def run_task(self, source, session=None):
-        agent = ScriptExecutor("SYSTEM_AGENT", lambda a, ctx: (ctx.run_command("true", a.workspace),
-                                                               Report(DONE, claim="found the cause"))[1])
+        agent = ScriptExecutor(
+            "SYSTEM_AGENT",
+            lambda a, ctx: (
+                ctx.run_command("true", a.workspace),
+                Report(DONE, claim="found the cause"),
+            )[1],
+        )
         agent.model = FakeModel([])
         runtime = self.runtime([agent], ScriptedJev())
         loop = MagicMock()
         loop.call_soon_threadsafe.side_effect = lambda fn, *args: fn(*args)
         with patch.object(service, "get_runtime", return_value=runtime):
             service.announce_to(lambda: session, loop)
-        return runtime.start("why did my system freeze", str(self.ws), source=source, background=False)
+        return runtime.start(
+            "why did my system freeze", str(self.ws), source=source, background=False
+        )
 
     def test_result_waits_for_the_next_conversation_after_hanging_up(self):
         task = self.run_task("voice", session=None)
         [item] = agenda.briefing()
-        self.assertEqual((item["kind"], item["task_id"], item["outcome"]), ("task", task.id, "certified"))
+        self.assertEqual(
+            (item["kind"], item["task_id"], item["outcome"]),
+            ("task", task.id, "certified"),
+        )
         with patch("omarchy_ai.core.agenda.briefing", return_value=[item]):
             from omarchy_ai.config import load_config
             from omarchy_ai.voice.live import build_session_config
+
             prompt = build_session_config(load_config())["instructions"]
         self.assertIn("BACKGROUND TASKS", prompt)
         self.assertIn(f"task_id={task.id}", prompt)
-        self.assertIn("whether they want a summary", prompt)
+        self.assertIn("including the actual answer", prompt)
         agenda.mark_briefed()
         self.assertEqual(agenda.briefing(), [], "heard once, not repeated")
 
@@ -71,7 +83,9 @@ class FollowUpTests(RuntimeHarness):
         task = self.run_task("voice", session=None)
         entry = call.announce.call_args.args[0]
         self.assertEqual((entry["task_id"], entry["outcome"]), (task.id, "certified"))
-        self.assertEqual(len(agenda.briefing()), 1, "kept until the user answers on the call")
+        self.assertEqual(
+            len(agenda.briefing()), 1, "kept until the user answers on the call"
+        )
 
     def test_cli_tasks_are_not_queued(self):
         self.run_task("cli", session=None)
@@ -84,7 +98,9 @@ class FollowUpTests(RuntimeHarness):
         loop.call_soon_threadsafe.side_effect = lambda fn, *args: fn(*args)
         with patch.object(service, "get_runtime", return_value=runtime):
             service.announce_to(lambda: session, loop)
-        task = Task(id="quiet", goal="g", workspace=str(self.ws), source="voice", result="done")
+        task = Task(
+            id="quiet", goal="g", workspace=str(self.ws), source="voice", result="done"
+        )
         for _ in range(3):
             runtime.listeners[-1](task, "progress")
         session.announce.assert_not_called()
@@ -99,12 +115,23 @@ class FollowUpTests(RuntimeHarness):
         self.assertEqual([e["outcome"] for e in agenda.briefing()], ["certified"])
 
     def test_interrupted_voice_task_is_queued_once_at_startup(self):
-        self.store.save(Task(id="cut", goal="g", workspace=str(self.ws), status="interrupted", source="voice"))
+        self.store.save(
+            Task(
+                id="cut",
+                goal="g",
+                workspace=str(self.ws),
+                status="interrupted",
+                source="voice",
+            )
+        )
         runtime = self.runtime([], ScriptedJev())
         with patch.object(service, "get_runtime", return_value=runtime):
             service.announce_to(lambda: None, MagicMock())
             service.announce_to(lambda: None, MagicMock())
-        self.assertEqual([(e["task_id"], e["outcome"]) for e in agenda.briefing()], [("cut", "interrupted")])
+        self.assertEqual(
+            [(e["task_id"], e["outcome"]) for e in agenda.briefing()],
+            [("cut", "interrupted")],
+        )
 
     def test_status_names_the_model_of_each_step(self):
         task = self.run_task("voice")
@@ -130,6 +157,7 @@ class PhoneCallTests(unittest.TestCase):
         import threading
         from omarchy_ai.config import Config
         from omarchy_ai.voice.gemini_live import GeminiLiveSession
+
         sent, ready = [], threading.Event()
 
         class FakeLive:
@@ -152,7 +180,9 @@ class PhoneCallTests(unittest.TestCase):
         thread = threading.Thread(target=asyncio.run, args=(call(),))
         thread.start()
         ready.wait(5)
-        entry = agenda.task_result("t9", "why did it freeze", "certified", "Task t9 finished and verified.")
+        entry = agenda.task_result(
+            "t9", "why did it freeze", "certified", "Task t9 finished and verified."
+        )
         self.assertTrue(agenda.announce_to_calls(entry))
         thread.join(10)
         [text] = sent
@@ -165,6 +195,7 @@ class PhoneCallTests(unittest.TestCase):
     def test_she_does_not_announce_over_queued_phone_audio(self):
         from omarchy_ai.config import Config
         from omarchy_ai.voice.gemini_live import GeminiLiveSession
+
         adapter = GeminiLiveSession(Config(provider="gemini"))
         self.assertTrue(adapter._idle())
         adapter._audio.put_nowait((0, b"\0" * 960))
@@ -174,9 +205,14 @@ class PhoneCallTests(unittest.TestCase):
         import threading
         from omarchy_ai.core.daemon import OmaDaemon
         from omarchy_ai.config import Config
+
         d = OmaDaemon.__new__(OmaDaemon)
         d.config, d._state, d._session = Config(provider="gemini"), "listening", None
-        d._pending_announcements, d._manual, d._listen_stop = [], False, threading.Event()
+        d._pending_announcements, d._manual, d._listen_stop = (
+            [],
+            False,
+            threading.Event(),
+        )
         call, loop = MagicMock(), MagicMock()
         loop.is_closed.return_value = False
         loop.call_soon_threadsafe.side_effect = lambda fn, *a: fn(*a)
@@ -205,9 +241,14 @@ class TaskQuestionGuidanceTests(unittest.TestCase):
     def test_status_of_a_task_with_a_question_says_to_relay_the_reply(self):
         from unittest.mock import MagicMock, patch
         from omarchy_ai.runtime import service
+
         runtime = MagicMock()
-        runtime.status.return_value = {"id": "t1", "status": "waiting_user", "question": "add the key?",
-                                       "pending_approval": None}
+        runtime.status.return_value = {
+            "id": "t1",
+            "status": "waiting_user",
+            "question": "add the key?",
+            "pending_approval": None,
+        }
         with patch.object(service, "get_runtime", return_value=runtime):
             summary = json.loads(service.task_status({}).message)
         self.assertIn("NOT waiting for approval", summary["what_to_do"])

@@ -170,6 +170,102 @@ class _Moves:
         return page
 
 
+_MAX_UPLOAD_FILES = 10
+_MAX_UPLOAD_BYTES = 200 * 1024 * 1024
+_UPLOAD_STEP = re.compile(r"\b(upload|attach|choose|select|pick|browse)\b.{0,60}\bfiles?\b|\bfiles?\b.{0,30}\bupload",
+                          re.IGNORECASE)
+
+
+def _upload_paths(args: dict, config) -> tuple[list[str], str | None]:
+    """The local files a task may upload: inside the allowed file roots,
+    regular files, no dotfile or dot-folder (keys, tokens, app config)."""
+    from . import files as local_files
+    raw = args.get("files")
+    if raw in (None, "", []):
+        return [], None
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, list) or len(raw) > _MAX_UPLOAD_FILES:
+        return [], f"files must be a list of at most {_MAX_UPLOAD_FILES} local file paths"
+    paths = []
+    for value in raw:
+        try:
+            path = local_files.resolve_path(value, config, must_exist=True)
+        except local_files.FileAccessError as error:
+            return [], f"cannot upload {str(value)[:200]!r}: {error}"
+        if not path.is_file():
+            return [], f"cannot upload {str(path)!r}: it is not a regular file"
+        if any(part.startswith(".") for part in path.parts[1:]):
+            return [], f"cannot upload {str(path)!r}: hidden files and folders are never uploaded"
+        if path.stat().st_size > _MAX_UPLOAD_BYTES:
+            return [], f"cannot upload {str(path)!r}: larger than {_MAX_UPLOAD_BYTES // (1024 * 1024)} MB"
+        paths.append(str(path))
+    return paths, None
+
+
+# The first visible, enabled, still-empty file field whose `accept` (if it
+# names extensions) takes these files. File fields are never among the
+# agent's choices (upstream snapshot.js leaves type=file out), and clicking
+# one opens the OS picker, which CDP input cannot drive: 2026-11-28 22:27,
+# Transmission's "Open torrent" was clicked until the repeat guard stopped
+# the task, twice, with the dialog's file field sitting open.
+_FILE_FIELD = """(names => {
+  const fits = e => {
+    const exts = (e.accept || '').split(',').map(t => t.trim().toLowerCase()).filter(t => t.startsWith('.'));
+    return !exts.length || names.every(n => exts.some(x => n.toLowerCase().endsWith(x)));
+  };
+  const usable = e => e.isConnected && !e.disabled && !e.files?.length && fits(e) &&
+    !e.closest('[inert]') && (e.checkVisibility({checkOpacity: true, checkVisibilityCSS: true}) ||
+      [...(e.labels || [])].some(l => l.checkVisibility()));
+  return [...document.querySelectorAll('input[type=file]')].find(usable) || null;
+})"""
+_FIELD_LABEL = ("function() { return ([...(this.labels || [])].map(l => l.innerText).join(' ') || "
+                "this.getAttribute('aria-label') || this.title || this.name || 'file').trim().slice(0, 80); }")
+
+
+class _Uploads:
+    """Attaches the task's files to the page's upload field once it shows."""
+
+    def __init__(self, paths: list[str]):
+        self.paths = paths
+        self.attached: list[str] = []
+        self.field = ""
+
+    @property
+    def pending(self) -> bool:
+        return bool(self.paths) and not self.attached
+
+    def attach(self, browser) -> bool:
+        if not self.pending:
+            return False
+        names = [Path(p).name for p in self.paths]
+        try:
+            found = browser.call("Runtime.evaluate", expression=f"{_FILE_FIELD}({json.dumps(names)})",
+                                 returnByValue=False).get("result") or {}
+            object_id = found.get("objectId")
+            if not object_id:
+                return False
+            multiple = browser.call("Runtime.callFunctionOn", objectId=object_id, returnByValue=True,
+                                    functionDeclaration="function() { return this.multiple; }")
+            files = self.paths if (multiple.get("result") or {}).get("value") else self.paths[:1]
+            browser.call("DOM.setFileInputFiles", files=files, objectId=object_id)
+            count = browser.call("Runtime.callFunctionOn", objectId=object_id, returnByValue=True,
+                                 functionDeclaration="function() { return this.files.length; }")
+            if (count.get("result") or {}).get("value") != len(files):
+                log.warning("browser upload: the file field did not take %s", names)
+                return False
+            label = browser.call("Runtime.callFunctionOn", objectId=object_id, returnByValue=True,
+                                 functionDeclaration=_FIELD_LABEL)
+            self.field = str((label.get("result") or {}).get("value") or "file")
+            browser.call("Runtime.releaseObject", objectId=object_id)
+        except Exception:
+            log.exception("browser upload: could not attach %s", names)
+            return False
+        self.attached = files
+        log.info("browser upload: attached %s to %r", [Path(p).name for p in files], self.field)
+        return True
+
+
 def _filter_observe(original, moves: _Moves):
     original = getattr(original, "__dict__", {}).get("_unfiltered", original)
 
@@ -591,6 +687,9 @@ class _Progress:
         self.after_sent = ""  # the page text after the last sent text
         self.after_p: float | None = None
         self.no_effect: list[str] = []  # controls taken out of the choices (_Moves)
+        self.uploaded: list[str] = []  # file names the harness attached to the page (_Uploads)
+        self.upload_steps: set[int] = set()  # steps that picked those files, done by the attach
+        self.upload_wanted: list[str] = []  # file names the task was given to upload
 
     def render(self) -> str:
         scroll = (" If the element needed next is not among the offered elements, use SCROLL_DOWN "
@@ -606,9 +705,14 @@ class _Progress:
         return "\n".join(lines) + self._tried()
 
     def _tried(self) -> str:
+        note = ""
+        if self.uploaded:
+            note = (f"\nThe file(s) {', '.join(self.uploaded)} are already attached to the page's upload field. "
+                    "Never open the file picker or the upload dialog again: submit it with the dialog's "
+                    "add, upload, open or confirm button.")
         if not self.no_effect:
-            return ""
-        return ("\nAlready tried with no effect on the page, so no longer offered: "
+            return note
+        return note + ("\nAlready tried with no effect on the page, so no longer offered: "
                 + ", ".join(repr(label[:60]) for label in self.no_effect[-5:])
                 + ". Reach the step another way, e.g. the button that sends or submits it.")
 
@@ -698,6 +802,14 @@ class _Progress:
                 at = raw.casefold().rfind(text)
                 self.after_sent = raw[at + len(text):].strip()[:500] if at >= 0 else ""
 
+    def uploaded_files(self, names: list[str], field: str) -> None:
+        """The harness attached these files: the steps that pick them are done."""
+        self.uploaded = names
+        self._observe(f"the harness attached {', '.join(names)} to the page's file field ({field!r})")
+        for i, step in enumerate(self.steps[:-1]):
+            if any(name.casefold() in step.casefold() for name in names) or _UPLOAD_STEP.search(step):
+                self.upload_steps.add(i)
+
     def _observe(self, line: str) -> None:
         if line not in self.observed:
             self.observed = (self.observed + [line])[-4:]
@@ -706,6 +818,7 @@ class _Progress:
         confirmed = [i for i, value in enumerate((self.checks or {}).get("steps") or [])
                      if value is not None and value >= _CHECK_THRESHOLD] + sorted(self.typed)
         confirmed += [i + 1 for i in self.sent if i + 1 < len(self.steps) - 1]
+        confirmed += sorted(self.upload_steps)
         if self.goal_verified():
             confirmed.append(len(self.steps) - 1)
         target = min(max(confirmed) + 1, len(self.steps) - 1) if confirmed else self.index
@@ -729,11 +842,13 @@ class _Progress:
         return goal is not None and goal >= _GOAL_THRESHOLD
 
     def summary(self) -> str:
+        unattached = (f" The file(s) {', '.join(self.upload_wanted)} were never attached: no upload field "
+                      "on the page took them." if self.upload_wanted and not self.uploaded else "")
         if len(self.steps) == 1:
-            return ""
+            return unattached
         done = len(self.steps) if self.goal_verified() else self.index
         return (f" Steps verified: {done}/{len(self.steps)}"
-                + (f"; next unfinished: {self.steps[done]!r}." if done < len(self.steps) else "."))
+                + (f"; next unfinished: {self.steps[done]!r}." if done < len(self.steps) else ".") + unattached)
 
 
 def _same_page(first: str, second: str) -> bool:
@@ -839,7 +954,11 @@ def run_browser_task(args: dict, config) -> ActionResult:
     goal = str(args.get("goal") or "").strip()
     if not url.startswith(("https://", "http://")) or not goal:
         return ActionResult(False, "browser_task requires an http(s) URL and a complete goal", harness=True)
+    uploads, problem = _upload_paths(args, config)
+    if problem:
+        return ActionResult(False, f"browser_task not run: {problem}", harness=True)
     progress = _Progress(goal, _steps_from(args))
+    progress.upload_wanted = [Path(p).name for p in uploads]
 
     _ensure_dedicated_browser(restart_stale=not args.get("resume"))
     from jev_ultrafast import Agent
@@ -959,7 +1078,8 @@ def run_browser_task(args: dict, config) -> ActionResult:
         if not _owned_browser_alive():
             _reset_connection()
         for attempt in range(2):
-            outcome, executed, error = _run_agent(Agent, url, args, progress, generation, started, config)
+            outcome, executed, error = _run_agent(Agent, url, args, progress, generation, started, config,
+                                                  _Uploads(uploads))
             if error is None:
                 return outcome
             if attempt == 0 and executed == 0 and _connection_error(error) and not _screen_is_locked():
@@ -1028,8 +1148,16 @@ def _where(state) -> str:
     return f"{page.get('url', 'unknown')} ({str(page.get('title') or '').strip()[:80]!r})"
 
 
-def _run_agent(Agent, url, args, progress, generation, started, config):
+def _run_agent(Agent, url, args, progress, generation, started, config, uploads=None):
     """One attempt. Returns (result, executed_actions, error_or_None)."""
+    uploads = uploads or _Uploads([])
+
+    def attach_files() -> None:
+        if uploads.attach(agent.browser):
+            progress.uploaded_files([Path(p).name for p in uploads.attached], uploads.field)
+            progress.advance()
+            agent.state["goal"] = progress.render()
+
     agent = None
     try:
         agent = _agent_with_reused_tab(Agent, url, progress.render(), resume=bool(args.get("resume")))
@@ -1063,6 +1191,7 @@ def _run_agent(Agent, url, args, progress, generation, started, config):
             _background_task = True
             log.info("browser task running in the background while the user works")
         agent.state["page"] = _settle(agent.browser)
+        attach_files()
         final = None
         recovery_attempts = 0
         for state in agent.run():
@@ -1094,6 +1223,7 @@ def _run_agent(Agent, url, args, progress, generation, started, config):
                 progress.no_effect.clear()
                 agent.state["goal"] = progress.render()
             progress.see(agent.state.get("page"))
+            attach_files()
             if progress.advance():
                 log.info("browser step verified; now step %d/%d", progress.index + 1, len(progress.steps))
                 agent.state["goal"] = progress.render()

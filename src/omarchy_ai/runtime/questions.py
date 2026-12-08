@@ -207,7 +207,11 @@ def result_text(result: str, limit: int = 280) -> str:
             sentences.append(sentence)
     body = brief(" ".join(sentences), limit)
     if unverified:
-        return f"{body} (Not verified.)" if body else "Finished, but I could not verify the result."
+        return (
+            f"{body} (Not verified.)"
+            if body
+            else "Finished, but I could not verify the result."
+        )
     return body or brief(clean(text), limit)
 
 
@@ -228,7 +232,9 @@ SAME_QUESTION_OVERLAP = 0.5
 
 
 def _question_words(text: str) -> set[str]:
-    sentences = [s for s in _SENTENCE.split(clean(text)) if "?" in s or "؟" in s] or [clean(text)]
+    sentences = [s for s in _SENTENCE.split(clean(text)) if "?" in s or "؟" in s] or [
+        clean(text)
+    ]
     words = set()
     for word in _TOKEN.findall(" ".join(sentences).lower()):
         # Hebrew attaches "the/and/to/in/that" to the word: הטלפון = טלפון.
@@ -251,13 +257,17 @@ def answered_block(asked: list[str], answers: list[str]) -> str:
     answers = [str(a).strip() for a in answers if str(a).strip()]
     if not answers:
         return ""
-    lines = ["THE USER ALREADY ANSWERED (read this before anything else; it is part of the request):"]
+    lines = [
+        "THE USER ALREADY ANSWERED (read this before anything else; it is part of the request):"
+    ]
     if asked:
         lines.append("Questions already put to the user:")
         lines += [f"- {brief(clean(q), 300)}" for q in asked[-4:]]
     lines.append("The user's answers, oldest first (the last one is the most recent):")
     lines += [f"{i}. {brief(a, 600)}" for i, a in enumerate(answers[-6:], 1)]
-    lines.append("Act on these answers now. Do not ask any of these questions again, or one that asks for the "
-                 "same thing in other words: when something still seems open, take the most reasonable reading "
-                 "of the request and these answers, do it, and say in your report what you assumed.")
+    lines.append(
+        "Act on these answers now. Do not ask any of these questions again, or one that asks for the "
+        "same thing in other words: when something still seems open, take the most reasonable reading "
+        "of the request and these answers, do it, and say in your report what you assumed."
+    )
     return "\n".join(lines)

@@ -51,6 +51,7 @@ import hashlib
 import json
 import logging
 import re
+import secrets
 import shutil
 import subprocess
 import threading
@@ -288,7 +289,6 @@ def _write_install_requests(data: dict) -> None:
 
 
 def _open_install_request(name: str, summary: str) -> str:
-    import secrets
     request = secrets.token_hex(8)
     data = _install_requests()
     data[request] = {"name": name, "summary": summary[:1500], "asked_at": time.time(), "decision": None}
@@ -306,7 +306,112 @@ def pending_install_requests() -> list[dict]:
     """Tool installs waiting for the user, for the phone's approvals list."""
     now = time.time()
     return [{"id": rid, **r} for rid, r in _install_requests().items()
-            if r.get("decision") is None and now - float(r.get("asked_at") or 0) < APPROVAL_SECONDS]
+            if r.get("decision") is None
+            and now - float(r.get("asked_at") or 0) < (REVIEW_SECONDS if r.get("daemon") else APPROVAL_SECONDS)]
+
+
+# A request the daemon holds (reconcile) waits this long for the user; a
+# CLI `install` waits APPROVAL_SECONDS in its own process.
+REVIEW_SECONDS = 7 * 86400
+DECLINED = STATE_DIR / "tool_install_declined.json"
+
+
+def _digest(folder: Path) -> str:
+    return hashlib.sha256(json.dumps(_hashes(folder), sort_keys=True).encode()).hexdigest()
+
+
+def _declined() -> dict:
+    try:
+        data = json.loads(DECLINED.read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _decline(name: str, digest: str, why: str) -> None:
+    data = _declined()
+    data[name] = {"digest": digest, "why": why, "at": time.time()}
+    DECLINED.parent.mkdir(parents=True, exist_ok=True)
+    DECLINED.write_text(json.dumps(data, indent=1))
+
+
+def reconcile(now: float | None = None) -> list[str]:
+    """Keep every tool that is not usable as approved in front of the user
+    until they decide. Called on the daemon heartbeat.
+
+    2026-11-24: the music tool was edited in place after its approval, so it
+    silently dropped out of her tools (only a log warning), and a Home
+    Assistant update proposed on 11-20 waited four days: a request existed
+    only while a CLI `install` waited ten minutes. Now an approved tool whose
+    files changed is staged as a proposal, every proposal without a waiting
+    request gets one the daemon holds (an approval card, REVIEW_SECONDS), and
+    the daemon installs it when the user approves. A decline, or a version
+    whose test fails, is remembered for that exact version and not asked
+    again; any further change asks again. Nothing is installed without the
+    user's yes."""
+    now = time.time() if now is None else now
+    done: list[str] = []
+    data = _install_requests()
+    changed = False
+    for rid, request in list(data.items()):
+        if not request.get("daemon"):
+            continue
+        name, decision = request.get("name", ""), request.get("decision")
+        folder = PROPOSED_DIR / name
+        current = _digest(folder) if folder.is_dir() else None
+        if decision is None:
+            if now - float(request.get("asked_at") or 0) >= REVIEW_SECONDS or current != request.get("digest"):
+                data.pop(rid)  # unanswered for a week, or the proposal changed: asked again below
+                changed = True
+            continue
+        data.pop(rid)
+        changed = True
+        if decision.get("approve") and current == request.get("digest"):
+            ok, message = install(name)
+            if not ok and current:
+                _decline(name, current, message)
+            done.append(message)
+        elif current:
+            _decline(name, current, decision.get("how") or "declined")
+            done.append(f"Not installed: {name} ({decision.get('how') or 'declined'}).")
+    if changed:
+        _write_install_requests(data)
+    declined = _declined()
+    for name, record in sorted(_ledger().items()):
+        folder = TOOLS_DIR / name
+        if not NAME.match(name) or not folder.is_dir() or (PROPOSED_DIR / name).exists():
+            continue
+        if _hashes(folder) == record.get("sha256"):
+            continue
+        digest = _digest(folder)
+        if declined.get(name, {}).get("digest") == digest:
+            continue
+        ok, message = propose(folder)
+        if not ok:
+            _decline(name, digest, message)
+        log.info("Tool %s changed since it was approved: %s", name, message.splitlines()[0])
+    waiting = {r.get("name") for r in pending_install_requests()}
+    declined = _declined()
+    for folder in sorted(PROPOSED_DIR.iterdir()) if PROPOSED_DIR.is_dir() else []:
+        name = folder.name
+        if not folder.is_dir() or name in waiting:
+            continue
+        spec, problems = validate(folder)
+        if spec is None or problems:
+            continue
+        digest = _digest(folder)
+        if declined.get(name, {}).get("digest") == digest:
+            continue
+        summary = approval_summary(name)
+        if name in _ledger():
+            summary = "updates the approved tool (its files changed since approval): " + summary
+        data = _install_requests()
+        data[secrets.token_hex(8)] = {
+            "name": name, "summary": summary[:1500], "asked_at": now, "decision": None,
+            "daemon": True, "digest": digest}
+        _write_install_requests(data)
+        done.append(f"Asked the user to approve {name}.")
+    return done
 
 
 def decide_install(request: str, approve: bool, how: str) -> bool:
@@ -434,6 +539,24 @@ def context_texts(wait: float = 3.0) -> dict[str, str]:
     return found
 
 
+def kept_context(name: str) -> str:
+    """The tool's live context output as last fetched (context_texts), or "".
+    Never runs the tool: a failed call or an argument fill must not wait."""
+    with _context_lock:
+        kept = _context.get(name)
+    return kept[1] if kept and kept[1].strip() else ""
+
+
+# Journal 2026-10-01..11-24: 32 smart-home calls failed with the tool's own
+# language parser ("not aware of any area called ...", "couldn't understand
+# that"); 30 of them were a free-text use_tool request filled as that parser's
+# question. Then she asked again in other words, or listed, instead of
+# calling the device by its exact id, which the tool's context names.
+_CONTEXT_ON_FAILURE = (
+    "\nWhat {name} can act on now (its live context; use these exact ids in a direct call "
+    "instead of asking it again in other words):\n{context}")
+
+
 def read_operations(name: str) -> frozenset[str]:
     """`operation` values of an approved tool that change nothing (its
     tool.json "read_operations"): the switchboard lets those through as reads."""
@@ -452,9 +575,18 @@ def _not_a_choice(folder: Path, args: dict) -> str:
         spec = json.loads((folder / "tool.json").read_text())
     except (OSError, ValueError):
         return ""
-    for key, prop in ((spec.get("parameters") or {}).get("properties") or {}).items():
+    parameters = spec.get("parameters") or {}
+    required = set(parameters.get("required") or [])
+    for key, prop in (parameters.get("properties") or {}).items():
         allowed = prop.get("enum") if isinstance(prop, dict) else None
         if allowed and key in (args or {}) and args[key] not in allowed:
+            # Live 2026-11-12: music got media_type 'music', was refused, and the
+            # same request worked a call later as 'auto'. An optional choice with
+            # an 'auto' value means "work it out": use that instead of refusing.
+            if key not in required and "auto" in allowed:
+                log.info("Tool argument %s=%r is not a choice; using 'auto'", key, args[key])
+                args[key] = "auto"
+                continue
             return f"{key} {args[key]!r} is not one of: {', '.join(map(str, allowed))}. Call again with one of these."
     return ""
 
@@ -485,8 +617,12 @@ def run(name: str, args: dict):
         return ActionResult(False, f"{name} could not start: {exc}")
     output = (done.stdout.strip() or done.stderr.strip())[:OUTPUT_CHARS]
     if done.returncode:
-        return ActionResult(False, f"{name} failed (exit {done.returncode}): {output or 'no output'}"
-                                   + _argument_hint(name, schema, args, output))
+        message = (f"{name} failed (exit {done.returncode}): {output or 'no output'}"
+                   + _argument_hint(name, schema, args, output))
+        # A failed action (not a lookup): what the tool can act on, by exact id.
+        if str(args.get("operation") or "") not in read_operations(name) and (context := kept_context(name)):
+            message += _CONTEXT_ON_FAILURE.format(name=name, context=context)
+        return ActionResult(False, message)
     return ActionResult(True, output or "done")
 
 

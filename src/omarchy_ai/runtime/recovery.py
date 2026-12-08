@@ -12,7 +12,7 @@ import time
 
 from . import shell
 from .permissions import Assessment, Risk, decide
-from .task import INTERRUPTED, RUNNING, Task, WAITING_APPROVAL, WAITING_USER, owner_alive
+from .task import INTERRUPTED, RUNNING, Task, WAITING_APPROVAL, WAITING_USER, owned_elsewhere, owner_alive
 
 _OBJECT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")  # SHA-1 or SHA-256 repositories
 _ARTIFACT = re.compile(r"(?:^|/)(?:__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache|node_modules|\.tox)/|\.py[co]$")
@@ -45,6 +45,33 @@ class RecoveryMixin:
             return {"ok": False, "message": "no interrupted task"}
         self._launch(task, background)
         return {"ok": True, "message": f"resumed {task.id}", "task_id": task.id}
+
+    # Automatic retries of a task parked because its worker's provider was
+    # down (directing._park_unavailable sets budget["retry_at"]); after these
+    # it stays interrupted until the user resumes it.
+    MAX_PROVIDER_RETRIES = 4
+
+    def resume_due(self, now: float | None = None) -> list[str]:
+        """Continue parked tasks whose provider retry time has come. Called
+        on the heartbeat."""
+        now = time.time() if now is None else now
+        resumed = []
+        for task in self.store.list(50):
+            retry_at = (task.budget or {}).get("retry_at")
+            if task.status != INTERRUPTED or not retry_at or retry_at > now or owned_elsewhere(task):
+                continue
+            tries = int(task.budget.get("provider_retries", 0)) + 1
+            task.budget.pop("retry_at", None)
+            task.budget["provider_retries"] = tries
+            if tries > self.MAX_PROVIDER_RETRIES:
+                task.add_note("The provider stayed unavailable; no more automatic retries. Resume it when it is back.")
+                self.store.save(task)
+                continue
+            task.add_note(f"Retrying after the provider outage (attempt {tries} of {self.MAX_PROVIDER_RETRIES}).")
+            self.store.save(task)
+            self._launch(task, background=True)
+            resumed.append(task.id)
+        return resumed
 
     def recover_after_restart(self, task_ids: list[str] | None = None) -> list[str]:
         """Continue work cut off by this daemon restart, never cancelled work."""

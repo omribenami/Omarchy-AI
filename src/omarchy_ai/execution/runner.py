@@ -237,7 +237,9 @@ class _Call:
         self.value: Any = None
         self.error: BaseException | None = None
         self.stop_class = ""
-        self._late: Callable[[], None] | None = None  # released: told how it really ended (ToolRunner.release)
+        self._late: Callable[[], None] | None = (
+            None  # released: told how it really ended (ToolRunner.release)
+        )
 
     def listen(self, callback: Callable[[], None]) -> None:
         with self._lock:
@@ -430,14 +432,24 @@ class ToolRunner:
         cut off by a phone call that ended 16 s in; the garage closed and
         nobody was told. Returns how many."""
         with self._lock:
-            calls = [c for c in self._running if c.owner == owner and keep(c.spec.name, c.args)]
+            calls = [
+                c
+                for c in self._running
+                if c.owner == owner and keep(c.spec.name, c.args)
+            ]
         released = 0
         for call in calls:
+
             def late(call: _Call = call) -> None:
                 try:
                     on_late(call.spec.name, call.args, self._outcome(call))
                 except Exception:  # noqa: BLE001 -- a lost notice must not break the call thread
-                    log.warning("could not report %s after its conversation ended", call.spec.name, exc_info=True)
+                    log.warning(
+                        "could not report %s after its conversation ended",
+                        call.spec.name,
+                        exc_info=True,
+                    )
+
             released += call.release(late)
         return released
 

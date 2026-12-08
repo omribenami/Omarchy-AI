@@ -286,6 +286,11 @@ class TaskStore:
             if on_disk and on_disk.status == CANCELLED and task.status != CANCELLED:
                 task.status = CANCELLED
                 task.result = on_disk.result or "Cancelled by the user."
+            if on_disk:
+                # 2026-11-05 22:27: the user's new words reached the file
+                # (TaskRuntime.steer) while a worker ran; the driving process's
+                # next save wrote its own copy over them, so they were lost.
+                task.answers.extend(a for a in on_disk.answers if a not in task.answers)
             self._write(task)
 
     def load(self, task_id: str) -> Task | None:

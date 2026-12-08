@@ -63,12 +63,17 @@ class Assessment:
     # the parent of a deleted path): the sandbox makes these writable
     # (runtime/sandbox.py); everything else outside the workspace stays read-only.
     writes: list[Path] = field(default_factory=list)
+    # Deletes or discards data, or sends something out as the user (a push, a
+    # GitHub post, an authenticated upload, a password to another machine):
+    # asks even in the recognized owner's own task (decide(owner_task=)).
+    owner_asks: bool = False
 
-    def raise_to(self, risk: Risk, reason: str) -> None:
+    def raise_to(self, risk: Risk, reason: str, *, owner_asks: bool = False) -> None:
         if risk > self.risk:
             self.risk = risk
         if reason and reason not in self.reasons:
             self.reasons.append(reason)
+        self.owner_asks = self.owner_asks or owner_asks
 
     def merge(self, other: "Assessment") -> None:
         for reason in other.reasons:
@@ -76,6 +81,7 @@ class Assessment:
         if other.risk > self.risk:
             self.risk = other.risk
         self.always_ask = self.always_ask or other.always_ask
+        self.owner_asks = self.owner_asks or other.owner_asks
         self.writes.extend(w for w in other.writes if w not in self.writes)
 
     def as_dict(self) -> dict:
@@ -117,15 +123,75 @@ _BLOCKED = [(re.compile(p, re.I), why) for p, why in _BLOCKED]
 # Credential access: never automatic, but a user can approve it.
 _CREDENTIAL = [
     (re.compile(_SENSITIVE_PATH, re.I), "touches a private key or credential file"),
-    (re.compile(r"\bsecret-tool\s+(?:lookup|search)\b|\bpass\s+show\b|\bgpg\s+(?:-d|--decrypt)\b", re.I),
-     "reads a stored secret"),
-    (re.compile(r"(?:\$\{?|printenv\s+)\w*(?:API_?KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIALS?|PRIVATE_?KEY)\b", re.I),
-     "reads a credential environment variable"),
     # A CLI's stored login token: with it a curl POST (NORMAL) could do what
     # `gh issue create` (ELEVATED, asks) does without asking.
     (re.compile(r"\b(?:gh|glab)\s+auth\s+token\b|\bgcloud\s+auth\s+print-\w*token\b", re.I),
      "reads a stored login token"),
 ]
+# These two only where the value can reach the output (and so the model): a
+# stage whose stdout goes to /dev/null, or into a count/quiet grep, or (for
+# `secret-tool search`) a filter that keeps only the attribute lines, reads no
+# value. 2026-11-24: `secret-tool lookup ... >/dev/null` (does the key exist?)
+# and `T=$(omarchy-ai-vault get X); curl -H "...$T" URL` asked and stalled
+# background tasks. Vault values are masked in every output
+# (myapi/vault.py), and a variable the command assigns itself is not the
+# environment: what filled it is classified on its own.
+_SECRET_READ = re.compile(r"\bsecret-tool\s+(lookup|search)\b|\bpass\s+show\b|\bgpg\s+(?:-d|--decrypt)\b", re.I)
+_CREDENTIAL_VAR = re.compile(r"(?:\$\{?|\bprintenv\s+)(\w*(?:API_?KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIALS?|PRIVATE_?KEY))\b",
+                             re.I)
+_STDOUT_DISCARDED = re.compile(r"(?:^|[^0-9>&])(?:1|&)?>>?\s*/dev/null\b")
+_LOCAL_CONSUMERS = {"printenv", "echo", "printf", "test", "[", "true", ":"}
+_ATTRIBUTE_LINES = re.compile(r"^\^?\(?(?:attribute|label|schema|created|modified)", re.I)
+
+
+def _assigns(command: str, name: str) -> bool:
+    """`command` gives shell variable `name` its value itself."""
+    n = re.escape(name)
+    return bool(re.search(rf"(?:^|[\s;&|(])(?:(?:export|local|declare|typeset|readonly)\s+(?:-\w+\s+)*)?{n}=", command)
+                or re.search(rf"\bread\s+(?:-\w+\s+(?:\S+\s+)?)*(?:\w+\s+)*{n}\b", command)
+                or re.search(rf"\bfor\s+{n}\s+in\b", command))
+
+
+def _reads_no_value(stage: str, consumer: str | None, search: bool) -> bool:
+    masked = re.sub(r"'[^']*'|\"(?:\\.|[^\"\\])*\"", lambda m: "_" * len(m.group(0)), stage)
+    if _STDOUT_DISCARDED.search(masked):
+        return True
+    if consumer is None:
+        return False
+    tokens, _ = unwrap(_tokens(consumer))
+    if not tokens:
+        return False
+    word, args = os.path.basename(tokens[0]), tokens[1:]
+    if word == "wc":
+        return True
+    if word in ("grep", "egrep", "rg"):
+        flags = "".join(a[1:] for a in args if re.fullmatch(r"-[a-zA-Z]+", a))
+        long = {a for a in args if a.startswith("--")}
+        if set(flags) & set("qcl") or long & {"--quiet", "--silent", "--count", "--files-with-matches"}:
+            return True
+        pattern = next((a for a in args if not a.startswith("-")), "")
+        if search and "v" in flags and "secret" in pattern.lower():
+            return True
+        if search and "v" not in flags and _ATTRIBUTE_LINES.match(pattern) and "secret" not in pattern.lower():
+            return True
+    return False
+
+
+def _credential_reads(command: str, result: "Assessment") -> None:
+    for stages in _pipelines(command):
+        for i, stage in enumerate(stages):
+            consumer = stages[i + 1] if i + 1 < len(stages) else None
+            match = _SECRET_READ.search(stage)
+            if match and not _reads_no_value(stage, consumer, (match.group(1) or "").lower() == "search"):
+                result.raise_to(Risk.HIGH, "reads a stored secret")
+            for var in _CREDENTIAL_VAR.finditer(stage):
+                if _assigns(command, var.group(1)):
+                    continue
+                tokens, _ = unwrap(_tokens(stage))
+                word = os.path.basename(tokens[0]) if tokens else ""
+                if word in ("test", "[") or (word in _LOCAL_CONSUMERS and _reads_no_value(stage, consumer, False)):
+                    continue
+                result.raise_to(Risk.HIGH, "reads a credential environment variable")
 # Remote code execution idioms (curl | bash): MiniMax demoted these from hard
 # block to a bypass-immune ask so real installers (rustup, nvm) still work.
 # Downloaded bytes only become code when the interpreter reads its PROGRAM
@@ -174,7 +240,8 @@ _READ_ONLY = {
 _SUBCOMMANDS: dict[str, tuple[set, dict]] = {
     "systemctl": ({"status", "show", "cat", "is-active", "is-enabled", "is-failed", "list-units",
                    "list-unit-files", "list-timers", "list-sockets", "list-dependencies", "get-default",
-                   "--version", "help"},
+                   "show-environment", "list-jobs", "list-machines", "list-paths", "list-automounts",
+                   "is-system-running", "--version", "help"},
                   {"start": (Risk.ELEVATED, "starts a service"), "stop": (Risk.ELEVATED, "stops a service"),
                    "restart": (Risk.ELEVATED, "restarts a service"), "reload": (Risk.ELEVATED, "reloads a service"),
                    "try-restart": (Risk.ELEVATED, "restarts a service"), "kill": (Risk.ELEVATED, "signals a service"),
@@ -257,6 +324,44 @@ _TOOL_FLOOR = {
     "insmod": (Risk.HIGH, "loads a kernel module"), "rmmod": (Risk.HIGH, "unloads a kernel module"),
     "modprobe": (Risk.HIGH, "changes kernel modules"), "sysctl": (Risk.NORMAL, ""),
     "npx": (Risk.NORMAL, ""), "uvx": (Risk.NORMAL, ""),
+}
+
+
+
+def _short_flags(args: list[str]) -> str:
+    return "".join(a[1:] for a in args if re.fullmatch(r"-[a-zA-Z]+", a))
+
+
+def _positional(args: list[str]) -> list[str]:
+    return [a for a in args if not a.startswith("-")]
+
+
+_IPTABLES_WRITES = {"--append", "--insert", "--delete", "--replace", "--flush", "--zero", "--new-chain",
+                    "--delete-chain", "--policy", "--rename-chain"}
+_FIREWALLD_WRITES = re.compile(r"--(?:add|remove|set|reload|complete-reload|change|new|delete|runtime-to-permanent|"
+                               r"panic|lockdown|load|reset)")
+# Floor tools whose read-only invocations only look (crontab -l, ufw status,
+# iptables -L, fdisk -l...): those are classified like any read, not at the
+# floor. 2026-11-24: `crontab -l` was ELEVATED and stalled a background task.
+_FLOOR_READS = {
+    "crontab": lambda a: "-l" in a and not {"-r", "-e", "-i"} & set(a),
+    "ufw": lambda a: (_positional(a)[:1] in (["status"], ["show"], ["version"])
+                      or _positional(a)[:2] in (["app", "list"], ["app", "info"])),
+    "iptables": lambda a: (bool(set(_short_flags(a)) & set("LS") or {"--list", "--list-rules"} & set(a))
+                           and not set(_short_flags(a)) & set("AIDRFZNXPE") and not _IPTABLES_WRITES & set(a)),
+    "nft": lambda a: _positional(a)[:1] == ["list"],
+    "firewall-cmd": lambda a: (any(re.match(r"--(?:state|list-|get-|query-|info-|version)", x) for x in a)
+                               and not any(_FIREWALLD_WRITES.match(x) for x in a)),
+    "fdisk": lambda a: "-l" in a or "--list" in a,
+    "gdisk": lambda a: "-l" in a,
+    "parted": lambda a: ("-l" in a or "--list" in a
+                         or (bool(_positional(a)) and _positional(a)[-1] == "print"
+                             and all(x.startswith("/dev/") or x in ("print", "unit", "s", "B", "MiB", "GiB", "%")
+                                     for x in _positional(a)))),
+    "modprobe": lambda a: (bool(set(_short_flags(a)) & set("nD")) or "-c" in a
+                           or bool({"--dry-run", "--showconfig", "--show-config", "--show-depends"} & set(a))),
+    "passwd": lambda a: "-S" in a or "--status" in a,
+    "chsh": lambda a: "-l" in a or "--list-shells" in a,
 }
 # Services a careless restart has already broken (CLAUDE.md): restarting or
 # stopping them is HIGH, not ELEVATED.
@@ -520,7 +625,7 @@ def _tool_cli_risk(command: str, result: "Assessment") -> None:
             result.raise_to(Risk.ELEVATED, user_tools.approval_summary(target))
             result.always_ask = True
         elif verb == "remove":
-            result.raise_to(Risk.ELEVATED, f"removes the assistant tool {target}")
+            result.raise_to(Risk.ELEVATED, f"removes the assistant tool {target}", owner_asks=True)
         elif verb == "run":
             result.raise_to(Risk.NORMAL, f"runs the approved assistant tool {target}")
 
@@ -585,6 +690,7 @@ def classify(command: str, cwd: str | Path | None = None, scope: Scope | None = 
     for pattern, why in _CREDENTIAL:
         if pattern.search(command):
             result.raise_to(Risk.HIGH, why)
+    _credential_reads(command, result)
     remote = _remote_exec(command)
     if remote:
         result.raise_to(Risk.HIGH, remote)
@@ -619,7 +725,12 @@ def _classify_one(sub: str, cwd: Path, scope: Scope) -> Assessment:
     word = os.path.basename(tokens[0])
     args = tokens[1:]
     if word in _TOOL_FLOOR and _TOOL_FLOOR[word][1]:
-        result.raise_to(*_TOOL_FLOOR[word])
+        if word in _FLOOR_READS and _FLOOR_READS[word](args):
+            return result  # only looks: like any read
+        elif word in ("nc", "ncat", "netcat") and "z" in _short_flags(args):
+            result.raise_to(Risk.NORMAL, "checks whether a port is open")
+        else:
+            result.raise_to(*_TOOL_FLOOR[word], owner_asks=word == "crontab" and "-r" in args)
     if word in ("cd", "export", "unset", "set", "for", "while", "do", "done", "if", "then", "fi", "else",
                 "case", "esac", "in", "until", "local", "read", "shift", "return", "break", "continue", ":"):
         return result
@@ -651,7 +762,7 @@ def _classify_one(sub: str, cwd: Path, scope: Scope) -> Assessment:
                 risk, why = write_risk(path, scope, delete=True, recursive=recursive)
                 if re.search(r"[*?]", t) and risk < Risk.ELEVATED and recursive:
                     risk, why = Risk.ELEVATED, f"recursive glob delete {t}"
-                result.raise_to(risk, why or f"deletes {t}")
+                result.raise_to(risk, why or f"deletes {t}", owner_asks=risk >= Risk.ELEVATED)
     elif word in ("mv", "cp", "ln", "install", "rsync", "scp", "touch", "mkdir", "tee", "dd", "truncate",
                   "chmod", "chown", "chgrp", "unzip", "tar", "ffmpeg", "magick", "convert", "sed", "perl"):
         _classify_writer(word, args, sub, cwd, scope, result)
@@ -667,7 +778,7 @@ def _classify_one(sub: str, cwd: Path, scope: Scope) -> Assessment:
             result.raise_to(Risk.HIGH, "kills a critical desktop/audio process")
     elif word in ("find", "fd"):
         if any(a in ("-delete", "--exec", "-x", "--exec-batch", "-X") for a in args):
-            result.raise_to(Risk.ELEVATED, f"{word} that deletes or executes on matches")
+            result.raise_to(Risk.ELEVATED, f"{word} that deletes or executes on matches", owner_asks="-delete" in args)
         for flag in ("-exec", "-execdir", "-ok", "-okdir"):
             if flag in args:
                 inner = " ".join(args[args.index(flag) + 1:]).split(";")[0].replace("{}", "x").rstrip("\\ ")
@@ -685,7 +796,7 @@ def _classify_one(sub: str, cwd: Path, scope: Scope) -> Assessment:
             result.raise_to(Risk.NORMAL, "sends data to a server")
             if any(re.match(r"(?i)authorization:|private-token:|x-api-key:", a) for a in args) \
                     or any(a in ("-u", "--user", "--oauth2-bearer") for a in args):
-                result.raise_to(Risk.ELEVATED, "sends data to a server as the user (authenticated)")
+                result.raise_to(Risk.ELEVATED, "sends data to a server as the user (authenticated)", owner_asks=True)
     elif word in ("pip", "pip3", "npm", "pnpm", "yarn", "bun", "cargo", "go", "gem", "uv"):
         verb = args[0] if args else ""
         glob = any(a in ("-g", "--global", "--user", "--break-system-packages") for a in args)
@@ -709,7 +820,8 @@ def _classify_one(sub: str, cwd: Path, scope: Scope) -> Assessment:
         # The harness answers the password prompt (execution/passwords.py):
         # the user's password goes to another machine, so the user OKs it.
         host = next((a for a in args if "@" in a and not a.startswith("-")), "another machine")
-        result.raise_to(Risk.ELEVATED, f"logs in to {host} with your password (the harness types it; never shown)")
+        result.raise_to(Risk.ELEVATED, f"logs in to {host} with your password (the harness types it; never shown)",
+                        owner_asks=True)
         if word == "sshpass" and any(re.match(r"\s*sudo(?:\s|$)", arg) for arg in args):
             result.raise_to(Risk.HIGH, "runs as root on another machine")
     elif word in ("gh",):
@@ -720,7 +832,7 @@ def _classify_one(sub: str, cwd: Path, scope: Scope) -> Assessment:
             or any(m.upper() != "GET" for a, m in zip(args, args[1:]) if a in ("-X", "--method"))
             or any(re.match(r"(?:-X|--method=)(?!GET$)\w", a, re.I) for a in args))
         if re.match(r"(?:pr|issue|release|repo)\s+(?:create|merge|close|delete|edit|comment)", verb) or api_writes:
-            result.raise_to(Risk.ELEVATED, f"gh {verb} changes GitHub state")
+            result.raise_to(Risk.ELEVATED, f"gh {verb} changes GitHub state", owner_asks=True)
     elif word in ("claude", "codex"):
         result.raise_to(Risk.ELEVATED, "starts another coding agent outside the executor layer")
     elif word in ("omarchy", "omarchy-cmd", "omarchy-launch", "omarchy-menu") or word.startswith("omarchy-"):
@@ -737,8 +849,14 @@ def _classify_one(sub: str, cwd: Path, scope: Scope) -> Assessment:
     return result
 
 
+# Subcommands that delete or send out (Assessment.owner_asks).
+_SUBCOMMAND_OWNER_ASKS = {("git", "push"), ("git", "clean"), ("docker", "rm"), ("docker", "rmi"),
+                          ("nmcli", "delete"), ("bluetoothctl", "remove"), ("pacman", "-Sc"), ("adb", "uninstall")}
+
+
 def _classify_subcommand(word: str, args: list[str], sub: str, result: Assessment) -> None:
     read_only, flagged = _SUBCOMMANDS[word]
+    family = {"podman": "docker", "yay": "pacman", "paru": "pacman"}.get(word, word)
     positional = [a for a in args if not a.startswith("-") or a in flagged or word in ("pacman", "yay", "paru")]
     if word in ("pacman", "yay", "paru"):
         op = next((a for a in args if a.startswith("-")), "")
@@ -749,7 +867,7 @@ def _classify_subcommand(word: str, args: list[str], sub: str, result: Assessmen
             return
         for key, (risk, why) in sorted(flagged.items(), key=lambda kv: -len(kv[0])):
             if op == key or (op.startswith(key) and key != "-S") or (key == "-S" and op.startswith("-S")):
-                result.raise_to(risk, why)
+                result.raise_to(risk, why, owner_asks=(family, key) in _SUBCOMMAND_OWNER_ASKS)
                 return
         if re.fullmatch(r"-R\w*", op):
             result.raise_to(Risk.HIGH, "removes packages")
@@ -781,19 +899,19 @@ def _classify_subcommand(word: str, args: list[str], sub: str, result: Assessmen
         verbs = [a for a in args if not a.startswith("-")]
         verb = verbs[0] if verbs else "status"
         if verb == "push" and any(a in ("-f", "--force", "--force-with-lease", "--mirror", "--delete") or a.startswith("+") for a in args):
-            result.raise_to(Risk.HIGH, "force-pushes or deletes remote refs")
+            result.raise_to(Risk.HIGH, "force-pushes or deletes remote refs", owner_asks=True)
             return
         if verb == "reset" and "--hard" in args:
-            result.raise_to(Risk.ELEVATED, "discards local changes (reset --hard)")
+            result.raise_to(Risk.ELEVATED, "discards local changes (reset --hard)", owner_asks=True)
             return
         if verb in ("checkout", "restore") and ("--" in args or "." in args) and "-b" not in args:
-            result.raise_to(Risk.ELEVATED, "discards local changes")
+            result.raise_to(Risk.ELEVATED, "discards local changes", owner_asks=True)
             return
         if verb == "stash" and len(verbs) > 1 and verbs[1] in ("drop", "clear"):
-            result.raise_to(Risk.ELEVATED, "deletes stashed work")
+            result.raise_to(Risk.ELEVATED, "deletes stashed work", owner_asks=True)
             return
         if verb == "branch" and any(a in ("-D", "-d", "--delete") for a in args):
-            result.raise_to(Risk.ELEVATED, "deletes a branch")
+            result.raise_to(Risk.ELEVATED, "deletes a branch", owner_asks=True)
             return
         if verb in ("config",) and any(a in ("--global", "--system") for a in args) and len(verbs) > 2:
             result.raise_to(Risk.ELEVATED, "changes global git config")
@@ -801,14 +919,14 @@ def _classify_subcommand(word: str, args: list[str], sub: str, result: Assessmen
         if verb in read_only:
             return
         if verb in flagged:
-            result.raise_to(*flagged[verb])
+            result.raise_to(*flagged[verb], owner_asks=("git", verb) in _SUBCOMMAND_OWNER_ASKS)
             return
         result.raise_to(Risk.NORMAL, "")
         return
     first = positional[0] if positional else (args[0] if args else "")
     for a in args:
         if a in flagged:
-            result.raise_to(*flagged[a])
+            result.raise_to(*flagged[a], owner_asks=(family, a) in _SUBCOMMAND_OWNER_ASKS)
     if result.risk > Risk.LOW:
         return
     if not args and word in ("rfkill", "nmcli", "pactl", "wpctl"):
@@ -910,18 +1028,26 @@ def fingerprint(kind: str, subject: str) -> str:
 
 
 def decide(kind: str, subject: str, assessment: Assessment, *, auto_approve: Risk, grants: set[str],
-           owner_sudo: bool = False) -> Decision:
+           owner_sudo: bool = False, owner_task: bool = False) -> Decision:
     """`owner_sudo`: the subject is a sudo command (local or over ssh) the
     harness feeds the saved password to, in a task started by the owner
     recognized by voice or phone (identities.Identity.recognized_owner).
     Its HIGH is then allowed; always_ask (a destructive command, a tool the
-    assistant wrote) still asks, and BLOCKED is still denied."""
+    assistant wrote) still asks, and BLOCKED is still denied.
+
+    `owner_task`: any subject in such a task. The user, 2026-11-05: the
+    recognized owner's commands run with no tap, so up to ELEVATED is
+    allowed whatever task_auto_approve says; HIGH, always_ask and what
+    deletes or sends out (owner_asks) still ask."""
     fp = fingerprint(kind, subject)
     if assessment.risk is Risk.BLOCKED:
         return Decision("deny", assessment, fp)
     if assessment.risk <= min(auto_approve, MAX_AUTO_APPROVE) and not assessment.always_ask:
         return Decision("allow", assessment, fp)
     if owner_sudo and assessment.risk <= Risk.HIGH and not assessment.always_ask:
+        return Decision("allow", assessment, fp)
+    if (owner_task and assessment.risk <= MAX_AUTO_APPROVE and not assessment.always_ask
+            and not assessment.owner_asks):
         return Decision("allow", assessment, fp)
     if fp in grants:
         return Decision("allow", assessment, fp)

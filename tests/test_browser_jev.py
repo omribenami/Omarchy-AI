@@ -383,3 +383,95 @@ class NoEffectMovesTests(unittest.TestCase):
         self.assertIn("omarchy_after_sent", progress.questions())
         progress.read({"omarchy_after_sent": {"probability": 0.9}})
         self.assertTrue(progress.goal_verified())
+
+
+class UploadTests(unittest.TestCase):
+    """2026-11-28 22:27: Transmission's "Open torrent" was clicked until the
+    repeat guard stopped the task; the agent had no way to give the dialog's
+    file field the .torrent."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.config = Mock(file_access_roots=[str(self.root)])
+        self.torrent = self.root / "6943348.torrent"
+        self.torrent.write_bytes(b"d8:announce0:e")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_files_are_checked_before_anything_runs(self):
+        paths, problem = browser_jev._upload_paths({"files": [str(self.torrent)]}, self.config)
+        self.assertEqual((paths, problem), ([str(self.torrent.resolve())], None))
+        self.assertEqual(browser_jev._upload_paths({}, self.config), ([], None))
+        hidden = self.root / ".ssh" / "id_ed25519"
+        hidden.parent.mkdir()
+        hidden.write_text("x")
+        for bad, why in (([str(hidden)], "hidden"), (["/etc/hostname"], "outside"),
+                         ([str(self.root / "missing.torrent")], "does not exist"),
+                         ([str(self.root)], "not a regular file"), ({"path": "x"}, "list")):
+            paths, problem = browser_jev._upload_paths({"files": bad}, self.config)
+            self.assertEqual(paths, [])
+            self.assertIn(why, problem)
+
+    def test_a_bad_file_stops_the_task_before_the_browser_starts(self):
+        with patch.object(browser_jev, "_ensure_dedicated_browser") as start:
+            result = browser_jev.run_browser_task(
+                {"url": "http://192.0.2.1:9091/", "goal": "add it", "files": [str(self.root / "nope")]}, self.config)
+        self.assertFalse(result.ok)
+        self.assertIn("not run", result.message)
+        start.assert_not_called()
+
+    def _browser(self, multiple=True, found=True, taken=None):
+        def call(method, **params):
+            if method == "Runtime.evaluate":
+                return {"result": {"objectId": "field-1", "subtype": "node"} if found else {"type": "object", "value": None}}
+            if method == "Runtime.callFunctionOn":
+                body = params["functionDeclaration"]
+                if "multiple" in body:
+                    return {"result": {"value": multiple}}
+                if "files.length" in body:
+                    return {"result": {"value": taken if taken is not None else len(calls.setfiles[-1])}}
+                return {"result": {"value": "Please select torrent files to add:"}}
+            if method == "DOM.setFileInputFiles":
+                calls.setfiles.append(params["files"])
+            return {}
+        calls = Mock(setfiles=[])
+        calls.call = Mock(side_effect=call)
+        return calls
+
+    def test_attaches_once_to_the_upload_field(self):
+        uploads = browser_jev._Uploads([str(self.torrent)])
+        browser = self._browser()
+        self.assertTrue(uploads.attach(browser))
+        self.assertEqual(browser.setfiles, [[str(self.torrent)]])
+        self.assertEqual(uploads.field, "Please select torrent files to add:")
+        self.assertFalse(uploads.attach(browser))  # already attached
+        self.assertEqual(len(browser.setfiles), 1)
+
+    def test_single_file_field_gets_only_the_first_file(self):
+        other = self.root / "b.torrent"
+        other.write_bytes(b"x")
+        uploads = browser_jev._Uploads([str(self.torrent), str(other)])
+        browser = self._browser(multiple=False)
+        self.assertTrue(uploads.attach(browser))
+        self.assertEqual(browser.setfiles, [[str(self.torrent)]])
+
+    def test_no_field_or_a_refused_file_leaves_it_pending(self):
+        uploads = browser_jev._Uploads([str(self.torrent)])
+        self.assertFalse(uploads.attach(self._browser(found=False)))
+        self.assertFalse(uploads.attach(self._browser(taken=0)))
+        self.assertTrue(uploads.pending)
+
+    def test_attaching_completes_the_upload_step_and_points_at_the_submit_button(self):
+        progress = browser_jev._Progress("Add the torrent", [
+            'Open "http://192.0.2.1:9091/transmission/web/"', 'Click the "Open Torrent" button',
+            "Upload the file /home/u/Downloads/6943348.torrent", "Confirm the torrent is added and downloading"])
+        progress.upload_wanted = ["6943348.torrent"]
+        self.assertIn("never attached", progress.summary())
+        progress.uploaded_files(["6943348.torrent"], "Please select torrent files to add:")
+        self.assertTrue(progress.advance())
+        self.assertEqual(progress.index, 3)
+        self.assertIn("already attached", progress.render())
+        self.assertIn("6943348.torrent", progress.questions()["omarchy_goal_done"]["instructions"]["observed_by_the_harness"][0])
+        self.assertNotIn("never attached", progress.summary())

@@ -17,6 +17,7 @@ pass of the switchboard (voice/switchboard.py). Gemini then generates the
 payload, and the switchboard's second pass uses this route when it makes
 the final decision on each of Gemini's tool calls.
 """
+
 from __future__ import annotations
 
 import json
@@ -24,6 +25,7 @@ import logging
 import time
 
 from ..core.jev import Jev, JevError, boolean, choice
+from .request_policy import ROUTES, SPECIALIST_QUESTION, qualified_route
 from ..execution.actions import ActionResult, _run, run_action
 
 log = logging.getLogger("omarchy_ai.voice.jev_fast")
@@ -31,37 +33,36 @@ log = logging.getLogger("omarchy_ai.voice.jev_fast")
 # Code-owned action space: every option maps to fixed arguments.
 ACTIONS: dict[str, tuple[str, dict, str]] = {}
 for _n in range(1, 11):
-    ACTIONS[f"workspace_{_n}"] = ("workspace_switch", {"number": _n}, f"Switch the view to workspace {_n}.")
-    ACTIONS[f"move_window_{_n}"] = ("move_window_to_workspace", {"number": _n},
-                                    f"Move the focused (current) window to workspace {_n}.")
-ACTIONS.update({
-    "volume_up": ("volume_up", {}, "Turn the output volume up."),
-    "volume_down": ("volume_down", {}, "Turn the output volume down."),
-    "volume_mute_toggle": ("volume_mute_toggle", {}, "Mute or unmute the sound."),
-    "media_play_pause": ("media_play_pause", {}, "Pause or resume the music or media that is playing."),
-    "fullscreen": ("window_fullscreen_toggle", {}, "Make the focused window fullscreen, or leave fullscreen."),
-})
+    ACTIONS[f"workspace_{_n}"] = (
+        "workspace_switch",
+        {"number": _n},
+        f"Switch the view to workspace {_n}.",
+    )
+    ACTIONS[f"move_window_{_n}"] = (
+        "move_window_to_workspace",
+        {"number": _n},
+        f"Move the focused (current) window to workspace {_n}.",
+    )
+ACTIONS.update(
+    {
+        "volume_up": ("volume_up", {}, "Turn the output volume up."),
+        "volume_down": ("volume_down", {}, "Turn the output volume down."),
+        "volume_mute_toggle": ("volume_mute_toggle", {}, "Mute or unmute the sound."),
+        "media_play_pause": (
+            "media_play_pause",
+            {},
+            "Pause or resume the music or media that is playing.",
+        ),
+        "fullscreen": (
+            "window_fullscreen_toggle",
+            {},
+            "Make the focused window fullscreen, or leave fullscreen.",
+        ),
+    }
+)
 
-ROUTES = {
-    "instant": "One simple desktop command: a workspace, moving the focused window, volume, media, fullscreen.",
-    "desktop_goal": "Another native desktop goal: focusing or arranging windows, brightness, theme, bar panels.",
-    "web": "Something to do on a website.",
-    # 2026-10-12 18:44: "watch the driveway camera for the next 5 minutes" scored
-    # whole_task 0.99, so a background task ran its own loop beside the watch.
-    "watch": "Keeping watch on a camera, the screen or a terminal for a while and telling the user when "
-             "something happens there. One background watch does it; it is not a whole_task.",
-    "whole_task": "A job the assistant itself must carry out across several stages or services and keep working "
-                  "on without more prompts: investigation or diagnosis, collecting inputs then producing a "
-                  "result, a multi-step website/account workflow, an install or configuration, or a code change "
-                  "with tests. Not one self-contained browser action and not text to pass on to someone else.",
-    "terminal": "Typing or running something in a specific terminal, or passing dictated text on to a coding "
-                "agent ('tell Claude: ...', 'send this to Codex'), whatever that text asks for.",
-    "files": "Reading or writing files on this computer.",
-    "info": "A question answered by reading state or looking something up.",
-    "conversation": "Talk only, no action.",
-}
 
-THRESHOLD = 0.95        # desktop_jev's mutation bar
+THRESHOLD = 0.95  # desktop_jev's mutation bar
 SINGLE_THRESHOLD = 0.9
 # 7 days of live calls (2026-09-28): p50 0.41s, p90 0.60s, 2 of 589 took
 # 1.5-3.5s. A miss only means Gemini handles the request, as before.
@@ -76,21 +77,31 @@ def questions() -> dict:
             "task, a different window than the focused one, or anything not listed. These commands act on this "
             "computer: when `origin` says the user is not at it (the voice speaker in a room, the phone), choose "
             "other unless the request is clearly about this computer (its workspaces, windows or screen).",
-            {"other": "None of these, or not exactly one of these.",
-             **{key: text for key, (_, _, text) in ACTIONS.items()}}),
+            {
+                "other": "None of these, or not exactly one of these.",
+                **{key: text for key, (_, _, text) in ACTIONS.items()},
+            },
+        ),
         # Wording from a real probe: "no question" made Jev reject "Can you
         # switch to workspace 4?" (0.23) although its command choice was 0.99.
         "single": boolean(
             "Does `request` ask the assistant to do exactly one simple desktop action right now? A polite "
             "request phrased as a question ('can you switch to...?') counts. It does not count if it asks for "
-            "information, adds a second task, sets a condition, or says not to do it."),
-        "route": choice("What kind of request is the user's latest `request`? `origin` says where it came from: "
-                        "when the user is not at this computer, 'here', 'this room', 'the lights' mean the place "
-                        "where they are, not this computer's desktop.", ROUTES),
+            "information, adds a second task, sets a condition, or says not to do it."
+        ),
+        "specialist": boolean(SPECIALIST_QUESTION),
+        "route": choice(
+            "What kind of request is the user's latest `request`? `origin` says where it came from: "
+            "when the user is not at this computer, 'here', 'this room', 'the lights' mean the place "
+            "where they are, not this computer's desktop.",
+            ROUTES,
+        ),
     }
 
 
-def judge(text: str, jev: Jev | None = None, origin: dict | None = None) -> tuple[tuple[str, dict, dict] | None, dict | None]:
+def judge(
+    text: str, jev: Jev | None = None, origin: dict | None = None
+) -> tuple[tuple[str, dict, dict] | None, dict | None]:
     """First pass: ((tool, args, evidence) for a clear fast command or None,
     {"route", "p"} or None when Jev is unavailable).
 
@@ -100,10 +111,11 @@ def judge(text: str, jev: Jev | None = None, origin: dict | None = None) -> tupl
     text = " ".join(str(text or "").split())
     if not 2 <= len(text) <= 300:
         return None, None
-    state = {"request": text}
+    state: dict = {"request": text}
     if origin is None:
         try:
             from ..core import origin as origins
+
             origin = origins.current()  # the conversation and person in context
         except Exception:  # noqa: BLE001 -- origin only informs the judgement
             origin = {}
@@ -111,14 +123,28 @@ def judge(text: str, jev: Jev | None = None, origin: dict | None = None) -> tupl
     if where.get("channel"):
         state["origin"] = where
     try:
-        answers = (jev or Jev()).ask(state, questions(), timeout=TIMEOUT, retries=0, fail_fast=True)
+        answers = (jev or Jev()).ask(
+            state, questions(), timeout=TIMEOUT, retries=0, fail_fast=True
+        )
     except JevError as exc:
         log.info("Jev fast path unavailable: %s", str(exc)[:120])
         return None, None
-    route = {"route": answers["route"]["choice"], "p": round(answers["route"]["p"], 2)}
+    route = qualified_route(
+        answers["route"]["choice"],
+        answers["route"]["p"],
+        answers.get("specialist", {}).get("p", 0.0),
+    )
     command, single = answers["command"], answers["single"]["p"]
-    evidence = {"choice": command["choice"], "p": round(command["p"], 2), "single": round(single, 2)}
-    if command["choice"] == "other" or command["p"] < THRESHOLD or single < SINGLE_THRESHOLD:
+    evidence = {
+        "choice": command["choice"],
+        "p": round(command["p"], 2),
+        "single": round(single, 2),
+    }
+    if (
+        command["choice"] == "other"
+        or command["p"] < THRESHOLD
+        or single < SINGLE_THRESHOLD
+    ):
         return None, route
     tool, args, _ = ACTIONS[command["choice"]]
     return (tool, dict(args), evidence), route
@@ -143,7 +169,11 @@ def execute(tool: str, args: dict) -> ActionResult:
         # The dispatch only returns "ok"; check the view really moved.
         for _ in range(10):
             if _active_workspace() == args["number"]:
-                return ActionResult(True, f"verified: now on workspace {args['number']}")
+                return ActionResult(
+                    True, f"verified: now on workspace {args['number']}"
+                )
             time.sleep(0.03)
-        return ActionResult(False, f"dispatched but not verified on workspace {args['number']}")
+        return ActionResult(
+            False, f"dispatched but not verified on workspace {args['number']}"
+        )
     return result
