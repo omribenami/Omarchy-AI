@@ -44,7 +44,7 @@ KEY_DIR = Path("/etc/flux/approve")
 PAM_SUDO = Path("/etc/pam.d/sudo")
 _MAX_KEY_FILE = 16 << 10
 _MAX_FIELD = 256
-_MAX_LINE = 64 << 10
+_MAX_LINE = 8 << 20  # fluxd's state reply carries clipboard and screen data: 95 KB by 2026-12
 # fluxd's approve_timeout is 5-120 s (20 by default); the phone answers within it.
 _MAX_WAIT = 130
 _FUTURE = 5
