@@ -11,7 +11,6 @@ import logging
 import os
 import re
 import shutil
-import socket
 import subprocess
 import time
 from pathlib import Path
@@ -30,7 +29,14 @@ _VENV_PYTHON = str(_REPO_ROOT / ".venv" / "bin" / "python")
 # too without a circular import between registry.py and this file.
 _SIGNALING_PORT = 8765
 _APK_PATH = (
-    _REPO_ROOT / "android-receiver" / "app" / "build" / "outputs" / "apk" / "debug" / "app-debug.apk"
+    _REPO_ROOT
+    / "android-receiver"
+    / "app"
+    / "build"
+    / "outputs"
+    / "apk"
+    / "debug"
+    / "app-debug.apk"
 )
 # Records the source fingerprint (see _source_fingerprint) the APK at
 # _APK_PATH was actually built from, so _ensure_receiver_apk_built can tell
@@ -48,14 +54,17 @@ _pending_pair_target: dict | None = None
 
 # --- Android TV casting -------------------------------------------------
 
-def _port_listening(port: int) -> bool:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.settimeout(0.5)
-        try:
-            s.connect(("127.0.0.1", port))
+
+def _signaling_ready(url: str) -> bool:
+    """Validate WebSocket readiness without registering or replacing a peer."""
+    from websockets.exceptions import WebSocketException
+    from websockets.sync.client import connect
+
+    try:
+        with connect(url, open_timeout=1, close_timeout=1, proxy=None):
             return True
-        except OSError:
-            return False
+    except (OSError, TimeoutError, WebSocketException):
+        return False
 
 
 def _looks_like_address(s: str) -> bool:
@@ -96,7 +105,9 @@ def _match_device(target: str, devices: list[dict]) -> tuple[dict | None, list[d
     from .. import naming
 
     by_address = {d["address"]: d for d in devices}
-    key, keys = naming.match(target, {d["address"]: [d["name"], *(d.get("aliases") or [])] for d in devices})
+    key, keys = naming.match(
+        target, {d["address"]: [d["name"], *(d.get("aliases") or [])] for d in devices}
+    )
     if key is not None:
         return by_address[key], []
     options = [by_address[k] for k in keys]
@@ -142,11 +153,13 @@ def _resolve_cast_target(target: str | None) -> tuple[str | None, ActionResult |
             if devices:
                 names = ", ".join(d["name"] for d in devices)
                 return None, ActionResult(
-                    False, f"no TV named '{target}' found on the network right now. Available: {names}. "
-                           "Call start_casting again with one of these names as the target."
+                    False,
+                    f"no TV named '{target}' found on the network right now. Available: {names}. "
+                    "Call start_casting again with one of these names as the target.",
                 )
             return None, ActionResult(
-                False, f"no TV named '{target}' found, and no TVs are currently discoverable on the network"
+                False,
+                f"no TV named '{target}' found, and no TVs are currently discoverable on the network",
             )
         # Only "the TV": the same as no target.
 
@@ -171,7 +184,9 @@ def _resolve_cast_target(target: str | None) -> tuple[str | None, ActionResult |
 
     fallback = discovery.fallback_tv()
     if not fallback:
-        return None, ActionResult(False, "no TVs are currently discoverable on the network")
+        return None, ActionResult(
+            False, "no TVs are currently discoverable on the network"
+        )
     log.info("no TVs currently online; falling back to last-known TV %s", fallback)
     return fallback, None
 
@@ -188,6 +203,7 @@ def list_cast_targets(args: dict) -> ActionResult:
 
 def start_casting(args: dict) -> ActionResult:
     from ...display import session
+
     try:
         with session.locked():
             return _start_casting(args)
@@ -203,9 +219,14 @@ def _start_casting(args: dict) -> ActionResult:
     tv_addr, err = _resolve_cast_target((args.get("target") or "").strip() or None)
     if err is not None:
         return err
+    assert tv_addr is not None
     host = tv_addr.split(":")[0]
     previous = session.target()
-    if session.active() and previous == host and session.read_state().get("state") == "connected":
+    if (
+        session.active()
+        and previous == host
+        and session.read_state().get("state") == "connected"
+    ):
         registry.mark_connected(host)
         tv_overlay.hide_tracking()
         return ActionResult(True, f"already casting to {tv_addr}")
@@ -234,36 +255,83 @@ def _start_casting(args: dict) -> ActionResult:
     if not r.ok:
         return failed(r.message)
 
-    if not _port_listening(_SIGNALING_PORT):
-        subprocess.run([
-            "systemd-run", "--user", "--collect", "--unit=omarchy-ai-signaling.service",
-            f"--working-directory={_REPO_ROOT}", "--property=Restart=on-failure",
-            "--property=RestartSec=2", "--", _VENV_PYTHON, "-m", "omarchy_ai.display.signaling",
-        ], check=True, capture_output=True, text=True, timeout=10)
+    signaling_host = session.local_address(host)
+    signaling_url = f"ws://{signaling_host}:{_SIGNALING_PORT}"
+    if not _signaling_ready(signaling_url):
+        subprocess.run(
+            [
+                "systemd-run",
+                "--user",
+                "--collect",
+                "--unit=omarchy-ai-signaling.service",
+                f"--working-directory={_REPO_ROOT}",
+                "--property=Restart=on-failure",
+                "--property=RestartSec=2",
+                "--",
+                _VENV_PYTHON,
+                "-m",
+                "omarchy_ai.display.signaling",
+                "--host",
+                signaling_host,
+                "--port",
+                str(_SIGNALING_PORT),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
         for _ in range(20):
-            if _port_listening(_SIGNALING_PORT):
+            if _signaling_ready(signaling_url):
                 break
-            time.sleep(.25)
+            time.sleep(0.25)
         else:
             return failed("signaling server failed to start")
 
     # Explicitly reconnect a warm Activity as well as a cold launch, using
     # the desktop address routed to this TV rather than a baked-in IP.
-    r = _run(["adb", "-s", tv_addr, "shell", "am", "start", "-W", "-n",
-              "ai.omarchy.receiver/.MainActivity", "--es", "signaling_host",
-              session.local_address(host)], timeout=12)
+    r = _run(
+        [
+            "adb",
+            "-s",
+            tv_addr,
+            "shell",
+            "am",
+            "start",
+            "-W",
+            "-n",
+            "ai.omarchy.receiver/.MainActivity",
+            "--es",
+            "signaling_host",
+            signaling_host,
+        ],
+        timeout=12,
+    )
     if not r.ok or "Error:" in r.message or "Exception" in r.message:
         return failed(f"could not launch receiver: {r.message}")
     try:
-        session.start([_VENV_PYTHON, "-u", str(_REPO_ROOT / "scripts/spike_cast_sender.py")],
-                      str(_REPO_ROOT), host)
+        session.start(
+            [
+                _VENV_PYTHON,
+                "-u",
+                str(_REPO_ROOT / "scripts/spike_cast_sender.py"),
+                "--signaling-url",
+                signaling_url,
+            ],
+            str(_REPO_ROOT),
+            host,
+        )
         connected, detail = session.wait_connected()
         if not connected and session.active():
             # The sender restarts itself (Restart=on-failure) when its first
             # signaling try fails: 2026-10-29 21:14 it was reconnecting as this
             # wait ran out, the user was told mirroring failed, and a
             # background task then found it working.
-            log.info("cast to %s: not connected yet (%s); the sender is still trying, waiting once more", host, detail)
+            log.info(
+                "cast to %s: not connected yet (%s); the sender is still trying, waiting once more",
+                host,
+                detail,
+            )
             connected, detail = session.wait_connected()
         if not connected:
             session.stop()
@@ -275,13 +343,14 @@ def _start_casting(args: dict) -> ActionResult:
         raise
     registry.mark_connected(host)
     tv_overlay.select(host)
-    time.sleep(.8)
+    time.sleep(0.8)
     tv_overlay.hide_tracking()
     return ActionResult(True, f"casting connected to the TV at {tv_addr}")
 
 
 def stop_casting(args: dict) -> ActionResult:
     from ...display import registry, tv_overlay, session
+
     try:
         with session.locked():
             host = session.target()
@@ -316,7 +385,9 @@ def _source_fingerprint() -> str:
 
 
 def _aapt_path() -> str | None:
-    sdk_root = Path(os.environ.get("ANDROID_SDK_ROOT") or (Path.home() / "Android" / "Sdk"))
+    sdk_root = Path(
+        os.environ.get("ANDROID_SDK_ROOT") or (Path.home() / "Android" / "Sdk")
+    )
     build_tools = sdk_root / "build-tools"
     if not build_tools.is_dir():
         return None
@@ -343,7 +414,10 @@ def _local_apk_version() -> str | None:
 def _installed_receiver_version(adb_addr: str) -> str | None:
     """versionName currently installed on a given TV, read live via
     dumpsys -- never cached, since the whole point is catching drift."""
-    r = _run(["adb", "-s", adb_addr, "shell", "dumpsys", "package", "ai.omarchy.receiver"], timeout=10)
+    r = _run(
+        ["adb", "-s", adb_addr, "shell", "dumpsys", "package", "ai.omarchy.receiver"],
+        timeout=10,
+    )
     if not r.ok:
         return None
     m = re.search(r"versionName=(\S+)", r.message)
@@ -352,9 +426,14 @@ def _installed_receiver_version(adb_addr: str) -> str | None:
 
 def _ensure_receiver_apk_built() -> ActionResult:
     fingerprint = _source_fingerprint()
-    marker = _APK_BUILD_MARKER.read_text().strip() if _APK_BUILD_MARKER.exists() else None
+    marker = (
+        _APK_BUILD_MARKER.read_text().strip() if _APK_BUILD_MARKER.exists() else None
+    )
     if _APK_PATH.exists() and fingerprint and marker == fingerprint:
-        return ActionResult(True, f"receiver APK already built and current ({_APK_PATH.stat().st_size} bytes)")
+        return ActionResult(
+            True,
+            f"receiver APK already built and current ({_APK_PATH.stat().st_size} bytes)",
+        )
     gradlew = _REPO_ROOT / "android-receiver" / "gradlew"
     if not gradlew.exists():
         if _APK_PATH.exists():
@@ -363,10 +442,14 @@ def _ensure_receiver_apk_built() -> ActionResult:
                 f"receiver APK exists but android-receiver/gradlew is missing -- "
                 f"can't confirm it's current ({_APK_PATH.stat().st_size} bytes)",
             )
-        return ActionResult(False, "android-receiver/gradlew not found -- can't build the receiver app")
+        return ActionResult(
+            False, "android-receiver/gradlew not found -- can't build the receiver app"
+        )
     log.info(
         "receiver APK %s; building via ./gradlew assembleDebug",
-        "missing" if not _APK_PATH.exists() else "stale (source changed since last build)",
+        "missing"
+        if not _APK_PATH.exists()
+        else "stale (source changed since last build)",
     )
     # cwd matters here, confirmed live: gradlew invoked by absolute path
     # with no cwd fails with "Directory '...' does not contain a Gradle
@@ -397,11 +480,14 @@ def _install_or_update_receiver(adb_addr: str) -> ActionResult:
     local_version = _local_apk_version()
     installed_version = _installed_receiver_version(adb_addr)
     if local_version and installed_version and local_version == installed_version:
-        return ActionResult(True, f"receiver on {adb_addr} is already up to date (v{installed_version})")
+        return ActionResult(
+            True, f"receiver on {adb_addr} is already up to date (v{installed_version})"
+        )
     r = _run(["adb", "-s", adb_addr, "install", "-r", str(_APK_PATH)], timeout=120)
     if not r.ok:
         return ActionResult(
-            False, f"found the receiver already set up on {adb_addr}, but reinstalling it failed: {r.message}"
+            False,
+            f"found the receiver already set up on {adb_addr}, but reinstalling it failed: {r.message}",
         )
     new_version = local_version or "unknown"
     was = f"v{installed_version}" if installed_version else "an earlier build"
@@ -447,7 +533,11 @@ def _reachable_target_for_install(target: str | None) -> str | None:
     devices = _discover_androidtv_devices()
     addr = None
     if target:
-        match, _ = _match_device(target, devices) if devices and not _looks_like_address(target) else (None, [])
+        match, _ = (
+            _match_device(target, devices)
+            if devices and not _looks_like_address(target)
+            else (None, [])
+        )
         if match is not None:
             addr = f"{match['address']}:5555"
         elif _looks_like_address(target):
@@ -596,11 +686,16 @@ def install_receiver_on_tv(args: dict) -> ActionResult:
 
     r = _run(["adb", "connect", connect_addr], timeout=8)
     if not r.ok or "connected" not in r.message.lower():
-        return ActionResult(False, f"paired, but could not adb connect to {connect_addr}")
+        return ActionResult(
+            False, f"paired, but could not adb connect to {connect_addr}"
+        )
 
     r = _run(["adb", "-s", connect_addr, "install", "-r", str(_APK_PATH)], timeout=120)
     if not r.ok:
-        return ActionResult(False, f"connected to {connect_addr}, but installing the receiver app failed: {r.message}")
+        return ActionResult(
+            False,
+            f"connected to {connect_addr}, but installing the receiver app failed: {r.message}",
+        )
 
     return ActionResult(
         True,

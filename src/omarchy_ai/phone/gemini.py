@@ -45,10 +45,49 @@ SHARE_FILE_DECLARATION = {
     }, 'required': ['path']},
     'behavior': 'BLOCKING',
 }
+SHOW_ON_SCREEN_DECLARATION = {
+    'name': 'show_on_screen',
+    'description': ('Show pictures or a web page on the screen of this phone call, in front of the voice view, '
+                    'while you keep talking. Use it whenever seeing helps the user decide or understand: search '
+                    'results with pictures, a photo, a camera snapshot, a diagram, a 3D model viewer page. '
+                    'Pictures appear numbered 1..N in the order given, so the user can answer "number 2". '
+                    'Each image is a web address (https://...) or the absolute path of a picture file on this '
+                    'computer. close=true takes it off the screen. Tools that already show their results on '
+                    'the phone (e.g. the forge tool) do not need this.'),
+    'parameters_json_schema': {'type': 'object', 'properties': {
+        'title': {'type': 'string', 'description': 'Short title above the pictures or page.'},
+        'images': {'type': 'array', 'description': 'Pictures to show, in order (at most 12).', 'items': {
+            'type': 'object', 'properties': {
+                'src': {'type': 'string', 'description': 'Web address of the picture, or an absolute file path.'},
+                'caption': {'type': 'string', 'description': 'Short caption under it.'},
+            }, 'required': ['src']}},
+        'url': {'type': 'string', 'description': 'A web page to show instead of pictures (http/https).'},
+        'close': {'type': 'boolean', 'description': 'True to take the picture or page off the screen.'},
+    }},
+    'behavior': 'BLOCKING',
+}
 _slots = threading.BoundedSemaphore(2)
 # Phone calls in progress: (their loop, adapter, set once the call is saved).
 _calls: list = []
 _calls_lock = threading.Lock()
+# Calls that can show something on the phone's call screen: (their loop, emit).
+_screens: list = []
+
+
+def display(events: list) -> int:
+    """Sends display events (phone/display.py) to the screen of every phone call in progress;
+    the call keeps talking. Returns how many calls got them."""
+    with _calls_lock:
+        screens = list(_screens)
+    sent = 0
+    for loop, emit in screens:
+        try:
+            for event in events:
+                loop.call_soon_threadsafe(emit, event)
+            sent += 1
+        except RuntimeError:  # its loop already closed
+            pass
+    return sent
 
 
 def _end_previous_calls(timeout: float = 3.0) -> None:
@@ -218,6 +257,27 @@ async def _serve(config, sdp, answer, cancelled, conversation='', identity=None)
         if content.turn_complete or content.interrupted:
             emit({'type': 'response.event', 'event': {'type': 'response.completed'}})
     adapter.on_message = notify
+    screen = (asyncio.get_running_loop(), emit)
+    with _calls_lock:
+        _screens.append(screen)
+
+    def show_on_screen(args):
+        from ..execution.actions import ActionResult
+        from . import display as phone_display
+        try:
+            events = phone_display.events(dict(args or {}))
+        except phone_display.DisplayError as exc:
+            return ActionResult(False, f"Nothing shown: {exc}")
+        if channel is None or channel.readyState != 'open':
+            return ActionResult(False, "Nothing shown: this call has no screen link (the phone app is too old or still connecting).")
+        for event in events:
+            screen[0].call_soon_threadsafe(emit, event)
+        if events[0]['type'] == 'omarchy.display.close':
+            return ActionResult(True, 'Taken off the phone screen.')
+        count = len(events[0].get('images') or [])
+        what = f'{count} picture(s), numbered 1-{count}' if count else 'the page'
+        return ActionResult(True, f'Showing {what} on the phone screen, in front of the call. The user can see it now.')
+    adapter.extra_tools['show_on_screen'] = show_on_screen
 
     @peer.on('track')
     def track_received(track):
@@ -360,6 +420,7 @@ async def _serve(config, sdp, answer, cancelled, conversation='', identity=None)
                 # Where the user is: the phone, not at this computer (core/origin.py).
                 live_config['system_instruction'] += origin_note(conversation or None, 'phone-voice')
                 live_config['tools'][0]['function_declarations'].append(dict(SHARE_FILE_DECLARATION))
+                live_config['tools'][0]['function_declarations'].append(dict(SHOW_ON_SCREEN_DECLARATION))
                 async with live_connect(client, config, model, live_config) as session:
                     if not answer.done():
                         agenda.mark_briefed()  # this prompt carried the heartbeat's pending results
@@ -426,6 +487,11 @@ async def _serve(config, sdp, answer, cancelled, conversation='', identity=None)
                                              + '. Please reconnect.'}})
     finally:
         try:
+            # Its running house actions (and an unlock under way) finish and
+            # report through the outbox instead of being cancelled with this
+            # call's tasks, as the desktop conversation's do (2026-11-11 19:11:
+            # the screen unlocked after the phone call ended; nobody was told).
+            adapter._release_house_calls()
             from ..core import agenda
             agenda.detach_call(adapter)
             agenda.mark_delivered(adapter.acknowledged_ids())  # heard and answered on this call
@@ -444,6 +510,8 @@ async def _serve(config, sdp, answer, cancelled, conversation='', identity=None)
             with _calls_lock:
                 if call in _calls:
                     _calls.remove(call)
+                if screen in _screens:
+                    _screens.remove(screen)
             call[2].set()
 
 

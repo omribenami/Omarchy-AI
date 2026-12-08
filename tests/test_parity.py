@@ -62,7 +62,8 @@ ALLOWED = {
             "+share_file": "attaches a desktop file to the phone chat; only a phone has that chat"
         },
         "phone-gemini": {
-            "+share_file": "attaches a desktop file to the phone chat; only a phone has that chat"
+            "+share_file": "attaches a desktop file to the phone chat; only a phone has that chat",
+            "+show_on_screen": "pictures or a page on the phone call's own screen; only a phone call has one",
         },
         "gateway-pipeline": {
             "-end_conversation": "it ends on its exit phrases before any model call (OmarchySession._check_exit_phrase)"
@@ -443,6 +444,10 @@ class ParityCase(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
         for patcher in (
+            patch(
+                "omarchy_ai.execution.actions.desktop._screen_locked",
+                return_value=False,
+            ),
             patch.object(identities, "PATH", root / "identities.json"),
             patch.object(outbox, "LEDGER_PATH", root / "outbox.json"),
             patch.object(extensions, "heard", AsyncMock(return_value=False)),
@@ -682,7 +687,10 @@ class ToolSetParity(unittest.TestCase):
             "gateway-realtime": self.gateway_realtime(config),
             "typed-chat": self.gemini(config, "chat"),
             "phone-gemini": self.gemini(config, "phone")
-            | {phone_gemini.SHARE_FILE_DECLARATION["name"]},
+            | {
+                phone_gemini.SHARE_FILE_DECLARATION["name"],
+                phone_gemini.SHOW_ON_SCREEN_DECLARATION["name"],
+            },
             "satellite": self.gemini(config),
             "gateway-pipeline": self.pipeline_tools(config),
         }
