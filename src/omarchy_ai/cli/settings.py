@@ -145,7 +145,18 @@ SETTABLE = (
 # validate this field itself, it just passes it through), just enough to
 # give the settings panel a sensible picker. The user's own current value
 # is always included even if it isn't in this list.
-KNOWN_VOICES = ["marin", "cedar", "alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse"]
+KNOWN_VOICES = [
+    "marin",
+    "cedar",
+    "alloy",
+    "ash",
+    "ballad",
+    "coral",
+    "echo",
+    "sage",
+    "shimmer",
+    "verse",
+]
 
 
 class ValidationError(Exception):
@@ -160,8 +171,7 @@ def _wake_models() -> list[dict]:
     if not WAKE_MODELS_DIR.is_dir():
         return []
     return [
-        {"name": p.name, "path": str(p)}
-        for p in sorted(WAKE_MODELS_DIR.glob("*.onnx"))
+        {"name": p.name, "path": str(p)} for p in sorted(WAKE_MODELS_DIR.glob("*.onnx"))
     ]
 
 
@@ -169,10 +179,16 @@ def _voice_fallback(cfg: Config) -> list[dict]:
     """The Gemini provider's models in the order they are tried, and which
     key each one needs (voice/fallback.py). Presence checks only."""
     from ..voice import fallback
-    return [{"model": model, "label": fallback.display_name(model),
-             "key": "Gateway key" if fallback.via_gateway(model) else "Gemini key",
-             "ready": fallback.key_path(cfg, model).is_file()}
-            for model in fallback.configured(cfg)]
+
+    return [
+        {
+            "model": model,
+            "label": fallback.display_name(model),
+            "key": "Gateway key" if fallback.via_gateway(model) else "Gemini key",
+            "ready": fallback.key_path(cfg, model).is_file(),
+        }
+        for model in fallback.configured(cfg)
+    ]
 
 
 def _snapshot() -> dict:
@@ -196,22 +212,83 @@ def _snapshot() -> dict:
         "voice_options": voice_options,
         "config_path": str(USER_CONFIG_PATH),
         "api_key": _api_key_state(),
-        "gemini_api_key": {"set": GEMINI_KEY_PATH.exists(), "path": str(GEMINI_KEY_PATH)},
-        "vercel_gateway_api_key": {"set": VERCEL_GATEWAY_KEY_PATH.exists(), "path": str(VERCEL_GATEWAY_KEY_PATH)},
+        "gemini_api_key": {
+            "set": GEMINI_KEY_PATH.exists(),
+            "path": str(GEMINI_KEY_PATH),
+        },
+        "vercel_gateway_api_key": {
+            "set": VERCEL_GATEWAY_KEY_PATH.exists(),
+            "path": str(VERCEL_GATEWAY_KEY_PATH),
+        },
         "voice_fallback": _voice_fallback(cfg),
-        "github_issue_token": {"set": issues.has_token(), "path": str(issues.TOKEN_PATH)},
+        "github_issue_token": {
+            "set": issues.has_token(),
+            "path": str(issues.TOKEN_PATH),
+        },
         "phone_bridge_paired_count": paired_count(),
         "identities": _identities(cfg),
         "myapi": _myapi_state(),
-        "assistant": control.request('status'),
+        "composio": _composio_status(),
+        "assistant": control.request("status"),
         "sudo_approval": sudo_approval.status(),
         "approval_pin": approval_pin.status(),
         "memory": _memory(),
     }
 
 
+def _composio_status() -> dict:
+    from ..composio import status
+    from ..composio.auth import status as login_status
+
+    return {**status(), **login_status()}
+
+
+def cmd_composio(args: argparse.Namespace) -> dict:
+    from ..composio import Client, ComposioError, disconnect
+    from ..composio.connections import setup_link
+
+    try:
+        if args.command == "connect-composio":
+            from ..composio.auth import begin
+
+            return begin()
+        if args.command == "disconnect-composio":
+            disconnect()
+            return _snapshot()
+        if args.command == "composio-setup-link":
+            return setup_link()
+        # Search plus authorization must fit the settings helper's 20s deadline.
+        api = Client(timeout=8)
+        if args.command == "composio-services":
+            return {
+                "services": api.toolkits(
+                    getattr(args, "query", ""), connected=not getattr(args, "query", "")
+                )
+            }
+        service = args.service.strip()
+        choices = api.toolkits(service)
+        exact = [
+            t
+            for t in choices
+            if t.get("slug") == service
+            or str(t.get("name", "")).casefold() == service.casefold()
+        ]
+        if len(exact) != 1:
+            return {
+                "error": "Choose a specific service from the search results.",
+                "services": choices,
+            }
+        service_info = exact[0]
+        if service_info.get("connected") or service_info.get("is_no_auth"):
+            return {"connected": True, "toolkit": service_info["slug"]}
+        return api.authorize(service_info["slug"])
+    except ComposioError as exc:
+        return {"error": str(exc)}
+
+
 def _memory() -> dict:
     from ..core import memory
+
     try:
         records = memory.load_records()
     except Exception as exc:  # noqa: BLE001 -- one broken file must not blank the whole panel
@@ -240,10 +317,12 @@ _MEMORY_ERRORS = {
 
 def cmd_memory(args: argparse.Namespace) -> dict:
     from ..core import memory
+
     if args.command == "memory-list":
         return {"memory": _memory()}
     if args.command == "memory-recall":
         from ..core import memory_index
+
         return {"ok": True, "results": memory_index.search(args.query)}
     if args.command == "memory-stale":
         return {"ok": True, "stale": memory.stale(days=args.days)}
@@ -255,19 +334,26 @@ def cmd_memory(args: argparse.Namespace) -> dict:
             return {"error": _MEMORY_ERRORS["missing"], "memory": _memory()}
         return {"ok": True, "memory": _memory()}
     if args.command == "memory-add":
-        outcome = memory.add_preference(args.text, kind=getattr(args, "kind", "preference"))
+        outcome = memory.add_preference(
+            args.text, kind=getattr(args, "kind", "preference")
+        )
     elif args.command == "memory-edit":
         outcome = memory.edit(args.id, args.text)
     else:  # memory-confirm: the user's own approval of a proposal
-        outcome = memory.confirm(args.id, keep_both=bool(getattr(args, "keep_both", False)))
+        outcome = memory.confirm(
+            args.id, keep_both=bool(getattr(args, "keep_both", False))
+        )
     status = outcome["status"]
-    if status in _MEMORY_ERRORS and not (status == "duplicate" and args.command != "memory-edit"):
+    if status in _MEMORY_ERRORS and not (
+        status == "duplicate" and args.command != "memory-edit"
+    ):
         return {"error": _MEMORY_ERRORS[status], "memory": _memory()}
     return {"ok": True, "status": status, "memory": _memory()}
 
 
 def _identities(cfg: Config) -> dict:
     from ..core import identities
+
     try:
         return identities.status(cfg)
     except Exception as exc:  # noqa: BLE001 -- one broken file must not blank the whole panel
@@ -276,6 +362,7 @@ def _identities(cfg: Config) -> dict:
 
 def cmd_identity(args: argparse.Namespace) -> dict:
     from ..core import identities
+
     try:
         if args.command == "identity-add":
             identities.add(args.key, args.name)
@@ -328,7 +415,11 @@ def _validate(key: str, raw_value: str, cfg: Config) -> object:
         return value
 
     if key in {"omarchy_text_model", "omarchy_stt_model"}:
-        if not isinstance(value, str) or "/" not in value or any(c.isspace() for c in value):
+        if (
+            not isinstance(value, str)
+            or "/" not in value
+            or any(c.isspace() for c in value)
+        ):
             raise ValidationError(f"{key} must be a Gateway model id")
         return value
     if key == "omarchy_model_choice":
@@ -345,7 +436,12 @@ def _validate(key: str, raw_value: str, cfg: Config) -> object:
             raise ValidationError("wake_threshold must be between 0 and 1")
         return f
 
-    if key in {"watchdog_enabled", "tasks_hud_on_call", "routines_hud_on_call", "speaker_id_enabled"}:
+    if key in {
+        "watchdog_enabled",
+        "tasks_hud_on_call",
+        "routines_hud_on_call",
+        "speaker_id_enabled",
+    }:
         if not isinstance(value, bool):
             raise ValidationError(f"{key} must be a boolean")
         return value
@@ -362,7 +458,9 @@ def _validate(key: str, raw_value: str, cfg: Config) -> object:
 
     if key == "watchdog_display_mode":
         if value not in WATCHDOG_DISPLAY_MODES:
-            raise ValidationError(f"watchdog_display_mode must be one of {WATCHDOG_DISPLAY_MODES}")
+            raise ValidationError(
+                f"watchdog_display_mode must be one of {WATCHDOG_DISPLAY_MODES}"
+            )
         return value
 
     if key == "voice":
@@ -464,6 +562,7 @@ def cmd_configure_sudo(_args: argparse.Namespace) -> dict:
 
 def cmd_forget_sudo(_args: argparse.Namespace) -> dict:
     from ..execution import sudo_approval
+
     try:
         sudo_approval.clear()
     except OSError as error:
@@ -557,6 +656,7 @@ def cmd_set_api_key(_args: argparse.Namespace) -> dict:
 
     return _snapshot()
 
+
 def cmd_set_gemini_api_key(_args: argparse.Namespace) -> dict:
     raw = "" if sys.stdin.isatty() else sys.stdin.readline()
     key = (raw or "").strip()
@@ -587,12 +687,16 @@ def cmd_enroll_speakers(_args: argparse.Namespace) -> dict:
     """Build the voices the assistant recognizes from the recordings in
     ~/.config/omarchy-ai/speakers/<name>/*.wav (voice/speaker_id.py)."""
     from ..voice import speaker_id
+
     try:
         result = speaker_id.enroll()
     except Exception as exc:  # noqa: BLE001 -- the model download or a recording can fail
         return {"error": f"could not enroll: {exc}"}
     if not result["speakers"]:
-        return {"error": f"no recordings found: put WAV files in {speaker_id.SPEAKERS_DIR}/<name>/", **result}
+        return {
+            "error": f"no recordings found: put WAV files in {speaker_id.SPEAKERS_DIR}/<name>/",
+            **result,
+        }
     return {"ok": True, **result}
 
 
@@ -668,10 +772,15 @@ def cmd_set(args: argparse.Namespace) -> dict:
 def _conversation_busy() -> tuple[bool, str]:
     is_active = subprocess.run(
         ["systemctl", "--user", "is-active", SERVICE],
-        capture_output=True, text=True, check=False,
+        capture_output=True,
+        text=True,
+        check=False,
     ).stdout.strip()
     if is_active != "active":
-        return False, f"service is not running ({is_active or 'unknown'}), safe to (re)start"
+        return (
+            False,
+            f"service is not running ({is_active or 'unknown'}), safe to (re)start",
+        )
 
     # Ask the running daemon first.  The old journal-only check could keep a
     # stale "session started" marker after a crash and refuse every later
@@ -685,7 +794,9 @@ def _conversation_busy() -> tuple[bool, str]:
 
     proc = subprocess.run(
         ["journalctl", "--user", "-u", SERVICE, "-n", "300", "--no-pager", "-o", "cat"],
-        capture_output=True, text=True, check=False,
+        capture_output=True,
+        text=True,
+        check=False,
     )
     if proc.returncode != 0:
         # Can't confirm either way — err toward caution, same as this
@@ -729,10 +840,17 @@ def cmd_restart(_args: argparse.Namespace) -> dict:
         # return immediately; blocking here made a successful restart look
         # like a failure while systemd continued it in the background.
         ["systemctl", "--user", "--no-block", "restart", SERVICE],
-        capture_output=True, text=True, check=False,
+        capture_output=True,
+        text=True,
+        check=False,
     )
     if proc.returncode != 0:
-        return {"restarted": False, "reason": (proc.stderr or proc.stdout or "systemctl restart failed").strip()}
+        return {
+            "restarted": False,
+            "reason": (
+                proc.stderr or proc.stdout or "systemctl restart failed"
+            ).strip(),
+        }
     return {"restarted": True, "reason": "restart requested"}
 
 
@@ -771,23 +889,31 @@ def cmd_pair_phone(_args: argparse.Namespace) -> dict:
     person = getattr(_args, "person", None)
     if person:
         from ..core import identities
+
         if person not in {p["key"] for p in identities.people()}:
             return {"error": f"no person '{person}'"}
     info = mint_pairing_token(cfg, person=person or None)
     proc = subprocess.run(
         [
-            "qrencode", "-t", "PNG", "-s", "8",
+            "qrencode",
+            "-t",
+            "PNG",
+            "-s",
+            "8",
             # Recolored to this project's own accent instead of qrencode's
             # plain black-on-white default — confirmed live with
             # `magick -unique-colors` that this actually produces a real
             # 2-color (accent/dark) PNG, not just plausible-looking flags.
             # High-contrast pair (bright green on near-black), so this
             # doesn't trade away real-world scannability for the look.
-            f"--foreground={QR_FOREGROUND}", f"--background={QR_BACKGROUND}",
-            "-o", "-",
+            f"--foreground={QR_FOREGROUND}",
+            f"--background={QR_BACKGROUND}",
+            "-o",
+            "-",
         ],
         input=info["url"].encode(),
-        capture_output=True, check=False,
+        capture_output=True,
+        check=False,
     )
     if proc.returncode != 0 or not proc.stdout:
         detail = (proc.stderr or b"qrencode failed").decode(errors="replace").strip()
@@ -802,8 +928,13 @@ def cmd_pair_phone(_args: argparse.Namespace) -> dict:
 
 
 def _chat_hud(method: str, *args: str) -> None:
-    subprocess.run(["omarchy-shell", "-q", "assistantChat", method, *args],
-                   capture_output=True, text=True, timeout=5, check=False)
+    subprocess.run(
+        ["omarchy-shell", "-q", "assistantChat", method, *args],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
 
 
 def cmd_chat_toggle(_args: argparse.Namespace) -> dict:
@@ -818,7 +949,10 @@ def cmd_chat_send(_args: argparse.Namespace) -> dict:
     text = os.environ.get("OMARCHY_AI_CHAT_TEXT", "")
     result = control.request("chat-send " + json.dumps({"text": text}))
     if result.get("state") == "offline":
-        return {"ok": False, "error": "The assistant is not running. Start it from the settings panel."}
+        return {
+            "ok": False,
+            "error": "The assistant is not running. Start it from the settings panel.",
+        }
     return result
 
 
@@ -833,6 +967,7 @@ def cmd_approval_respond(args: argparse.Namespace) -> dict:
 def cmd_approvals(_args: argparse.Namespace) -> dict:
     """The envelope's rows when the shell (re)loads it."""
     from ..display import assistant_huds
+
     return {"ok": True, "items": assistant_huds.approval_items()}
 
 
@@ -856,37 +991,46 @@ def cmd_revoke_phones(_args: argparse.Namespace) -> dict:
 
 
 def cmd_activate(_args):
-    result = control.request('activate')
-    if result.get('state') != 'offline':
+    result = control.request("activate")
+    if result.get("state") != "offline":
         return result
     started = subprocess.run(
-        ['systemctl', '--user', 'start', SERVICE],
-        capture_output=True, text=True, check=False,
+        ["systemctl", "--user", "start", SERVICE],
+        capture_output=True,
+        text=True,
+        check=False,
     )
     if started.returncode != 0:
-        return {'state': 'offline', 'error': (started.stderr or started.stdout or 'Could not start assistant.').strip()}
+        return {
+            "state": "offline",
+            "error": (
+                started.stderr or started.stdout or "Could not start assistant."
+            ).strip(),
+        }
     # The socket path can briefly exist from the old process while systemd is
     # starting the new daemon, so retry the request itself—not just stat().
     for _ in range(30):
-        time.sleep(.1)
-        result = control.request('activate')
-        if result.get('state') != 'offline':
+        time.sleep(0.1)
+        result = control.request("activate")
+        if result.get("state") != "offline":
             return result
     return result
 
 
 def cmd_myapi_dashboard(args):
     from ..myapi.dashboard import fetch
+
     try:
         return fetch(args.period)
     except (myapi.MyApiError, OSError, ValueError) as error:
-        return {'error': str(error)}
+        return {"error": str(error)}
 
 
 def cmd_test_quota_alert(args: argparse.Namespace) -> dict:
     """Show and say the out-of-credit alert for one provider, for real
     (screen, notification and voice), without anything having run out."""
     from ..core import alert_clips, quota
+
     quota._alert(args.provider)
     return {"ok": True, "provider": args.provider, "language": alert_clips.language()}
 
@@ -896,9 +1040,11 @@ def _response_bytes(result: dict) -> bytes:
     encoded = json.dumps(result).encode()
     if len(encoded) <= HELPER_STDOUT_MAX_BYTES:
         return encoded
-    return json.dumps({
-        "error": f"Settings helper output exceeded {HELPER_STDOUT_MAX_BYTES} bytes",
-    }).encode()
+    return json.dumps(
+        {
+            "error": f"Settings helper output exceeded {HELPER_STDOUT_MAX_BYTES} bytes",
+        }
+    ).encode()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -930,6 +1076,11 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("identity-detach-phone").add_argument("device")
     sub.add_parser("identity-owner").add_argument("key")
     sub.add_parser("revoke-phones")
+    sub.add_parser("connect-composio")
+    sub.add_parser("disconnect-composio")
+    sub.add_parser("composio-setup-link")
+    sub.add_parser("composio-services").add_argument("query", nargs="?", default="")
+    sub.add_parser("connect-composio-service").add_argument("service")
     sub.add_parser("connect-myapi")
     sub.add_parser("disconnect-myapi")
     sub.add_parser("myapi-usage")
@@ -937,9 +1088,11 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("forget-sudo")
     sub.add_parser("set-approval-pin")
     sub.add_parser("forget-approval-pin")
-    p_dashboard = sub.add_parser('myapi-dashboard')
-    p_dashboard.add_argument('period', choices=('24h', '7d', '30d'), default='7d', nargs='?')
-    sub.add_parser('activate')
+    p_dashboard = sub.add_parser("myapi-dashboard")
+    p_dashboard.add_argument(
+        "period", choices=("24h", "7d", "30d"), default="7d", nargs="?"
+    )
+    sub.add_parser("activate")
     for name in ("chat-toggle", "chat-send", "chat-close", "chat-clear", "chat-state"):
         sub.add_parser(name)
     p_approval = sub.add_parser("approval-respond")
@@ -953,7 +1106,9 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("refresh-cast-targets")
     sub.add_parser("memory-list")
     p_memory_add = sub.add_parser("memory-add")
-    p_memory_add.add_argument("--kind", choices=("preference", "fact", "procedure"), default="preference")
+    p_memory_add.add_argument(
+        "--kind", choices=("preference", "fact", "procedure"), default="preference"
+    )
     p_memory_add.add_argument("text")
     p_memory = sub.add_parser("memory-edit")
     p_memory.add_argument("id")
@@ -979,8 +1134,27 @@ def main(argv: list[str] | None = None) -> int:
         "restart-status": cmd_restart_status,
         "pair-phone": cmd_pair_phone,
         "revoke-phones": cmd_revoke_phones,
-        **{name: cmd_identity for name in ("identity-add", "identity-remove", "identity-rename",
-                                           "identity-attach-phone", "identity-detach-phone", "identity-owner")},
+        **{
+            name: cmd_identity
+            for name in (
+                "identity-add",
+                "identity-remove",
+                "identity-rename",
+                "identity-attach-phone",
+                "identity-detach-phone",
+                "identity-owner",
+            )
+        },
+        **{
+            name: cmd_composio
+            for name in (
+                "connect-composio",
+                "disconnect-composio",
+                "composio-setup-link",
+                "composio-services",
+                "connect-composio-service",
+            )
+        },
         "connect-myapi": cmd_connect_myapi,
         "disconnect-myapi": cmd_disconnect_myapi,
         "myapi-usage": cmd_myapi_usage,
@@ -1001,9 +1175,19 @@ def main(argv: list[str] | None = None) -> int:
         "refresh-cast-targets": cmd_refresh_cast_targets,
         "restart": cmd_restart,
         "test-quota-alert": cmd_test_quota_alert,
-        **{name: cmd_memory for name in ("memory-list", "memory-add", "memory-edit",
-                                         "memory-forget", "memory-confirm", "memory-recall",
-                                         "memory-stale", "memory-embeddings")},
+        **{
+            name: cmd_memory
+            for name in (
+                "memory-list",
+                "memory-add",
+                "memory-edit",
+                "memory-forget",
+                "memory-confirm",
+                "memory-recall",
+                "memory-stale",
+                "memory-embeddings",
+            )
+        },
     }[args.command]
     result = handler(args)
     sys.stdout.buffer.write(_response_bytes(result))

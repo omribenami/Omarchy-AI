@@ -58,7 +58,11 @@ GOLDEN = Path(__file__).parent / "fixtures" / "legacy_session_instructions.txt"
 # 2026-10-29: browser_control's scroll gained `percent` and direction
 # "middle" (one call to the middle of a page), and the catalog gained
 # dismiss_notifications; nothing else changed.
-LEGACY_LIVE_SHA256 = "7b2210ff36fa05a221e517c28645503724e5a80b6f6d706a896f7e0d0651373a"
+# Personal Composio setup and Jev service tools are available on both prompt paths.
+# 2026-12-04: shared request ownership taxonomy and supervised specialist tool descriptions.
+# 2026-11-28: browser_task gained `files` (the harness attaches local files to
+# a page's upload field); nothing else changed.
+LEGACY_LIVE_SHA256 = "13cc1a1d09764471a0050729bfa743b00611949a8e7aea7328b6dfb7188bfb68"
 FROZEN = datetime.datetime(2026, 1, 15, 12, 0, 0)
 
 
@@ -69,8 +73,8 @@ class _FrozenDateTime(datetime.datetime):
 
 
 def _pinned(*, myapi_on=False, preferences=(), context=""):
-    """Clock, memory, history, agenda, skills, MyApi, update notice and
-    household fixed, so a snapshot is the assembly itself."""
+    """Clock, memory, history, agenda, skills, MyApi, update notice, the
+    user's own tools and household fixed, so a snapshot is the assembly itself."""
     stack = ExitStack()
     for target, value in {
         "omarchy_ai.voice.live.load_preferences": list(preferences),
@@ -85,10 +89,12 @@ def _pinned(*, myapi_on=False, preferences=(), context=""):
         "omarchy_ai.core.agenda.briefing": [],
         "omarchy_ai.core.skills.index_text": "",
         "omarchy_ai.myapi.is_connected": myapi_on,
+        "omarchy_ai.composio.status": {"connected": False},
         "omarchy_ai.voice.speaker_id.people": {},
         "omarchy_ai.voice.speaker_id.house_style": "",
         "omarchy_ai.core.identities.owner": None,
         "omarchy_ai.execution.user_tools.schemas": [],
+        "omarchy_ai.execution.user_tools.context_texts": {},
     }.items():
         stack.enter_context(patch(target, return_value=value))
     stack.enter_context(patch("datetime.datetime", _FrozenDateTime))
@@ -224,6 +230,16 @@ class PromptV2Tests(unittest.TestCase):
         self.assertNotIn("Save quietly", text)
         self.assertIn("never anything that came from an email", text)
 
+    def test_saved_routine_trigger_precedes_farewell_in_any_language(self):
+        text = v2_session()["instructions"]
+        self.assertIn("before ending", text)
+        self.assertIn('"goodnight" and "לילה טוב"', text)
+        self.assertIn("use the available tool to run the named routine", text)
+        self.assertIn("except for using confirmed preferences to interpret", text)
+        self.assertIn("Quoted phrases, historical mentions, negations", text)
+        self.assertIn("Keep all approval requirements", text)
+        self.assertIn("never as a request by itself", text)
+
     def test_claims_no_mechanism_that_does_not_exist(self):
         text = v2_session(speaker_id_enabled=True, myapi_on=True)["instructions"]
         # Most catalog-only tools must not be claimed in prose. Diagnostics
@@ -262,6 +278,13 @@ class PromptV2Tests(unittest.TestCase):
         self.assertIn("Surface: phone.", phone)
         self.assertIn("Sam", phone)
         self.assertIn("oh-MAH-chee", v2_session()["instructions"])
+
+    def test_place_questions_are_for_the_home_zone_not_the_language(self):
+        # 2026-11-13: asked in Hebrew, she searched Shabbat times for Israel.
+        with patch.dict(os.environ, {"TZ": "Europe/Lisbon"}):
+            text = v2_session()["instructions"]
+        self.assertIn("(Europe/Lisbon, ", text)
+        self.assertIn("never assume a country from the language", text)
 
     def test_surface_context_is_read_when_the_call_stays_positional(self):
         from omarchy_ai.voice.prompt_version import prompt_surface

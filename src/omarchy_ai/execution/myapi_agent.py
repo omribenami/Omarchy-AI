@@ -175,8 +175,19 @@ def _observe(service: str, method: str, request: str, raw: str) -> object:
     if method in ("GMAIL_FETCH_EMAILS", "GMAIL_LIST_THREADS", "GMAIL_FETCH_MESSAGE_BY_THREAD_ID",
                   "GMAIL_FETCH_MESSAGE_BY_MESSAGE_ID"):
         from .actions import _gmail_digest, _gmail_messages
-        messages = _gmail_messages(result) or [(result.get("data") or {}).get("response", {}).get("data") or {}]
+        single = (result.get("data") or {}).get("response", {}).get("data") or {}
+        messages = _gmail_messages(result) or ([single] if isinstance(single, dict) and single.get("id") else [])
+        if not messages:
+            # Not an empty message: 2026-11-03 a search that matched nothing came
+            # back as one message with every field null, and she took it as mail.
+            return {"messages": [], "note": "No email matched. Try a broader query (fewer words, from:<domain>, newer_than:1d)."}
         return {"messages": _gmail_digest([m for m in messages if isinstance(m, dict)])}
+    if method == "GMAIL_GET_ATTACHMENT":
+        # Composio's download link, whole: a summary may drop it (2026-11-03).
+        found = result.get("file") if isinstance(result.get("file"), dict) else {}
+        if found.get("s3url"):
+            return {"file": found.get("name"), "mimetype": found.get("mimetype"),
+                    "download_url": found["s3url"], "note": "Save it with: curl -sSfL -o <path> '<download_url>'"}
     try:
         from ..config import load_config
         from ..voice.myapi_refinement import refine_myapi_result

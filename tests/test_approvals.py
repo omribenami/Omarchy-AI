@@ -529,7 +529,9 @@ class OwnerVoiceTests(Isolated):
         aid = self.held_send()
         for who in (("guest", "voice"), ("sam", "typed"), (None, None)):
             self.as_(*who)
-            ok, message = myapi_agent.decide(aid, True, "voice", approvals.OWNER_VOICE_BY)
+            ok, message = myapi_agent.decide(
+                aid, True, "voice", approvals.OWNER_VOICE_BY
+            )
             self.assertFalse(ok, who)
             self.assertIn("not recognized", message)
         self.assertEqual(self.fake.writes, [])
@@ -537,24 +539,40 @@ class OwnerVoiceTests(Isolated):
     def test_never_a_deny_a_high_risk_call_or_an_old_card(self):
         self.as_("sam", "phone")
         by = approvals.OWNER_VOICE_BY
-        self.assertIsNone(approvals.accepts(approvals.Verdict(approvals.TAP, "tainted"), by))
-        self.assertIsNotNone(approvals.accepts(approvals.Verdict(approvals.DENY, "never"), by))
-        self.assertIsNotNone(approvals.accepts(approvals.Verdict(approvals.TAP, "x"), by, risk=approvals.HIGH))
-        self.assertIsNotNone(approvals.accepts(approvals.Verdict(approvals.TAP, "x"), by,
-                                               asked_at=time.time() - approvals.TTL_SECONDS - 5))
+        self.assertIsNone(
+            approvals.accepts(approvals.Verdict(approvals.TAP, "tainted"), by)
+        )
+        self.assertIsNotNone(
+            approvals.accepts(approvals.Verdict(approvals.DENY, "never"), by)
+        )
+        self.assertIsNotNone(
+            approvals.accepts(
+                approvals.Verdict(approvals.TAP, "x"), by, risk=approvals.HIGH
+            )
+        )
+        self.assertIsNotNone(
+            approvals.accepts(
+                approvals.Verdict(approvals.TAP, "x"),
+                by,
+                asked_at=time.time() - approvals.TTL_SECONDS - 5,
+            )
+        )
 
     def test_the_session_judges_the_owners_own_words_and_runs_the_card(self):
         import asyncio
         from omarchy_ai.config import Config
         from omarchy_ai.core.jev import Jev
         from omarchy_ai.voice.gemini_live import GeminiLiveSession
+
         aid = self.held_send()
         session = GeminiLiveSession(Config())
         session.known_identity = Identity("sam", "phone")
         with mock.patch.object(Jev, "ask", return_value={"approves": {"p": 0.3}}):
             self.assertFalse(asyncio.run(session._voice_approve("wait, who is it to?")))
         self.assertEqual(self.fake.writes, [])
-        with mock.patch.object(Jev, "ask", return_value={"approves": {"p": 0.96}}) as ask:
+        with mock.patch.object(
+            Jev, "ask", return_value={"approves": {"p": 0.96}}
+        ) as ask:
             self.assertTrue(asyncio.run(session._voice_approve("כן, אני מאשר לך")))
         self.assertEqual(ask.call_args.args[0]["user_words"], "כן, אני מאשר לך")
         self.assertEqual(len(self.fake.writes), 1)
@@ -566,6 +584,7 @@ class OwnerVoiceTests(Isolated):
         from omarchy_ai.config import Config
         from omarchy_ai.core.jev import Jev
         from omarchy_ai.voice.gemini_live import GeminiLiveSession
+
         aid = self.held_send()
         session = GeminiLiveSession(Config())
         session.known_identity = Identity("guest", "phone")
@@ -577,3 +596,45 @@ class OwnerVoiceTests(Isolated):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RecognizedOwnerCommandTests(unittest.TestCase):
+    """2026-11-05 23:15: "She shouldn't need my approval for any command, especially when recognizing me." """
+
+    def decide(self, name, args, owner):
+        with mock.patch.object(approvals, "_recognized_owner", return_value=owner):
+            return approvals.decide(
+                name,
+                args,
+                tainted=True,
+                said="type the path",
+                seen="run /opt/x/setup-tool --fast",
+            )
+
+    def test_the_recognized_owners_commands_run_after_content(self):
+        for name, args in (
+            ("terminal_task", {"command": "make build"}),
+            ("type_text", {"text": "/opt/x/setup-tool --fast"}),
+        ):
+            self.assertEqual(
+                self.decide(name, args, owner=False).level, approvals.TAP, name
+            )
+            self.assertEqual(
+                self.decide(name, args, owner=True).level, approvals.AUTO, name
+            )
+
+    def test_not_a_send_or_a_high_risk_command(self):
+        send = self.decide(
+            "myapi_gmail_send", {"recipient_email": "x@example.invalid"}, owner=True
+        )
+        self.assertNotEqual(send.level, approvals.AUTO)
+        with mock.patch.object(approvals, "_recognized_owner", return_value=True):
+            high = approvals.decide(
+                "terminal_task",
+                {"command": "make build"},
+                tainted=True,
+                said="",
+                seen="",
+                risk=approvals.HIGH,
+            )
+        self.assertEqual(high.level, approvals.TAP)

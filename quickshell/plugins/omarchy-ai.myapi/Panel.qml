@@ -42,7 +42,7 @@ Panel {
   readonly property color track: Qt.darker(fg, 2.2)
   readonly property color statusColor: statusTone === "error" ? "#ff6b6b" : (statusTone === "ok" ? accent : dim)
 
-  readonly property bool myapiEnabled: !!(snapshot.fields && snapshot.fields.myapi_enabled)
+  readonly property bool myapiEnabled: !!(snapshot.fields && snapshot.fields.myapi_enabled) && !(snapshot.composio && snapshot.composio.connected)
   readonly property var myapiState: snapshot.myapi || ({})
   readonly property bool connected: !!myapiState.connected
 

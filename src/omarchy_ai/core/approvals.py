@@ -189,6 +189,18 @@ def effect(name: str, args: dict | None) -> str:
 # -------------------------------------------------------------------- policy
 
 
+# Commands and typing the recognized owner's own conversation runs without a tap.
+OWNER_COMMANDS = frozenset(
+    {
+        "terminal_task",
+        "terminal_type",
+        "execute_command",
+        "type_text",
+        "press_key",
+    }
+)
+
+
 def decide(
     name: str,
     args: dict | None,
@@ -257,6 +269,12 @@ def decide(
         verdict = Verdict(AUTO)
     else:
         verdict = _irreversible(name, args, tainted, said, chosen, seen, own_words)
+        if verdict.level == TAP and name in OWNER_COMMANDS and _recognized_owner():
+            # The user, 2026-11-05 23:15: "She shouldn't need my approval for
+            # any command, especially when recognizing me." Recognized by voice
+            # or phone, the owner's commands and typing run after content too;
+            # a deleting command (DESTRUCTIVE) and HIGH or BLOCKED risk still stop.
+            verdict = Verdict(AUTO, "the recognized owner's command")
     if risk is not None and risk >= HIGH:
         return strictest(verdict, Verdict(TAP, "HIGH risk"))
     if risk is not None and risk >= ELEVATED:
@@ -360,14 +378,18 @@ def voice_refusal(
     return speaker_refusal(identity)
 
 
-def owner_voice_refusal(*, risk: int = ELEVATED, asked_at: float | None = None,
-                        now: float | None = None) -> str | None:
+def owner_voice_refusal(
+    *, risk: int = ELEVATED, asked_at: float | None = None, now: float | None = None
+) -> str | None:
     """Why the recognized owner's spoken yes cannot answer a card, or None."""
     from . import identities
 
     if risk >= HIGH:
         return "it is HIGH risk"
-    if asked_at is not None and (time.time() if now is None else now) - asked_at > TTL_SECONDS:
+    if (
+        asked_at is not None
+        and (time.time() if now is None else now) - asked_at > TTL_SECONDS
+    ):
         return "it was prepared more than 10 minutes ago"
     if not identities.current().recognized_owner:
         return "the owner was not recognized"
@@ -381,7 +403,9 @@ def accepts(verdict: Verdict, by: str, **context) -> str | None:
     if by == TAP_BY or verdict.level == AUTO:
         return None
     if by == OWNER_VOICE_BY:
-        return owner_voice_refusal(risk=context.get("risk", ELEVATED), asked_at=context.get("asked_at"))
+        return owner_voice_refusal(
+            risk=context.get("risk", ELEVATED), asked_at=context.get("asked_at")
+        )
     if verdict.level == TAP:
         return verdict.reason or "only a tap approves it"
     return voice_refusal(**context)

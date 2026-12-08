@@ -72,6 +72,17 @@ class LocalFileToolTests(unittest.TestCase):
                 files.list_files(str(root / "minecraft"), config)
             self.assertIn("minecraft_new", str(caught.exception))
 
+    def test_a_listing_is_newest_first_with_its_time(self):
+        # 2026-11-05 22:29: the zip just sent from the phone was not told apart from older files.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, mtime in (("a_old.pdf", 1_000_000), ("z_new.zip", 3_000_000), ("m_mid.apk", 2_000_000)):
+                (root / name).write_text("x")
+                os.utime(root / name, (mtime, mtime))
+            listed = files.list_files(str(root), SimpleNamespace(file_access_roots=[str(root)]))
+        self.assertEqual([Path(e["path"]).name for e in listed], ["z_new.zip", "m_mid.apk", "a_old.pdf"])
+        self.assertTrue(all(e["modified"] for e in listed))
+
     def test_assistant_terminal_gets_a_unique_stable_label(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

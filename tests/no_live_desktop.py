@@ -31,6 +31,7 @@ from omarchy_ai.execution import sudo_approval
 DESKTOP_BINARIES = frozenset(
     {
         "adb",
+        "agent-desktop",
         "arecord",
         "avahi-browse",
         "bluetoothctl",
@@ -178,6 +179,7 @@ from omarchy_ai import config as _config  # noqa: E402
 from omarchy_ai.core import outbox as _outbox  # noqa: E402
 from omarchy_ai.core import identities as _identities  # noqa: E402
 from omarchy_ai.myapi import vault as _vault  # noqa: E402
+from omarchy_ai.composio import client as _composio_client  # noqa: E402
 
 if _config.STATE_DIR == Path("~/.local/state/omarchy-ai").expanduser():
     _outbox.LEDGER_PATH = (
@@ -227,10 +229,17 @@ def _loopback(address) -> bool:
 
 # The user's household (who owns MyApi, whose voice and phone are whose)
 # changes what a test is allowed to do; tests start from nobody set up.
-_identities.PATH = Path(tempfile.mkdtemp(prefix="omarchy-test-identities-")) / "identities.json"
+_identities.PATH = (
+    Path(tempfile.mkdtemp(prefix="omarchy-test-identities-")) / "identities.json"
+)
 # Which vault values this machine handed out (masked in every log line).
 _revealed = Path(tempfile.mkdtemp(prefix="omarchy-test-vault-")) / "vault_revealed.json"
 _vault._revealed_path = lambda: _revealed
+# The user's Composio project: connected, it replaces the MyApi tools, and its
+# key is one of the secrets every log masks. Tests start from none.
+_composio_client.DIRECTORY = (
+    Path(tempfile.mkdtemp(prefix="omarchy-test-composio-")) / "composio"
+)
 
 
 _real_connect = socket.socket.connect

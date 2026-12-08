@@ -289,6 +289,7 @@ def assistant_secrets() -> list[Path]:
         config.VERCEL_GATEWAY_KEY_PATH,
         config.LEGACY_KEY_PATH,
         config.MYAPI_DIR,
+        config.CONFIG_DIR / "composio",
         config.CONFIG_DIR / "phone_bridge",
         config.CONFIG_DIR / "approval_pin.json",
     ]
@@ -306,6 +307,7 @@ def _assistant_keys() -> list[Path]:
         if p
         not in (
             config.MYAPI_DIR,
+            config.CONFIG_DIR / "composio",
             config.CONFIG_DIR / "phone_bridge",
             config.CONFIG_DIR / "approval_pin.json",
         )

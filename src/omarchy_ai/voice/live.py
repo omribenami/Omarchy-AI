@@ -9,6 +9,8 @@ hit two distinct real bugs on the receive path; aiortc worked first try).
 
 from __future__ import annotations
 
+from .request_policy import INSTRUCTIONS as REQUEST_INSTRUCTIONS
+
 import asyncio
 import fractions
 import json
@@ -46,17 +48,26 @@ log = logging.getLogger("omarchy_ai.voice.live")
 RATE = 48000
 FRAME_SAMPLES = 960  # 20ms at 48kHz, the standard WebRTC frame size
 OUTPUT_GAIN = 4.0  # measured RMS was ~451/32767 (~-37dBFS) without this
-PREBUFFER_FRAMES = 15  # ~300ms: enough to avoid underruns without visibly leading speech
+PREBUFFER_FRAMES = (
+    15  # ~300ms: enough to avoid underruns without visibly leading speech
+)
 REBUFFER_GRACE_EMPTY_POLLS = 3
 
 
 def _is_capability_demo(text: str) -> bool:
     """Whether this turn asks to demonstrate actions, not merely discuss them."""
     normalized = " ".join(text.lower().split())
-    return any(phrase in normalized for phrase in (
-        "demo", "demonstrate", "show me what you can do", "show your capabilities",
-        "show me your capabilities", "demonstration",
-    ))
+    return any(
+        phrase in normalized
+        for phrase in (
+            "demo",
+            "demonstrate",
+            "show me what you can do",
+            "show your capabilities",
+            "show me your capabilities",
+            "demonstration",
+        )
+    )
 
 
 def build_session_config(config: Config, *, surface: str | None = None) -> dict:
@@ -96,8 +107,8 @@ def build_session_config(config: Config, *, surface: str | None = None) -> dict:
         "before delegating: resolve what the user means, pick the site URL, and break the job into "
         "short literal steps with the exact text to type in double quotes, stripped to a plain "
         "search term ('a pack of eggs, five bananas and some milk' -> Search for \"eggs\"; Add the "
-        "first eggs result to the cart; Search for \"bananas\"; ...). Say quantities as a separate "
-        "step (\"Set the bananas quantity to 1\"), never inside a search term, and in the units the "
+        'first eggs result to the cart; Search for "bananas"; ...). Say quantities as a separate '
+        'step ("Set the bananas quantity to 1"), never inside a search term, and in the units the '
         "store sells: 'five bananas' is usually ONE bunch, not quantity 5; ask when unsure. If something needed "
         "is missing or ambiguous (which store or site, which size or brand when it matters, an "
         "address, an account choice), ask the user a short follow-up question first instead of "
@@ -107,7 +118,15 @@ def build_session_config(config: Config, *, surface: str | None = None) -> dict:
         "A handoff may include already executed steps: read the trace and continue only "
         "remaining work. Never translate an unverified dispatch into a completion claim."
     )
-    myapi_on = config.myapi_enabled and myapi.is_connected()
+    from ..composio import status as composio_status
+    from ..execution.composio_agent import INSTRUCTIONS as COMPOSIO_INSTRUCTIONS
+
+    instructions += "\n\n" + COMPOSIO_INSTRUCTIONS
+    myapi_on = (
+        config.myapi_enabled
+        and myapi.is_connected()
+        and not composio_status()["connected"]
+    )
     if myapi_on:
         # Only mentioned/exposed at all once a connection actually exists
         # — see execution/tools.py's MYAPI_TOOLS docstring for why this
@@ -276,11 +295,11 @@ def build_session_config(config: Config, *, surface: str | None = None) -> dict:
         "\n\nALL-KNOWING, ALL-CAPABLE: The user relies on you to know and to get things done. Never answer "
         "'I can't', 'no access', 'no way' or 'I don't know' before you have actually tried the routes you have. "
         "For facts, news, versions, docs, fixes, workarounds or anything beyond your memory, look it up -- "
-        "search_os_knowledge for Omarchy/Arch, browser_task (a web search) or start_task for research -- then "
+        "search_os_knowledge for Omarchy/Arch, browser_task (a web search) for research -- then "
         "answer with specifics. For anything a command can do -- GitHub "
         "(the user's gh CLI is logged in: issues, PRs, repos), git, curl, pacman/yay, logs, systemctl, files -- "
-        "run it with terminal_task and read the result. For investigation, diagnosis or a job of several steps, "
-        "start_task. When one route fails, say in a few words what failed and try the next one yourself; do not "
+        "run it with terminal_task and read the result. For routine investigation or a job of several steps, use your tools and inspect the result. "
+        "Reserve start_task for specialist engineering beyond those tools. When one route fails, say in a few words what failed and try the next one yourself; do not "
         "hand the job back to the user or ask them to do it by hand while another route remains. When the user "
         "gives you a task, it remains active until it is completed and verified, or is explicitly waiting for "
         "their approval or a specific missing answer. 'No tool' and 'unsupported' are not final outcomes: call "
@@ -291,8 +310,12 @@ def build_session_config(config: Config, *, surface: str | None = None) -> dict:
         "mitigations (driver or module options, updates, workarounds, alternatives) and offer the concrete ones. "
         "Still ask before anything public or destructive (filing an issue, sending a message, deleting, "
         "closing the user's windows), and never claim success a tool result did not show."
-        "\n\nMISHEARD SPEECH: " + (f"The user speaks {', '.join(config.user_languages)}. "
-                                    if config.user_languages else "")
+        "\n\nMISHEARD SPEECH: "
+        + (
+            f"The user speaks {', '.join(config.user_languages)}. "
+            if config.user_languages
+            else ""
+        )
         + "What you receive is speech recognition and it sometimes turns the user's words into random words in "
         "other languages (real cases: 'Saddam', 'electrician', 'Ja, vielen herzlichen Dank', 'el Corte "
         "Inglés'). If what you heard does not fit the conversation, or is in a "
@@ -311,6 +334,7 @@ def build_session_config(config: Config, *, surface: str | None = None) -> dict:
     # the typed background decisions; this model supplies the words.
     from datetime import datetime
     from ..core import agenda, skills
+
     instructions += (
         "\n\nSCHEDULED TASKS AND HEARTBEAT: You can do work outside this conversation. "
         "schedule_task creates reminders, watches, scheduled desktop goals, background "
@@ -326,16 +350,30 @@ def build_session_config(config: Config, *, surface: str | None = None) -> dict:
         "pass replace_id instead of cancelling first. Never tell the user a time has passed, "
         "or that something is scheduled or changed, unless a schedule_task result just said "
         "so. Use list_scheduled_tasks / cancel_scheduled_task to manage them. Current "
-        "local time when this conversation started: " + datetime.now().strftime("%A %Y-%m-%d %H:%M") + "."
+        "local time when this conversation started: "
+        + datetime.now().strftime("%A %Y-%m-%d %H:%M")
+        + "."
     )
-    voice_model = {"gemini": getattr(config, "gemini_model", None)}.get(config.provider) or getattr(config, "live_model", None)
+    voice_model = {"gemini": getattr(config, "gemini_model", None)}.get(
+        config.provider
+    ) or getattr(config, "live_model", None)
     worker = getattr(config, "task_agent_model", None)
     if not worker or worker == "auto":
         from ..runtime import models as worker_models
-        order = {"claude": "Claude Code (sonnet, escalating to opus)", "codex": "Codex",
-                 "api": "the Gateway API: " + worker_models.describe()}
-        worker = ", falling back to ".join(order[b] for b in getattr(config, "task_worker_backends", ["api"])
-                                           if b in order) or order["api"]
+
+        order = {
+            "claude": "Claude Code (sonnet, escalating to opus)",
+            "codex": "Codex",
+            "api": "the Gateway API: " + worker_models.describe(),
+        }
+        worker = (
+            ", falling back to ".join(
+                order[b]
+                for b in getattr(config, "task_worker_backends", ["api"])
+                if b in order
+            )
+            or order["api"]
+        )
     instructions += (
         "\n\nWHO RUNS WHAT (answer truthfully when asked which model or AI is doing something): "
         f"this conversation is {config.provider} model {voice_model or 'unknown'}; background tasks "
@@ -351,8 +389,10 @@ def build_session_config(config: Config, *, surface: str | None = None) -> dict:
             "\n\nRESULTS FROM SCHEDULED TASKS since the last conversation (verified by the "
             "heartbeat; mention them briefly in your first reply, urgent ones first; an item "
             "with outcome 'due' is a task you should now offer to carry out):\n"
-            + "\n".join(f"- [{e['outcome']}{', urgent' if e.get('urgent') else ''}] {e['title']}: {e['detail'][:400]}"
-                        for e in scheduled)
+            + "\n".join(
+                f"- [{e['outcome']}{', urgent' if e.get('urgent') else ''}] {e['title']}: {e['detail'][:400]}"
+                for e in scheduled
+            )
         )
     if tasks:
         # Real gap 2026-09-26: the user hung up mid-task expecting to hear
@@ -361,11 +401,13 @@ def build_session_config(config: Config, *, surface: str | None = None) -> dict:
             "\n\nBACKGROUND TASKS the user started earlier that changed while no conversation "
             "was open. These are real Task Runtime records, not archived conversation. In your "
             "first reply, tell the user in one sentence what happened to each (finished, failed, "
-            "or waiting for them), then ask whether they want a summary. If they say yes, call "
-            "task_status with that task_id and summarize its result; for one waiting on them, "
+            "or waiting for them), including the actual answer. Read task_status with that task_id "
+            "when the preview lacks the answer; do not ask whether they want their result. For one waiting on them, "
             "read back the question or the approval it needs:\n"
-            + "\n".join(f"- task_id={e.get('task_id')} [{e['outcome']}] {e['title']}: {e['detail'][:400]}"
-                        for e in tasks)
+            + "\n".join(
+                f"- task_id={e.get('task_id')} [{e['outcome']}] {e['title']}: {e['detail'][:400]}"
+                for e in tasks
+            )
         )
     roster = skills.index_text()
     instructions += (
@@ -382,8 +424,9 @@ def build_session_config(config: Config, *, surface: str | None = None) -> dict:
     # Rolling summaries of the recent conversations (core/summarize.py)
     # stand in for their older turns, so fewer verbatim characters follow.
     summaries = archive_summaries(config.context_retention_hours)
-    recent_context = load_recent_context(config.context_retention_hours,
-                                         tail_chars(config.context_max_chars, summaries))
+    recent_context = load_recent_context(
+        config.context_retention_hours, tail_chars(config.context_max_chars, summaries)
+    )
     recent_context = "\n".join(part for part in (summaries, recent_context) if part)
     if recent_context:
         # What was actually said in recent past sessions (within
@@ -435,10 +478,10 @@ def build_session_config(config: Config, *, surface: str | None = None) -> dict:
         "\n\nWHEN SOMETHING FAILS: Find the cause with evidence before you explain it; never guess, and never "
         "answer 'why did it fail' with an apology alone. A failed tool result often already says the likely "
         "cause: read it and say it plainly. For a web task, call inspect_browser (it reads the task tab "
-        "without touching it). If the site needs the user (signed out, CAPTCHA), say so and offer show_browser "
-        "so they can sign in, or a way that is already signed in (e.g. the GitHub CLI `gh` for GitHub). If the "
-        "cause is still unclear, or it needs logs, commands or several checks, hand the investigation to "
-        "start_task with the exact failure message and what you already found. Then tell the user the cause, "
+        "without touching it). If signed out, use the sign-in flow below or an existing authenticated session "
+        "(e.g. the GitHub CLI `gh` for GitHub). If a CAPTCHA needs the user, offer show_browser. If the "
+        "cause is still unclear, read logs and run relevant checks yourself. Use start_task only if the "
+        "repair requires specialist engineering, carrying the original goal and your evidence. Then tell the user the cause, "
         "the evidence, and the fix you propose; do not retry the same failing approach unchanged."
     )
     # 2026-09-27 00:44 and 10:24: asked to press "Continue with Google" on
@@ -448,8 +491,9 @@ def build_session_config(config: Config, *, surface: str | None = None) -> dict:
         "browser_task, naming the exact button in the goal (e.g. \"Click 'Continue with Google' and choose the "
         "user's Google account\"), not a generic 'sign in' (on GitHub that is the password form's button). "
         "Clicking sign-in and provider buttons and picking an account the provider already shows is fine. You "
-        "never type a password, 2FA code or CAPTCHA: when one is asked, call show_browser and ask the user to "
-        "type it there, then carry on."
+        "never expose or manually type a password: use sign_in for saved credentials and its authorization "
+        "flow. A CAPTCHA or an authentication prompt the available tools cannot complete needs the user: "
+        "show_browser, explain that specific prompt, then carry on when it is completed."
     )
 
     notice = updates.wake_notice()
@@ -457,7 +501,8 @@ def build_session_config(config: Config, *, surface: str | None = None) -> dict:
         instructions += (
             "\n\nVERIFIED STARTUP UPDATE NOTICE: In your first spoken reply, briefly "
             "announce this notice in the user's language, then handle their request: "
-            + notice + " If the notice says highlights are available, end the announcement "
+            + notice
+            + " If the notice says highlights are available, end the announcement "
             "by offering to go over what's new, and if the user accepts call "
             "get_release_notes and summarize its Highlights. This notice does not "
             "authorize installation. Only call "
@@ -512,14 +557,18 @@ def build_session_config(config: Config, *, surface: str | None = None) -> dict:
                             "unrelated use of similar words (e.g. 'can we "
                             "stop for a second')."
                         ),
-                        "parameters": {"type": "object", "properties": {}, "required": []},
+                        "parameters": {
+                            "type": "object",
+                            "properties": {},
+                            "required": [],
+                        },
                     },
                     # The one tool registry (execution/dispatch.py).
                     *dispatch.registry_tools(myapi_on),
                 ],
             },
         },
-        "instructions": instructions,
+        "instructions": instructions + "\n\n" + REQUEST_INSTRUCTIONS,
         "audio": {"output": {"voice": config.voice}},
     }
 
@@ -530,13 +579,23 @@ class MicTrack(MediaStreamTrack):
     def __init__(self, device: str | None = None, *, source: str = "desktop"):
         super().__init__()
         argv = [
-            "pw-record", "--rate", str(RATE), "--channels", "1",
-            "--format", "s16", "--latency", "20ms", "-a",
+            "pw-record",
+            "--rate",
+            str(RATE),
+            "--channels",
+            "1",
+            "--format",
+            "s16",
+            "--latency",
+            "20ms",
+            "-a",
         ]
         if device:
             argv += ["--target", device]
         argv.append("-")
-        self._proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self._proc = subprocess.Popen(
+            argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+        )
         self._tv_mic = TvMicReceiver(RATE) if source == "tv" else None
         self._samples_sent = 0
         self._frame_bytes = FRAME_SAMPLES * 2
@@ -551,7 +610,9 @@ class MicTrack(MediaStreamTrack):
             if not chunk:
                 break
             buf += chunk
-        remote = self._tv_mic.read(self._frame_bytes) if self._tv_mic is not None else None
+        remote = (
+            self._tv_mic.read(self._frame_bytes) if self._tv_mic is not None else None
+        )
         if remote is not None:
             buf = remote
         frame = av.AudioFrame(format="s16", layout="mono", samples=FRAME_SAMPLES)
@@ -596,6 +657,7 @@ def _playback_thread(
         if data is None:
             break
         try:
+            assert proc.stdin is not None
             proc.stdin.write(data)
             proc.stdin.flush()
             # The transcript can arrive well before the audio. Tell the
@@ -623,8 +685,14 @@ class LiveSession(ToolDispatchMixin):
         # positive: the model said "let me take care of that" while about
         # to run a tool, not goodbye. Genuinely ambiguous now that it also
         # narrates handling requests, not just safe to assume.
-        "goodbye", "good bye", "bye for now", "bye!", "bye.",
-        "farewell", "talk to you later", "take care of yourself",
+        "goodbye",
+        "good bye",
+        "bye for now",
+        "bye!",
+        "bye.",
+        "farewell",
+        "talk to you later",
+        "take care of yourself",
         "take care now",
         # Other languages come from config.extra_farewell_markers: an
         # English-only list once never matched her own Hebrew farewell, so
@@ -643,7 +711,7 @@ class LiveSession(ToolDispatchMixin):
         self._input_buffer = ""
         self._output_buffer = ""
         self._farewell_scheduled = False
-        self._dc = None
+        self._dc: object = None
         # Set by output-transcript events and consumed by the playback
         # thread. threading.Event makes the handoff safe without blocking
         # the WebRTC event loop.
@@ -674,9 +742,13 @@ class LiveSession(ToolDispatchMixin):
         # real-time playback loop bothers computing/dispatching amplitude
         # levels for the visualizer display mode at all.
         self._watchdog_on = bool(config.watchdog_enabled)
-        self._watchdog_wants_levels = self._watchdog_on and config.watchdog_display_mode in (
-            "visualizer",
-            "both",
+        self._watchdog_wants_levels = (
+            self._watchdog_on
+            and config.watchdog_display_mode
+            in (
+                "visualizer",
+                "both",
+            )
         )
         # Last state actually sent to the overlay. Real bug this caught:
         # the "speaking" transition used to be gated on
@@ -725,22 +797,36 @@ class LiveSession(ToolDispatchMixin):
     async def _play_remote_audio(self, track) -> None:
         proc = subprocess.Popen(
             [
-                "pw-play", "--rate", str(RATE), "--channels", "1",
-                "--format", "s16", "--latency", "120ms", "-a", "-",
+                "pw-play",
+                "--rate",
+                str(RATE),
+                "--channels",
+                "1",
+                "--format",
+                "s16",
+                "--latency",
+                "120ms",
+                "-a",
+                "-",
             ],
             stdin=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
         )
         q: queue.Queue = queue.Queue()
         stop = threading.Event()
+
         def on_playback_started() -> None:
             if self._awaiting_playback_start.is_set():
                 self._awaiting_playback_start.clear()
                 if self._loop is not None:
-                    self._loop.call_soon_threadsafe(self._set_watchdog_state, "speaking")
+                    self._loop.call_soon_threadsafe(
+                        self._set_watchdog_state, "speaking"
+                    )
 
         thread = threading.Thread(
-            target=_playback_thread, args=(proc, q, stop, on_playback_started), daemon=True
+            target=_playback_thread,
+            args=(proc, q, stop, on_playback_started),
+            daemon=True,
         )
         thread.start()
 
@@ -761,7 +847,9 @@ class LiveSession(ToolDispatchMixin):
                         # replay a promise after the action has happened.
                         continue
                     samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32)
-                    boosted = np.clip(samples * OUTPUT_GAIN, -32768, 32767).astype(np.int16)
+                    boosted = np.clip(samples * OUTPUT_GAIN, -32768, 32767).astype(
+                        np.int16
+                    )
                     q.put_nowait(boosted.tobytes())
                     if self._watchdog_wants_levels:
                         now = time.monotonic()
@@ -782,7 +870,8 @@ class LiveSession(ToolDispatchMixin):
             stop.set()
             q.put_nowait(None)
             thread.join(timeout=2)
-            proc.stdin.close()
+            if proc.stdin is not None:
+                proc.stdin.close()
             proc.wait()
 
     def _check_function_call(self, event: dict) -> None:
@@ -808,6 +897,7 @@ class LiveSession(ToolDispatchMixin):
 
         if name == "end_conversation":
             from ..execution.desktop_jev import cancel_desktop_tasks
+
             cancel_desktop_tasks()
             runner.default_runner().cancel(owner=self, reason="the conversation ended")
             log.info("end_conversation tool call received")
@@ -835,7 +925,10 @@ class LiveSession(ToolDispatchMixin):
 
     def _check_farewell(self, text: str) -> bool:
         norm = text.strip().lower()
-        markers = [*self._FAREWELL_MARKERS, *(m.lower() for m in self.config.extra_farewell_markers)]
+        markers = [
+            *self._FAREWELL_MARKERS,
+            *(m.lower() for m in self.config.extra_farewell_markers),
+        ]
         return any(marker in norm for marker in markers)
 
     async def _delayed_hangup(self, grace_seconds: float = 2.0) -> None:
@@ -863,7 +956,9 @@ class LiveSession(ToolDispatchMixin):
             if _is_capability_demo(self._input_buffer):
                 self._demo_waiting_for_action.set()
             if self._output_buffer:
-                self._transcript.append({"role": "assistant", "text": self._output_buffer})
+                self._transcript.append(
+                    {"role": "assistant", "text": self._output_buffer}
+                )
             self._output_buffer = ""
             self._farewell_scheduled = False
             if self._check_exit_phrase(self._input_buffer):
@@ -880,13 +975,21 @@ class LiveSession(ToolDispatchMixin):
                 self._transcript.append({"role": "user", "text": self._input_buffer})
             self._input_buffer = ""
             self._output_buffer += event.get("delta", "")
-            if not self._farewell_scheduled and self._check_farewell(self._output_buffer):
+            if not self._farewell_scheduled and self._check_farewell(
+                self._output_buffer
+            ):
                 self._farewell_scheduled = True
-                log.info("assistant said a farewell (%r) — hanging up shortly", self._output_buffer)
+                log.info(
+                    "assistant said a farewell (%r) — hanging up shortly",
+                    self._output_buffer,
+                )
                 asyncio.ensure_future(self._delayed_hangup())
         elif etype == "response.event":
             self._check_function_call(event)
-        elif etype == "response.function_call_arguments.done" and event.get("name") == "end_conversation":
+        elif (
+            etype == "response.function_call_arguments.done"
+            and event.get("name") == "end_conversation"
+        ):
             log.info("end_conversation tool call received (top-level event)")
             self._hangup.set()
         elif etype == "error":
@@ -899,13 +1002,21 @@ class LiveSession(ToolDispatchMixin):
             # of unrecoverable error and hang up immediately instead.
             code = (err.get("code") or "").lower()
             message = (err.get("message") or "").lower()
-            if "credit" in code or "quota" in code or "credit" in message or "billing" in message:
+            if (
+                "credit" in code
+                or "quota" in code
+                or "credit" in message
+                or "billing" in message
+            ):
                 log.error(
                     "unrecoverable billing/quota error, hanging up: %s",
                     err.get("message"),
                 )
                 from ..core import quota
-                quota.report("openai", str(err.get("message") or code), user_initiated=True)
+
+                quota.report(
+                    "openai", str(err.get("message") or code), user_initiated=True
+                )
                 self._hangup.set()
         log.debug("data channel event: %s", message[:500])
 
@@ -953,7 +1064,9 @@ class LiveSession(ToolDispatchMixin):
                 # unhandled exception in a long-lived daemon is exactly
                 # what hides the next real one.
                 if self._hangup.is_set() or dc.readyState != "open":
-                    log.debug("speak window elapsed after hangup, not requesting a response")
+                    log.debug(
+                        "speak window elapsed after hangup, not requesting a response"
+                    )
                     return
                 log.info("requesting a response now")
                 dc.send(json.dumps({"type": "response.create"}))
@@ -1003,13 +1116,18 @@ class LiveSession(ToolDispatchMixin):
                 detail = e.read().decode(errors="replace")
                 log.error("session creation failed: HTTP %s %s", e.code, detail)
                 from ..core import quota
+
                 if quota.is_quota_error(detail, e.code):
                     # The wake word just failed: this is the only answer the user gets.
-                    quota.report("openai", f"HTTP {e.code} {detail}", user_initiated=True)
+                    quota.report(
+                        "openai", f"HTTP {e.code} {detail}", user_initiated=True
+                    )
                 return
 
             answer_sdp = response["transport"]["sdp"]
-            await pc.setRemoteDescription(RTCSessionDescription(sdp=answer_sdp, type="answer"))
+            await pc.setRemoteDescription(
+                RTCSessionDescription(sdp=answer_sdp, type="answer")
+            )
             log.info("live session connected (%.2fs)", time.monotonic() - t_start)
             # Bar-icon status dot — unconditional, not gated by
             # _watchdog_on: this reflects true connection state regardless
@@ -1029,6 +1147,7 @@ class LiveSession(ToolDispatchMixin):
                 log.info("session hit max_session_seconds, hanging up")
         finally:
             from ..execution.desktop_jev import cancel_desktop_tasks
+
             cancel_desktop_tasks()
             runner.default_runner().cancel(owner=self, reason="the conversation ended")
             status_icon.set_live(False)
@@ -1037,7 +1156,9 @@ class LiveSession(ToolDispatchMixin):
             if self._input_buffer:
                 self._transcript.append({"role": "user", "text": self._input_buffer})
             if self._output_buffer:
-                self._transcript.append({"role": "assistant", "text": self._output_buffer})
+                self._transcript.append(
+                    {"role": "assistant", "text": self._output_buffer}
+                )
             append_session(self._transcript, self.config.context_retention_hours)
             mic.stop()
             await pc.close()

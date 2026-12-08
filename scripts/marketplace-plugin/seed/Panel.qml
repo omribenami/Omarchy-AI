@@ -13,6 +13,7 @@ Panel {
 
   // resolve-settings.sh finds omarchy-ai-settings at runtime. Marketplace
   // install does not rewrite a path into this file.
+  property var composioServices: []
   property bool helperChecked: false
   property bool assistantMissing: false
   readonly property bool settingsReady: helperChecked && !assistantMissing
@@ -876,16 +877,82 @@ Panel {
           width: parent.width
           spacing: Style.space(10)
 
-          PanelSectionHeader { text: "MYAPI"; foreground: root.fg; fontFamily: root.bar.fontFamily }
-
-          Toggle {
-            id: myapiToggle
-            width: parent.width
-            label: "Enable MyApi"
-            description: "Show the MyApi dashboard in the bar and allow connected services."
-            foreground: root.fg
-            checked: root.fields.myapi_enabled !== undefined ? !!root.fields.myapi_enabled : false
-            onClicked: root.setField("myapi_enabled", myapiToggle.checked ? "false" : "true", "MyApi " + (myapiToggle.checked ? "disabled" : "enabled — look for its icon in the bar"))
+          PanelSectionHeader { text: "COMPOSIO SERVICES"; foreground: root.fg; fontFamily: root.bar.fontFamily }
+          Text {
+            width: parent.width; wrapMode: Text.WordWrap; color: root.dim
+            text: root.snapshot.composio && root.snapshot.composio.pending ? "Waiting for browser sign-in…"
+              : root.snapshot.composio && root.snapshot.composio.error ? root.snapshot.composio.error
+              : root.snapshot.composio && root.snapshot.composio.connected
+              ? "Project connected. Connect a service below; Jev handles its API requests."
+              : "Connect your own Composio project, then authorize Gmail, Notion, or any supported service."
+          }
+          Button {
+            text: "Open Composio"; foreground: root.fg; fontFamily: root.bar.fontFamily
+            onClicked: Qt.openUrlExternally("https://dashboard.composio.dev/")
+          }
+          Row {
+            spacing: Style.space(8)
+            Button {
+              text: "Sign in with Composio"; foreground: root.fg; bordered: true; fontFamily: root.bar.fontFamily
+              onClicked: {
+                root._enqueue(["connect-composio"], function(result) {
+                  if (result.error) root.statusMessage = result.error
+                  else { Qt.openUrlExternally(result.url); root.fetchSnapshot(); root.statusMessage = "Finish signing in in the browser" }
+                })
+              }
+            }
+            Button {
+              text: "Set up on phone"; foreground: root.fg; fontFamily: root.bar.fontFamily
+              onClicked: root._enqueue(["composio-setup-link"], function(result) {
+                if (result.error) root.statusMessage = result.error
+                else if (result.phone_deliveries > 0) root.statusMessage = "Setup link sent through Flux"
+                else { Qt.openUrlExternally(result.url); root.statusMessage = "No phone received the link. Finish signing in in this browser." }
+              })
+            }
+          }
+          TextField {
+            id: composioService; width: parent.width; placeholderText: "Find a service: Gmail, Notion, Calendar…"
+            foreground: root.fg; font.family: root.bar.fontFamily
+          }
+          Button {
+            text: "Find services"; foreground: root.fg; fontFamily: root.bar.fontFamily
+            onClicked: root._enqueue(["composio-services", composioService.text.trim()], function(result) {
+              if (result.error) root.statusMessage = result.error
+              else root.composioServices = result.services || []
+            })
+          }
+          Repeater {
+            model: root.composioServices
+            delegate: Button {
+              required property var modelData
+              text: modelData.name + (modelData.is_no_auth ? " · ready" : modelData.connected ? " · connected" : " · connect")
+              foreground: root.fg; fontFamily: root.bar.fontFamily
+              onClicked: root._enqueue(["connect-composio-service", modelData.slug], function(result) {
+                if (result.error) root.statusMessage = result.error
+                else if (result.url) {
+                  Qt.openUrlExternally(result.url)
+                  root.statusMessage = "Authorize in the browser, then refresh services to check the connection"
+                }
+                else if (result.connected) root.statusMessage = modelData.name + " is ready to use"
+              })
+            }
+          }
+          Row {
+            spacing: Style.space(8)
+            Button {
+              text: "Refresh connected services"; foreground: root.fg; fontFamily: root.bar.fontFamily
+              onClicked: root._enqueue(["composio-services"], function(result) {
+                if (result.error) root.statusMessage = result.error
+                else root.composioServices = result.services || []
+              })
+            }
+            Button {
+              text: "Disconnect project"; foreground: root.dim; fontFamily: root.bar.fontFamily
+              onClicked: root._enqueue(["disconnect-composio"], function(result) {
+                if (result.error) root.statusMessage = result.error
+                else { root.snapshot = result; root.composioServices = []; root.statusMessage = "Project disconnected locally. Revoke service access in Composio if needed." }
+              })
+            }
           }
         }
         PanelSeparator { foreground: root.fg; visible: root.section === "connections" }

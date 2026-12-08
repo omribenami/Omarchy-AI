@@ -55,24 +55,122 @@ _CACHE_SECONDS = 60
 # word for "password" (and a short "is") in many languages, so a spoken
 # password is kept and masked whatever language the user speaks.
 _KEYWORDS = (
-    "password", "passwd", "pass", "pwd", "passcode", "passwort", "kennwort", "contraseña", "contrasena", "clave",
-    "mot de passe", "senha", "wachtwoord", "hasło", "haslo", "heslo", "jelszó", "parola", "parolă", "lozinka",
-    "salasana", "lösenord", "losenord", "adgangskode", "passord", "şifre", "sifre", "κωδικός", "пароль", "парола",
-    "סיסמה", "סיסמא", "كلمة المرور", "كلمة السر", "رمز عبور", "पासवर्ड", "密码", "密碼", "パスワード", "비밀번호",
-    "mật khẩu", "kata sandi", "kata laluan", "รหัสผ่าน",
+    "password",
+    "passwd",
+    "pass",
+    "pwd",
+    "passcode",
+    "passwort",
+    "kennwort",
+    "contraseña",
+    "contrasena",
+    "clave",
+    "mot de passe",
+    "senha",
+    "wachtwoord",
+    "hasło",
+    "haslo",
+    "heslo",
+    "jelszó",
+    "parola",
+    "parolă",
+    "lozinka",
+    "salasana",
+    "lösenord",
+    "losenord",
+    "adgangskode",
+    "passord",
+    "şifre",
+    "sifre",
+    "κωδικός",
+    "пароль",
+    "парола",
+    "סיסמה",
+    "סיסמא",
+    "كلمة المرور",
+    "كلمة السر",
+    "رمز عبور",
+    "पासवर्ड",
+    "密码",
+    "密碼",
+    "パスワード",
+    "비밀번호",
+    "mật khẩu",
+    "kata sandi",
+    "kata laluan",
+    "รหัสผ่าน",
 )
-_IS = ("is", "es", "est", "ist", "é", "è", "jest", "är", "er", "on", "היא", "هي", "это", "是", "は")
-_KEYWORD = "(?:" + "|".join(re.escape(k).replace(r"\ ", r"\s+") for k in sorted(_KEYWORDS, key=len, reverse=True)) + ")"
+_IS = (
+    "is",
+    "es",
+    "est",
+    "ist",
+    "é",
+    "è",
+    "jest",
+    "är",
+    "er",
+    "on",
+    "היא",
+    "هي",
+    "это",
+    "是",
+    "は",
+)
+_KEYWORD = (
+    "(?:"
+    + "|".join(
+        re.escape(k).replace(r"\ ", r"\s+")
+        for k in sorted(_KEYWORDS, key=len, reverse=True)
+    )
+    + ")"
+)
 _SEP = "(?:" + "|".join(re.escape(w) for w in _IS) + "|:|：|=)"
 _SPOKEN = re.compile(
-    rf"(?i)(?<![\w-]){_KEYWORD}(?![\w-])(?P<sep>\s*{_SEP}\s*|\s+)[\"'“”]?(?P<value>[^\s\"'“”]{{{_MIN_SECRET},128}})")
-_NOT_A_PASSWORD = {"for", "to", "as", "is", "the", "a", "an", "my", "your", "our", "same", "saved", "correct",
-                   "wrong", "that", "this", "it", "and", "or", "in", "on", "of", "with", "manager", "prompt",
-                   "field", "again", "please", "needed", "required", "reset", "change", "protected", "less"}
+    rf"(?i)(?<![\w-]){_KEYWORD}(?![\w-])(?P<sep>\s*{_SEP}\s*|\s+)[\"'“”]?(?P<value>[^\s\"'“”]{{{_MIN_SECRET},128}})"
+)
+_NOT_A_PASSWORD = {
+    "for",
+    "to",
+    "as",
+    "is",
+    "the",
+    "a",
+    "an",
+    "my",
+    "your",
+    "our",
+    "same",
+    "saved",
+    "correct",
+    "wrong",
+    "that",
+    "this",
+    "it",
+    "and",
+    "or",
+    "in",
+    "on",
+    "of",
+    "with",
+    "manager",
+    "prompt",
+    "field",
+    "again",
+    "please",
+    "needed",
+    "required",
+    "reset",
+    "change",
+    "protected",
+    "less",
+}
 
 _lock = threading.Lock()
 _cache: tuple[float, list[str]] = (0.0, [])
-_loaded = False      # the list was read at least once: later refreshes happen in the background
+_loaded = (
+    False  # the list was read at least once: later refreshes happen in the background
+)
 _refreshing = False
 
 
@@ -94,7 +192,10 @@ def store_spoken(password: str) -> bool:
     if not password or len(password) < _MIN_SECRET or password == spoken_password():
         return False
     try:
-        result = _run(["store", f"--label={_SPOKEN_LABEL}", *_SPOKEN_ATTRIBUTES], password=password)
+        result = _run(
+            ["store", f"--label={_SPOKEN_LABEL}", *_SPOKEN_ATTRIBUTES],
+            password=password,
+        )
     except OSError:
         return False
     with _lock:
@@ -111,6 +212,7 @@ def ssh_password() -> str | None:
         return spoken
     try:
         from ..config import load_config
+
         if not load_config().sudo_access_enabled:
             return None
     except Exception:  # noqa: BLE001
@@ -123,8 +225,13 @@ def key_files() -> list[Path]:
     keys, any other *key* file in its config dir). Tests replace this
     (tests/no_live_desktop.py), so no test reads the user's real keys."""
     from .. import config
-    found = [config.OMARCHY_KEY_PATH, config.GEMINI_KEY_PATH, config.VERCEL_GATEWAY_KEY_PATH,
-             config.LEGACY_KEY_PATH]
+
+    found = [
+        config.OMARCHY_KEY_PATH,
+        config.GEMINI_KEY_PATH,
+        config.VERCEL_GATEWAY_KEY_PATH,
+        config.LEGACY_KEY_PATH,
+    ]
     try:
         found += sorted(p for p in config.CONFIG_DIR.glob("*key*") if p.is_file())
     except OSError:
@@ -150,6 +257,11 @@ def _read_secrets() -> None:
     global _cache, _loaded, _refreshing
     try:
         values = []
+        from ..composio.client import _read as composio_project
+
+        project_key = composio_project().get("api_key")
+        if isinstance(project_key, str) and len(project_key) >= _MIN_SECRET:
+            values.append(project_key)
         try:
             values += _key_values()
         except Exception:  # noqa: BLE001
@@ -163,11 +275,13 @@ def _read_secrets() -> None:
                 values.append(value)
         try:  # site logins kept for sign_in (execution/site_login.py)
             from .site_login import saved_passwords
+
             values += [v for v in saved_passwords() if len(v) >= _MIN_SECRET]
         except Exception:  # noqa: BLE001
             pass
         try:  # MyApi vault values a program was given (myapi/vault.py)
             from ..myapi import vault
+
             values += [v for v in vault.revealed_values() if len(v) >= _MIN_SECRET]
         except Exception:  # noqa: BLE001
             pass
@@ -197,7 +311,9 @@ def known_secrets() -> list[str]:
         if start:
             _read_secrets()
     elif start:
-        threading.Thread(target=_read_secrets, daemon=True, name="known-secrets").start()
+        threading.Thread(
+            target=_read_secrets, daemon=True, name="known-secrets"
+        ).start()
     with _lock:
         return _cache[1]
 
@@ -209,7 +325,11 @@ def _spoken_values(text: str) -> list[str]:
         # "ist") it must look like a password, as with no separator at all:
         # "la contraseña es segura" / "the password is secure" is no password.
         explicit = any(c in match.group("sep") for c in ":：=")
-        value = match.group("value") if match.group("sep").strip() else match.group("value").rstrip(".,;!?")
+        value = (
+            match.group("value")
+            if match.group("sep").strip()
+            else match.group("value").rstrip(".,;!?")
+        )
         if value.lower() in _NOT_A_PASSWORD or len(value) < _MIN_SECRET:
             continue
         if not explicit and not re.search(r"[\d\W_]", value):
@@ -261,13 +381,13 @@ def for_speech(text: str) -> str:
 LEAK_SOURCES = ("sudo", "spoken", "vault", "api_key")
 _ROTATE = {
     "sudo": "The Sudo Access password: change it with `passwd`, then save the new one in Assistant Settings > "
-            "Sudo Access (or turn Sudo Access off).",
+    "Sudo Access (or turn Sudo Access off).",
     "spoken": "A password you said or typed for a login: change it on that machine or account, then forget the "
-              "old one here: `secret-tool clear application omarchy-ai purpose spoken-password`.",
+    "old one here: `secret-tool clear application omarchy-ai purpose spoken-password`.",
     "vault": "A MyApi vault token: revoke it at its service and store the new value in the MyApi vault "
-             "(myapiai.com); then refresh the cached copy: `omarchy-ai-vault get --fresh NAME`.",
+    "(myapiai.com); then refresh the cached copy: `omarchy-ai-vault get --fresh NAME`.",
     "api_key": "An API key (OpenAI, Gemini, Vercel AI Gateway): revoke it in the provider's dashboard, create a "
-               "new one and save it in Assistant Settings, which restarts the assistant with it.",
+    "new one and save it in Assistant Settings, which restarts the assistant with it.",
 }
 
 
@@ -275,12 +395,18 @@ def rotate_on_leak(sources=None) -> str:
     """What to do when a secret may have leaked (for `omarchy-ai doctor`):
     rotate it at its source, then clear the copies the assistant keeps.
     `sources`: some of LEAK_SOURCES (all when None)."""
-    chosen = [s for s in (sources or LEAK_SOURCES) if s in _ROTATE] or list(LEAK_SOURCES)
-    lines = ["A secret may have leaked. Rotate it first: masking stops new copies, not old ones."]
+    chosen = [s for s in (sources or LEAK_SOURCES) if s in _ROTATE] or list(
+        LEAK_SOURCES
+    )
+    lines = [
+        "A secret may have leaked. Rotate it first: masking stops new copies, not old ones."
+    ]
     lines += [f"- {_ROTATE[s]}" for s in chosen]
-    lines.append("- Then delete the old copies: the logs (~/.local/state/omarchy-ai/logs and "
-                 "`journalctl --user -u omarchy-ai`), and conversation_history.jsonl, conversations/, tasks/, "
-                 "agenda_inbox.jsonl and effects.jsonl under ~/.local/state/omarchy-ai.")
+    lines.append(
+        "- Then delete the old copies: the logs (~/.local/state/omarchy-ai/logs and "
+        "`journalctl --user -u omarchy-ai`), and conversation_history.jsonl, conversations/, tasks/, "
+        "agenda_inbox.jsonl and effects.jsonl under ~/.local/state/omarchy-ai."
+    )
     return "\n".join(lines)
 
 
@@ -294,7 +420,9 @@ def capture_spoken(text: str) -> bool:
 
 # ── SSH ────────────────────────────────────────────────────────────────────
 
-_SSHPASS = re.compile(r"(?<![\w/.-])sshpass\s+(?P<opt>-p\s*(?:'[^']*'|\"[^\"]*\"|\S+)|-e|-f\s*\S+|-d\s*\d+)\s+")
+_SSHPASS = re.compile(
+    r"(?<![\w/.-])sshpass\s+(?P<opt>-p\s*(?:'[^']*'|\"[^\"]*\"|\S+)|-e|-f\s*\S+|-d\s*\d+)\s+"
+)
 _SSH_WORDS = re.compile(r"(?<![\w/.-])(?:sshpass|ssh-copy-id)(?![\w-])")
 
 
@@ -302,6 +430,7 @@ def sanitize_command(command: str) -> str:
     """`sshpass -p SECRET cmd` -> `sshpass cmd` (the password is captured into
     the keyring first), so a literal password never reaches a record, an
     approval, a log or a terminal."""
+
     def strip(match: re.Match) -> str:
         opt = match.group("opt")
         if opt.startswith("-p"):
@@ -315,6 +444,7 @@ def sanitize_command(command: str) -> str:
             if value and spoken_password() is None:
                 store_spoken(value)
         return "sshpass "
+
     return _SSHPASS.sub(strip, command or "")
 
 
@@ -325,13 +455,14 @@ def needs_password(command: str) -> bool:
 def askpass_helper() -> str:
     """An executable SSH_ASKPASS in the private runtime dir (0700)."""
     from ..config import RUNTIME_DIR
+
     RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
     try:
         RUNTIME_DIR.chmod(0o700)
     except OSError:
         pass
     path = Path(RUNTIME_DIR) / "askpass.sh"
-    body = f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -m omarchy_ai.execution.askpass \"$@\"\n"
+    body = f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -m omarchy_ai.execution.askpass "$@"\n'
     if not path.exists() or path.read_text() != body:
         tmp = path.with_suffix(".tmp")
         tmp.write_text(body)
@@ -362,8 +493,10 @@ def ssh_terminal_command(command: str) -> str:
     command = sanitize_command(command)
     if not needs_password(command):
         return command
-    return (f"SSH_ASKPASS={shlex.quote(askpass_helper())} SSH_ASKPASS_REQUIRE=force DISPLAY=${{DISPLAY:-:0}} "
-            + _unwrap(command))
+    return (
+        f"SSH_ASKPASS={shlex.quote(askpass_helper())} SSH_ASKPASS_REQUIRE=force DISPLAY=${{DISPLAY:-:0}} "
+        + _unwrap(command)
+    )
 
 
 class RedactingFilter(logging.Filter):
@@ -377,7 +510,9 @@ class RedactingFilter(logging.Filter):
             return True
         try:
             message = record.getMessage()
-            masked = redact(message, speech=True)  # a stated "pass: X" too, before it is captured
+            masked = redact(
+                message, speech=True
+            )  # a stated "pass: X" too, before it is captured
             if masked != message:
                 record.msg, record.args = masked, None
             if record.exc_info and not record.exc_text:

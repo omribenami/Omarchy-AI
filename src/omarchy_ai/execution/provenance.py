@@ -34,7 +34,9 @@ from dataclasses import dataclass
 import hashlib
 import html
 import ipaddress
+import os
 import re
+import shlex
 from typing import Callable, Collection, Iterable, Iterator, NamedTuple
 from urllib.parse import unquote, unquote_plus, urlparse, urlsplit
 
@@ -199,7 +201,7 @@ _TARGET_KEY = re.compile(
 _EMBEDDED = re.compile(
     r"(?:https?://|www\.)\S+"  # URLs
     r"|[\w.+-]+@[\w-]+(?:\.[\w-]+)+"  # addresses
-    r"|(?:~|\.{1,2})?/[\w.~/-]*[\w~]"  # paths
+    r"|(?<![\w/])(?:~|\.{1,2})?/[\w.~/-]*[\w~]"  # paths, not the "/send" of "submit/send"
     r"|\b[\w-]+(?:\.[\w-]+)*\.[a-zA-Z][\w-]*\b"  # file and domain names
     r"|[$€£₪]\s?\d[\d,.]*"  # amounts
     r"|\b\d[\d,.]*\s?(?:usd|eur|gbp|ils|nis|dollars?|euros?|shekels?)\b",
@@ -516,6 +518,7 @@ def _open_pages() -> list[str]:
     """The addresses open in the assistant's own browser right now."""
     try:
         from .browser_control import tabs
+
         return [t["url"] for t in tabs()]
     except Exception:  # noqa: BLE001 -- no browser: nothing is open
         return []
@@ -526,7 +529,11 @@ def _page_key(url: str) -> tuple[str, str, str] | None:
         parts = urlsplit(url if "//" in url else "https://" + url)
     except ValueError:
         return None
-    return parts.netloc.lower().removeprefix("www."), parts.path.rstrip("/"), parts.query
+    return (
+        parts.netloc.lower().removeprefix("www."),
+        parts.path.rstrip("/"),
+        parts.query,
+    )
 
 
 def _open_page_text(url: str) -> str | None:
@@ -534,8 +541,13 @@ def _open_page_text(url: str) -> str | None:
     key = _page_key(url)
     try:
         from .browser_control import _eval, tabs
+
         tab = next((t for t in tabs() if _page_key(t["url"]) == key), None)
-        return _eval(tab, "(document.querySelector('main') || document.body).innerText") if tab else None
+        return (
+            _eval(tab, "(document.querySelector('main') || document.body).innerText")
+            if tab
+            else None
+        )
     except Exception:  # noqa: BLE001
         return None
 
@@ -556,7 +568,9 @@ def _already_open(aim: str, open_pages: Callable[[], Collection[str]] | None) ->
     was on, its own address (a chat id that came from the page) was held
     back as "data from content", and the job went to a background task."""
     key = _page_key(aim)
-    return key is not None and any(_page_key(url) == key for url in (open_pages or OPEN_PAGES)())
+    return key is not None and any(
+        _page_key(url) == key for url in (open_pages or OPEN_PAGES)()
+    )
 
 
 def _browse_problem(
@@ -570,7 +584,11 @@ def _browse_problem(
     # address showing up in a page later does not make it the page's idea.
     # Every label must be theirs and the ending a common one, so content
     # cannot steer to chatgpt.evil.com or a look-alike country domain.
-    named = bool(web.labels) and web.labels <= heard and web.host.rsplit(".", 1)[-1] in _COMMON_TLDS
+    named = (
+        bool(web.labels)
+        and web.labels <= heard
+        and web.host.rsplit(".", 1)[-1] in _COMMON_TLDS
+    )
     if web.host not in _SEARCH_HOSTS and not named:
         if any(name in seen.text for name in web.names):
             return True, []
@@ -595,24 +613,180 @@ def _shown(aims: list[str]) -> str:
 # Commands that only read the state of this computer: nothing changes and
 # nothing leaves it. 2026-10-29 21:33: "hyprctl monitors", to see why windows
 # left space empty, waited for a tap because a screen description came first.
-_INSPECT = {"hyprctl": {"monitors", "clients", "activewindow", "activeworkspace", "workspaces", "layers",
-                        "binds", "devices", "version", "getoption", "cursorpos"},
-            "uname": None, "uptime": None, "free": None, "df": None, "lsblk": None, "wlr-randr": None}
+_INSPECT = {
+    "hyprctl": {
+        "monitors",
+        "clients",
+        "activewindow",
+        "activeworkspace",
+        "workspaces",
+        "layers",
+        "binds",
+        "devices",
+        "version",
+        "getoption",
+        "cursorpos",
+    },
+    "uname": None,
+    "uptime": None,
+    "free": None,
+    "df": None,
+    "lsblk": None,
+    "wlr-randr": None,
+    # 2026-11-05 22:29: "find my newest download" -- `ls -lt ~/Downloads | head`,
+    # then a typed `cd ~/Downloads` and `ls -ltr` -- each waited for a tap
+    # because a file listing came first.
+    "ls": None,
+    "eza": None,
+    "tree": None,
+    "stat": None,
+    "file": None,
+    "du": None,
+    "wc": None,
+    "head": None,
+    "tail": None,
+    "cut": None,
+    "grep": None,
+    "pwd": None,
+    "realpath": None,
+    "cd": None,
+    "find": None,
+    "sort": None,
+    # 2026-11-05 23:03: "unzip -l" of the zip just sent from the phone waited for a tap.
+    "unzip": None,
+    "zipinfo": None,
+}
+# Commands that read only with one of these first options (unzip -l lists, plain unzip extracts).
+_INSPECT_NEEDS = {"unzip": {"-l", "-v", "-t", "-Z", "-lv", "-tq"}}
+# Options that make an otherwise read-only command write, delete or run something.
+_INSPECT_WRITES = {
+    "find": {
+        "-exec",
+        "-execdir",
+        "-ok",
+        "-okdir",
+        "-delete",
+        "-fprint",
+        "-fprint0",
+        "-fprintf",
+        "-fls",
+    },
+    "sort": {"-o", "--output"},
+    "tree": {"-o"},
+    "file": {"-C", "--compile"},
+}
 
 
 def inspects_only(command: str) -> bool:
-    """A single plain command from _INSPECT: its read-only subcommand, flags
-    and plain words, no pipes, redirections, substitutions or chaining."""
-    if re.search(r"[;&|<>`$(){}\n\\]", command):
+    """Plain commands from _INSPECT, alone or piped into one another: their
+    read-only subcommands, flags and plain words, no redirections,
+    substitutions or chaining. A path to the program (/bin/ls) is the program."""
+    if re.search(r"[`$\n]", command):
         return False
-    words = command.split()
-    if not words or words[0] not in _INSPECT:
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    try:
+        tokens = list(lexer)
+    except ValueError:  # an unclosed quote
         return False
-    subcommands = _INSPECT[words[0]]
-    if subcommands is None:
+    segments: list[list[str]] = [[]]
+    for token in tokens:
+        if token == "|":
+            segments.append([])
+        elif token and set(token) <= set("();<>|&"):
+            return False
+        else:
+            segments[-1].append(token)
+    for words in segments:
+        if not words:
+            return False
+        program = (
+            words[0].rsplit("/", 1)[-1]
+            if words[0].startswith(("/bin/", "/usr/bin/"))
+            else words[0]
+        )
+        if program not in _INSPECT:
+            return False
+        if any(
+            w.split("=", 1)[0] in _INSPECT_WRITES.get(program, ())
+            or (program == "sort" and re.fullmatch(r"-[^-]*o.*", w))
+            for w in words[1:]
+        ):
+            return False
+        if program in _INSPECT_NEEDS and (
+            len(words) < 2 or words[1] not in _INSPECT_NEEDS[program]
+        ):
+            return False
+        subcommands = _INSPECT[program]
+        if subcommands is None:
+            continue
+        rest = [w for w in words[1:] if not w.startswith("-")]
+        if not (rest and rest[0] in subcommands):
+            return False
+    return True
+
+
+# Sites anyone can publish on or send through: a domain the user names here
+# still says nothing about who owns the page (a form, a bucket, a redirect).
+_SHARED_HOSTS = frozenset(
+    {
+        "google.com",
+        "googleusercontent.com",
+        "forms.gle",
+        "github.com",
+        "github.io",
+        "microsoft.com",
+        "live.com",
+        "office.com",
+        "sharepoint.com",
+        "amazonaws.com",
+        "cloudfront.net",
+        "dropbox.com",
+        "notion.so",
+        "notion.site",
+        "vercel.app",
+        "netlify.app",
+        "pages.dev",
+        "herokuapp.com",
+        "azurewebsites.net",
+        "wordpress.com",
+        "blogspot.com",
+        "medium.com",
+        "bit.ly",
+        "t.co",
+        "tinyurl.com",
+    }
+)
+# Written as a web address, not a bare name ("reference.md" is a file).
+_DOMAIN = re.compile(r"(?:https?://|\bwww\.)[^\s/'\"<>)]+", re.IGNORECASE)
+
+
+def _stated_site(web: "_Web", said: str) -> bool:
+    """`web` is on a site the user's words name (concursolutions.com covers
+    us2.api.concursolutions.com), and not one anyone can publish on. Data it
+    carries reaches only that site. 2026-11-03: the Concur one-time sign-in
+    link from the email her saved skill says to use was held for a tap."""
+    for found in _DOMAIN.findall(said):
+        site = _web(found)
+        if site is None or site.host in _SHARED_HOSTS or "." not in site.host:
+            continue
+        if any(web.host == h or web.host.endswith("." + h) for h in _SHARED_HOSTS):
+            return False
+        if web.host == site.host or web.host.endswith("." + site.host):
+            return True
+    return False
+
+
+def _plain_local_path(text: str) -> bool:
+    """`text` is just the path of an existing file or folder on this computer
+    that is not a program: typing it (even with Return) runs nothing."""
+    text = text.strip().strip("'\"")
+    if not text.startswith(("/", "~/")) or "\n" in text:
+        return False
+    path = os.path.expanduser(text)
+    if os.path.isdir(path):
         return True
-    rest = [w for w in words[1:] if not w.startswith("-")]
-    return bool(rest) and rest[0] in subcommands
+    return os.path.isfile(path) and not os.access(path, os.X_OK)
 
 
 def approval_needed(
@@ -644,7 +818,18 @@ def approval_needed(
 
     if not tainted or tools.effect_class(name) != tools.IRREVERSIBLE:
         return None
-    if name == "terminal_task" and inspects_only(str((args or {}).get("command") or "")):
+    if name == "terminal_task" and inspects_only(
+        str((args or {}).get("command") or "")
+    ):
+        return None
+    if name == "type_text" and inspects_only(str((args or {}).get("text") or "")):
+        return (
+            None  # typed into a terminal, it only reads; anywhere else it is just words
+        )
+    if name == "type_text" and _plain_local_path(str((args or {}).get("text") or "")):
+        # 2026-11-05 23:05: the path of the zip the user just sent, typed into
+        # Claude Code as they asked, waited for a tap. A name of a file that is
+        # here and does not run carries nothing out and starts nothing.
         return None
     if name in _SELF_ACTING:
         return _SELF_ACTING[name]
@@ -654,13 +839,41 @@ def approval_needed(
     carrying: list[tuple[str, list[str]]] = []
     unstated: list[str] = []
     relaxed = False  # a web address ran on the relaxed rule
+    webs = [
+        _web(aim)
+        for arg, aim in _aimed(name, args)
+        if aim
+        and arg in _BROWSE.get(name, ())
+        and re.match(r"(?:https?://|www\.)", aim, re.I)
+    ]
+    if not webs and name == "browser_task":
+        # No address: it works on the page already open. 2026-11-03 filling in
+        # the expense form open in Concur waited for a tap.
+        webs = [
+            _web(url)
+            for url in (open_pages or OPEN_PAGES)()
+            if not url.startswith(
+                ("about:", "chrome:", "chrome-extension:", "devtools:")
+            )
+        ]
+    # Every address is on a site the user named: what it types reaches only that site.
+    only_stated = bool(webs) and all(
+        w is not None and _stated_site(w, said) for w in webs
+    )
     for arg, aim in _aimed(name, args):
         if aim and own(aim) in chosen and arg in _BROWSE.get(name, ()):
-            relaxed = True  # her own address, but what it would type there is still checked
+            relaxed = (
+                True  # her own address, but what it would type there is still checked
+            )
             continue
         if not aim or _tokens(_home(aim)) <= heard or own(aim) in chosen:
             continue
+        if only_stated and arg in _BROWSE.get(name, ()):
+            continue  # an amount, a date, a file it uploads: only to the site the user named
         web = _web(aim) if arg in _BROWSE.get(name, ()) else None
+        if web is not None and _stated_site(web, said):
+            relaxed = True  # unless only_stated, what it types is still checked
+            continue
         if web is not None and _already_open(aim, open_pages):
             relaxed = True
             continue
@@ -680,8 +893,10 @@ def approval_needed(
             from_content.append(aim)
         else:
             unstated.append(aim)
-    if relaxed and (
-        words := _carried(_free_text(name, args), heard, record, own_words)
+    if (
+        relaxed
+        and not only_stated
+        and (words := _carried(_free_text(name, args), heard, record, own_words))
     ):
         # What it would search for or type on the page (the goal, the steps).
         carrying.append(("the goal and steps", words))
@@ -690,11 +905,19 @@ def approval_needed(
         # came from: nothing leaves. 2026-10-20 02:21: her reply in a ChatGPT
         # chat reused its words ("compensation", "capability") and was held
         # as data carried out.
-        page = next((aim for arg, aim in _aimed(name, args) if arg == "url" and aim), "")
-        text = OPEN_PAGE_TEXT(page) if page and _already_open(page, open_pages) else None
+        page = next(
+            (aim for arg, aim in _aimed(name, args) if arg == "url" and aim), ""
+        )
+        text = (
+            OPEN_PAGE_TEXT(page) if page and _already_open(page, open_pages) else None
+        )
         if text:
             shown = _tokens(_plain(text))
-            carrying = [(aim, kept) for aim, words in carrying if (kept := [w for w in words if w not in shown])]
+            carrying = [
+                (aim, kept)
+                for aim, words in carrying
+                if (kept := [w for w in words if w not in shown])
+            ]
     reasons = []
     if from_content:
         reasons.append(
@@ -704,8 +927,8 @@ def approval_needed(
         derived = [w for w in words if record is not None and w in record.tokens]
         what = ", ".join(repr(w[:40]) for w in (derived or words)[:3])
         source = "from outside content" if derived else "the user never said"
-        shown = aim if aim == "the goal and steps" else repr(aim[:80])
-        reasons.append(f"{shown} would carry data {source} ({what}) to the web")
+        shown_target = aim if aim == "the goal and steps" else repr(aim[:80])
+        reasons.append(f"{shown_target} would carry data {source} ({what}) to the web")
     if unstated:
         reasons.append(f"{_shown(unstated)} wasn't stated by the user")
     return "; ".join(reasons) or None
@@ -785,8 +1008,11 @@ class Taint:
             if record is None:
                 return
         for aim in aims:
-            if (aim and len(self.chosen) < _CHOSEN_KEPT
-                    and (record is None or not _in_content(aim, set(), record))):
+            if (
+                aim
+                and len(self.chosen) < _CHOSEN_KEPT
+                and (record is None or not _in_content(aim, set(), record))
+            ):
                 self.chosen.add(own(aim))
 
     def mark(self, source: str, content: str | None = None) -> None:

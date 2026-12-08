@@ -144,6 +144,28 @@ class ExpiryTests(RecoveryCase):
         self.assertEqual(changed["outcome"], "cancelled")
         self.assertEqual(self.notified[0][2], self.cid)
 
+    def test_an_approval_waits_hours_not_a_week(self):
+        # 2026-11-12: tap cards from 2026-11-05 expired a week later.
+        self.assertLessEqual(pending_actions.WAIT_SECONDS, 4 * 3600)
+        action = pending_actions.get(self.prepare())
+        self.assertAlmostEqual(
+            action["expires_at"] - action["created"], pending_actions.WAIT_SECONDS
+        )
+
+    def test_an_expiry_in_a_finished_chat_is_logged_not_posted(self):
+        aid = self.prepare()
+        conversations.add_line(self.cid, "user", "type the path")
+        long_ago = time.time() - pending_actions.STALE_CHAT_SECONDS - 60
+        conversations._load(self.cid)["lines"][-1]["at"] = long_ago
+        self.edit(aid, expires_at=time.time() - 1)
+        before = len(self.cards())
+        with self.assertLogs(pending_actions.log, "INFO") as logged:
+            (changed,) = pending_actions.recover()
+        self.assertEqual(changed["outcome"], "cancelled")
+        self.assertEqual(len(self.cards()), before)
+        self.assertEqual(self.notified, [])
+        self.assertTrue(any("not told" in line for line in logged.output))
+
     def test_settled_actions_are_pruned_open_ones_are_kept(self):
         old = time.time() - pending_actions.KEEP_SECONDS - 10
         done, waiting = self.prepare(), self.prepare()

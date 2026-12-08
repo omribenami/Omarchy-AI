@@ -198,7 +198,7 @@ from .casting import (  # noqa: F401
     _local_apk_version,
     _looks_like_address,
     _pending_pair_target,
-    _port_listening,
+    _signaling_ready,
     _reachable_target_for_install,
     _resolve_cast_target,
     _source_fingerprint,
@@ -336,7 +336,9 @@ ACTIONS = {
     "myapi_call": myapi_call,
     "myapi_write": myapi_write,
     "myapi_execute": myapi_execute,
-    "myapi": lambda args: __import__("omarchy_ai.execution.myapi_agent", fromlist=["run"]).run(args),
+    "myapi": lambda args: __import__(
+        "omarchy_ai.execution.myapi_agent", fromlist=["run"]
+    ).run(args),
     "myapi_gmail_send": myapi_gmail_send,
     "myapi_gmail_reply": myapi_gmail_reply,
     "myapi_gmail_search": myapi_gmail_search,
@@ -347,24 +349,58 @@ ACTIONS = {
 
 def desktop_task(args: dict) -> ActionResult:
     from ..desktop_jev import desktop_task as execute
+
     return execute(args)
 
 
 def search_os_knowledge(args: dict) -> ActionResult:
     from ..os_knowledge import search_os_knowledge as search
+
     return search(args)
 
 
 def _task_tool(name: str):
     def call(args: dict) -> ActionResult:
         from ...runtime import service
+
         return getattr(service, name)(args)
+
     return call
 
 
-ACTIONS.update(desktop_task=desktop_task, search_os_knowledge=search_os_knowledge,
-               start_task=_task_tool("start_task"), task_status=_task_tool("task_status"),
-               task_respond=_task_tool("task_respond"), delegate=_task_tool("delegate"))
+def _composio(args: dict) -> ActionResult:
+    from ..composio_agent import run
+
+    return run(args)
+
+
+def _connect_composio(args: dict) -> ActionResult:
+    from ...composio.connections import connect
+
+    return connect(args)
+
+
+def _composio_execute(args: dict) -> ActionResult:
+    from ..composio_agent import execute
+
+    return execute(args)
+
+
+ACTIONS.update(
+    composio=_composio,
+    connect_composio=_connect_composio,
+    composio_execute=_composio_execute,
+)
+
+
+ACTIONS.update(
+    desktop_task=desktop_task,
+    search_os_knowledge=search_os_knowledge,
+    start_task=_task_tool("start_task"),
+    task_status=_task_tool("task_status"),
+    task_respond=_task_tool("task_respond"),
+    delegate=_task_tool("delegate"),
+)
 
 
 def myapi_refused(name: str) -> ActionResult | None:
@@ -373,6 +409,7 @@ def myapi_refused(name: str) -> ActionResult | None:
         # The owner's account (core/identities.py), checked at each call: the
         # voice speaking can change in the middle of a conversation.
         from ...core import identities
+
         refusal = identities.myapi_refusal()
         if refusal:
             log.info("refused %s for %s", name, identities.current())
@@ -384,6 +421,7 @@ def run_action(name: str, args: dict) -> ActionResult:
     fn = ACTIONS.get(name)
     if fn is None:
         from .. import user_tools
+
         if user_tools.exists(name):
             return user_tools.run(name, args)
         log.error("no such action: %s", name)

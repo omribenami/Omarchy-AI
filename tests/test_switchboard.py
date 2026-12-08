@@ -233,17 +233,32 @@ SMART_HOME = {"name": "smart_home", "description": "Control the lights, scenes a
 class BetterJev(FakeJev):
     """FakeJev that also answers better_tool when it is asked."""
 
-    def __init__(self, *a, better=None, better_p=0.9, probabilities=None, **k):
+    def __init__(self, *a, better=None, better_p=0.9, probabilities=None, translation=None, **k):
         super().__init__(*a, **k)
         self.better, self.better_p, self.probabilities = better, better_p, probabilities
+        self.translation = translation
 
     def ask(self, state, questions, **kwargs):
         answers = dict(super().ask(state, questions, **kwargs))
+        if "translation" in questions and self.translation is not None:
+            answers["translation"] = {"p": self.translation}
         if "better_tool" in questions:
             answers["better_tool"] = {"choice": self.better or next(iter(questions["better_tool"]["criteria"])),
                                       "p": self.better_p,
                                       **({"probabilities": self.probabilities} if self.probabilities else {})}
         return answers
+
+
+class NamedKeyTests(unittest.TestCase):
+    def test_a_key_the_user_names_is_pressed(self):
+        # 2026-11-05 23:06: "תעשי רווח" ("make a space") rejected four times.
+        jev = FakeJev("reject", 0.62, 0.14, "not_asked")
+        for tool, args, said in (("press_key", {"key": "space"}, "יפה, עכשיו תעשי רווח."),
+                                 ("type_text", {"text": " "}, "תעשי רווח"),
+                                 ("press_key", {"key": "Return"}, "את ה-Enter.")):
+            self.assertEqual(Switchboard(jev).review(tool, args, ctx(said)).action, "execute", said)
+        self.assertEqual(Switchboard(jev).review("press_key", {"key": "Down"}, ctx("יש לי שוב תקלות עם הפלאג.")).action, "reject")
+        self.assertEqual(Switchboard(jev).review("press_key", {"key": "space", "modifiers": ["super"]}, ctx("רווח")).action, "reject")
 
 
 class OriginAndAlternativesTests(unittest.TestCase):
@@ -327,6 +342,81 @@ class OriginAndAlternativesTests(unittest.TestCase):
         jev = BetterJev("reject", 0.72, 0.16, "values", better="volume_up")
         self.assertEqual(Switchboard(jev).review("volume_up", {}, ctx("louder")).action, "execute")
 
+    def test_a_translated_request_that_jev_s_own_choice_backs_runs(self):
+        # 2026-11-20 18:57: "תכבי את התנור" sent as smart_home ask "turn off the oven".
+        args = {"operation": "ask", "text": "turn off the oven"}
+        jev = BetterJev("reject", 0.68, 0.44, "not_asked", better="smart_home", better_p=0.65,
+                        probabilities={"smart_home": 0.65, "start_task": 0.2})
+        self.assertEqual(Switchboard(jev).review("smart_home", args, ctx("תכבי את התנור.")).action, "execute")
+        # Jev's choice naming another tool, or a far-off match, still stops it.
+        jev = BetterJev("reject", 0.68, 0.44, "not_asked", better="start_task", better_p=0.65,
+                        probabilities={"smart_home": 0.2, "start_task": 0.65})
+        self.assertEqual(Switchboard(jev).review("smart_home", args, ctx("תכבי את התנור.")).action, "reject")
+        jev = BetterJev("reject", 0.68, 0.2, "not_asked", better="smart_home", better_p=0.65,
+                        probabilities={"smart_home": 0.65})
+        self.assertEqual(Switchboard(jev).review("smart_home", args, ctx("תכבי את התנור.")).action, "reject")
+
+    def test_a_garbled_foreign_transcript_does_not_stop_a_house_call_jev_clearly_picks(self):
+        # 2026-10-16 19:19: "close the garage door" against a misheard Hebrew
+        # transcript, matches 0.16-0.26, Jev's own choice the same tool at 0.88-0.99:
+        # sent back seven times. Code states the languages differ.
+        args = {"operation": "ask", "text": "close the garage door"}
+        said = "מסגרת דלת של הגראז'"
+        with patch("omarchy_ai.execution.user_tools.exists", side_effect=lambda n: n == "smart_home"):
+            jev = BetterJev("reject", 0.73, 0.16, "not_asked", better="smart_home", better_p=0.88,
+                            probabilities={"smart_home": 0.88, "start_task": 0.12})
+            v = Switchboard(jev).review("smart_home", args, ctx(said))
+            self.assertEqual(v.action, "execute")
+            self.assertTrue(v.evidence["languages_differ"])
+            # Jev's choice only half behind the tool still stops it (a "no, not that one").
+            jev = BetterJev("reject", 0.78, 0.21, "not_asked", better="smart_home", better_p=0.78,
+                            probabilities={"smart_home": 0.78, "start_task": 0.22})
+            self.assertEqual(Switchboard(jev).review("smart_home", args, ctx(said)).action, "reject")
+            # The same words in the same language get no translation allowance.
+            jev = BetterJev("reject", 0.73, 0.16, "not_asked", better="smart_home", better_p=0.88,
+                            probabilities={"smart_home": 0.88, "start_task": 0.12})
+            self.assertEqual(Switchboard(jev).review("smart_home", args, ctx("what time is it")).action, "reject")
+            # A confident reject route still stops it.
+            jev = BetterJev("reject", 0.84, 0.16, "not_asked", better="smart_home", better_p=0.9,
+                            probabilities={"smart_home": 0.9, "start_task": 0.1})
+            self.assertEqual(Switchboard(jev).review("smart_home", args, ctx(said)).action, "reject")
+
+    def test_typing_gets_no_translation_allowance(self):
+        # 2026-11-07 13:15: type_text "cd ..." against "לא, לא אמרתי." ("No, I didn't say"), rightly sent back.
+        jev = BetterJev("reject", 0.79, 0.32, "not_asked", better="type_text", better_p=0.87,
+                        probabilities={"type_text": 0.87, "start_task": 0.13})
+        v = Switchboard(jev).review("type_text", {"text": "cd ~/projects/example"}, ctx("לא, לא אמרתי."))
+        self.assertEqual(v.action, "reject")
+        # Jev itself finding the text a translation of the request is what lets typing through.
+        jev = BetterJev("reject", 0.79, 0.32, "not_asked", better="type_text", better_p=0.87, translation=0.03,
+                        probabilities={"type_text": 0.87, "start_task": 0.13})
+        self.assertEqual(Switchboard(jev).review("type_text", {"text": "cd ~/projects/example"},
+                                                 ctx("לא, לא אמרתי.")).action, "reject")
+
+    def test_a_call_jev_reads_as_a_translation_runs_despite_a_confident_reject(self):
+        # Replayed 2026-11-24 with live Jev: "תכבי את התנור" as "turn off the oven" got
+        # matches 0.15, route reject 0.86, home_assistant chosen 0.68, translation 0.46.
+        args = {"operation": "ask", "text": "turn off the oven"}
+        jev = BetterJev("reject", 0.86, 0.15, "not_asked", better="smart_home", better_p=0.68, translation=0.46,
+                        probabilities={"smart_home": 0.68, "start_task": 0.32})
+        v = Switchboard(jev).review("smart_home", args, ctx("תכבי את התנור."))
+        self.assertEqual(v.action, "execute")
+        self.assertEqual((v.evidence["translation"], v.evidence["translated_call"]), (0.46, True))
+        self.assertIn("translation", jev.calls[0][1])
+        # Not a translation of it (wrong calls got 0.01-0.06): sent back.
+        jev = BetterJev("reject", 0.86, 0.15, "not_asked", better="smart_home", better_p=0.68, translation=0.05,
+                        probabilities={"smart_home": 0.68, "start_task": 0.32})
+        self.assertEqual(Switchboard(jev).review("smart_home", args, ctx("מה השעה?")).action, "reject")
+        # Wrong values are never excused by the translation.
+        jev = BetterJev("reject", 0.86, 0.15, "values", better="smart_home", better_p=0.68, translation=0.9,
+                        probabilities={"smart_home": 0.68, "start_task": 0.32})
+        self.assertEqual(Switchboard(jev).review("smart_home", args, ctx("תכבי את התנור.")).action, "reject")
+        # Same language: the question is not even asked.
+        jev = BetterJev(better="smart_home")
+        Switchboard(jev).review("smart_home", args, ctx("turn off the oven"))
+        self.assertNotIn("translation", jev.calls[0][1])
+
+
     def test_a_read_stays_lenient_and_is_not_offered_alternatives(self):
         jev = BetterJev("reject", 0.72, 0.16, "not_asked", better="smart_home", better_p=0.99)
         v = Switchboard(jev).review("list_windows", {}, self.calm())
@@ -338,6 +428,38 @@ class OriginAndAlternativesTests(unittest.TestCase):
         Switchboard(jev).review("myapi_write", {"service": "gmail", "path": "/send", "method": "POST"}, ctx("yes"))
         self.assertIn("confirmed", jev.calls[0][1])
         self.assertNotIn("better_tool", jev.calls[0][1])
+
+
+class LanguageStateTests(unittest.TestCase):
+    """The state and questions Jev reads say when the call is a translation."""
+
+    def test_the_state_names_both_languages_only_when_they_differ(self):
+        jev = FakeJev()
+        Switchboard(jev).review("volume_up", {"text": "turn it up"}, ctx("תגבירי את הווליום"))
+        self.assertEqual(jev.calls[0][0]["languages"], {"request": "Hebrew", "call": "Latin"})
+        Switchboard(jev).review("volume_up", {"text": "turn it up"}, ctx("turn it up please"))
+        self.assertNotIn("languages", jev.calls[1][0])
+        # No words in the call (a bare number or flag): nothing is claimed.
+        Switchboard(jev).review("workspace_switch", {"number": 4}, ctx("תעברי לשולחן 4"))
+        self.assertNotIn("languages", jev.calls[2][0])
+
+    def test_nested_call_text_counts(self):
+        state = switchboard.state("schedule_task", {"steps": [{"tool": "x", "args": {"text": "lights off"}}]},
+                                  ctx("תכבי את האורות בעוד שעה"))
+        self.assertEqual(state["languages"], {"request": "Hebrew", "call": "Latin"})
+
+    def test_every_comparing_question_says_the_call_may_be_a_translation(self):
+        questions = switchboard.questions("volume_up", ctx("louder"))
+        for key in ("route", "matches"):
+            self.assertIn("any language", questions[key]["instructions"])
+            self.assertIn("`languages`", questions[key]["instructions"])
+        self.assertIn("another language", questions["gap"]["instructions"])
+
+    def test_script_detection(self):
+        self.assertEqual(switchboard._script("देखिए, चार औरतें हैं।"), "Devanagari")
+        self.assertEqual(switchboard._script("תכבי את התנור"), "Hebrew")
+        self.assertEqual(switchboard._script("turn off the oven"), "Latin")
+        self.assertEqual(switchboard._script("12:30 !"), "")
 
 
 class FastPassOriginTests(unittest.TestCase):

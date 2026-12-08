@@ -9,6 +9,7 @@ import re
 import shlex
 import time
 import base64
+import html
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -161,16 +162,40 @@ def _gmail_fallback_queries(query: str) -> list[str]:
 _GMAIL_DIGEST_CHARS = 14_000
 
 
+def _gmail_links(payload: object) -> list[str]:
+    """The links in a message's HTML parts, unescaped. 2026-11-03: a Concur
+    sign-in email's only link was in its HTML; the plain text had none, so
+    she could not sign in."""
+    links: list[str] = []
+    parts = [payload] if isinstance(payload, dict) else []
+    while parts:
+        part = parts.pop(0)
+        parts.extend(p for p in part.get("parts") or [] if isinstance(p, dict))
+        data = (part.get("body") or {}).get("data") if part.get("mimeType") == "text/html" else None
+        if not isinstance(data, str):
+            continue
+        try:
+            text = base64.urlsafe_b64decode(data + "=" * (-len(data) % 4)).decode("utf-8", "replace")
+        except ValueError:
+            continue
+        for href in re.findall(r"""href\s*=\s*["']([^"']+)["']""", text, re.I):
+            href = html.unescape(href).strip()
+            if href.lower().startswith(("http://", "https://")) and href not in links:
+                links.append(href)
+    return links[:10]
+
+
 def _gmail_digest(messages: list) -> list[dict]:
     """Each message as she needs it: who, when, what, the thread to reply in,
-    and its text, shortened evenly to fit."""
+    its links and attachment ids, and its text, shortened evenly to fit."""
     rows = []
     for message in messages:
         if not isinstance(message, dict):
             continue
         preview = message.get("preview") if isinstance(message.get("preview"), dict) else {}
-        attachments = [a.get("filename") for a in message.get("attachmentList") or []
-                       if isinstance(a, dict) and a.get("filename")]
+        listed = [a for a in message.get("attachmentList") or [] if isinstance(a, dict) and a.get("filename")]
+        attachments = [a["filename"] for a in listed]
+        links = _gmail_links(message.get("payload"))
         rows.append({
             "message_id": message.get("messageId") or message.get("id"),
             "thread_id": message.get("threadId"),
@@ -181,6 +206,9 @@ def _gmail_digest(messages: list) -> list[dict]:
             "unread": "UNREAD" in (message.get("labelIds") or []),
             "sent": "SENT" in (message.get("labelIds") or []),  # the user wrote it
             "attachments": attachments[:10],
+            **({"attachment_ids": {a["filename"]: a["attachmentId"] for a in listed[:10] if a.get("attachmentId")}}
+               if any(a.get("attachmentId") for a in listed) else {}),
+            **({"links": links} if links else {}),
             "text": " ".join(str(message.get("messageText") or preview.get("body") or "").split()),
         })
     if rows:

@@ -33,7 +33,7 @@ from __future__ import annotations
 import json
 from typing import Any, Callable, Iterable
 
-from . import runner
+from . import desktop_access, runner
 from .actions import run_action
 from .tools import MYAPI_TOOLS, TOOLS
 from .verified_input import InputGuard
@@ -54,7 +54,9 @@ def myapi_on(config: Any) -> bool:
         return False
     from .. import myapi
 
-    return bool(myapi.is_connected())
+    from ..composio import status
+
+    return bool(myapi.is_connected()) and not status()["connected"]
 
 
 def registry_tools(myapi_connected: bool) -> list[dict]:
@@ -63,7 +65,9 @@ def registry_tools(myapi_connected: bool) -> list[dict]:
     (execution/user_tools.py) -- the same set execution/catalog.py offers
     through use_tool."""
     from . import user_tools
+    from ..composio import status
 
+    myapi_connected = myapi_connected and not status()["connected"]
     return [*TOOLS, *(MYAPI_TOOLS if myapi_connected else []), *user_tools.schemas()]
 
 
@@ -102,7 +106,7 @@ async def arun(
     result = await runner.default_runner().arun(
         name,
         args,
-        execute=execute or run_action,
+        execute=lambda n, a: desktop_access.execute(owner, execute or run_action, n, a),
         wrap=_wrap(guard, guarded),
         owner=owner,
         tag=tag,
@@ -124,7 +128,7 @@ def run(
     result = runner.default_runner().run(
         name,
         args,
-        execute=execute or run_action,
+        execute=lambda n, a: desktop_access.execute(owner, execute or run_action, n, a),
         wrap=_wrap(guard, guarded),
         owner=owner,
         tag=tag,
