@@ -361,7 +361,7 @@ class WebRtcClient(context: Context, private val eglBase: EglBase) {
     fun refreshMicrophone() {
         val device = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS).firstOrNull {
             it.type == AudioDeviceInfo.TYPE_USB_DEVICE || it.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
-                it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET
+                it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET || it.type == AudioDeviceInfo.TYPE_LINE_ANALOG
         }
         // Some Allwinner TV firmware routes USB capture through its default
         // input while omitting USB from AudioManager.getDevices(). Confirm

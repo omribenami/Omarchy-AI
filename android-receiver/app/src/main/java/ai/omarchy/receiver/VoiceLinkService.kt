@@ -8,6 +8,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.AudioTrack
@@ -52,6 +55,10 @@ class VoiceLinkService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForeground(NOTIFICATION_ID, notification(), foregroundTypes())
+        if (intent?.getBooleanExtra("probe", false) == true) {
+            thread(name = "voice-link-probe", isDaemon = true) { probe() }
+            return START_NOT_STICKY
+        }
         if (!running) {
             running = true
             thread(name = "voice-link", isDaemon = true) { loop() }
@@ -137,6 +144,33 @@ class VoiceLinkService : Service() {
         }
     }
 
+    /** Diagnostics: the level of each capture source in turn (10 s each), logged, nothing played. */
+    @Suppress("MissingPermission")
+    private fun probe() {
+        val sources = listOf("MIC" to MediaRecorder.AudioSource.MIC, "CAMCORDER" to MediaRecorder.AudioSource.CAMCORDER,
+            "VOICE_RECOGNITION" to MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            "VOICE_COMMUNICATION" to MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+            "UNPROCESSED" to MediaRecorder.AudioSource.UNPROCESSED, "DEFAULT" to MediaRecorder.AudioSource.DEFAULT)
+        for ((name, source) in sources) for (rate in listOf(16_000, 48_000)) for (channels in listOf(AudioFormat.CHANNEL_IN_MONO, AudioFormat.CHANNEL_IN_STEREO)) {
+            val tag = "$name ${rate / 1000}k ${if (channels == AudioFormat.CHANNEL_IN_MONO) "mono" else "stereo"}"
+            val min = AudioRecord.getMinBufferSize(rate, channels, AudioFormat.ENCODING_PCM_16BIT)
+            if (min <= 0) { Log.i(TAG, "probe $tag: unsupported"); continue }
+            val rec = runCatching { AudioRecord(source, rate, channels, AudioFormat.ENCODING_PCM_16BIT, min * 4) }.getOrNull()
+            if (rec == null || rec.state != AudioRecord.STATE_INITIALIZED) { Log.i(TAG, "probe $tag: did not open"); rec?.release(); continue }
+            rec.startRecording()
+            val buf = ShortArray(rate / 10 * (if (channels == AudioFormat.CHANNEL_IN_MONO) 1 else 2))
+            val end = SystemClock.elapsedRealtime() + 5_000
+            var sum = 0.0; var n = 0L; var peak = 0
+            while (SystemClock.elapsedRealtime() < end) {
+                val got = rec.read(buf, 0, buf.size)
+                for (i in 0 until maxOf(got, 0)) { val v = buf[i].toInt(); sum += v.toDouble() * v; n++; if (kotlin.math.abs(v) > peak) peak = kotlin.math.abs(v) }
+            }
+            Log.i(TAG, "probe $tag: rms=${sqrt(sum / maxOf(n, 1)).toInt()} peak=$peak device=${rec.routedDevice?.type}")
+            rec.stop(); rec.release()
+        }
+        Log.i(TAG, "probe done")
+    }
+
     private fun readHeaders(input: DataInputStream): String {
         val sb = StringBuilder()
         while (!sb.endsWith("\r\n\r\n")) {
@@ -161,7 +195,22 @@ class VoiceLinkService : Service() {
             runCatching { sock.close() }
             return
         }
+        val input = pluggedInput(this)
+        if (input != null) rec.preferredDevice = input
+        Log.i(TAG, "microphone: ${input?.let { "${it.productName} (type ${it.type})" } ?: "built-in"}")
         if (AcousticEchoCanceler.isAvailable()) runCatching { AcousticEchoCanceler.create(rec.audioSessionId)?.enabled = true }
+        // A mic plugged in or pulled out: start over on the new one.
+        val audio = getSystemService(AudioManager::class.java)
+        val known = audio.getDevices(AudioManager.GET_DEVICES_INPUTS).map { it.id }.toSet()
+        val watch = object : AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>) {
+                if (added.any { it.isSource && it.id !in known }) runCatching { sock.close() }
+            }
+            override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>) {
+                if (removed.any { it.isSource && it.id == input?.id }) runCatching { sock.close() }
+            }
+        }
+        audio.registerAudioDeviceCallback(watch, android.os.Handler(android.os.Looper.getMainLooper()))
         val buf = ByteArray(frame)
         val silent = ByteArray(frame)
         var sum = 0.0
@@ -190,6 +239,7 @@ class VoiceLinkService : Service() {
             Log.i(TAG, "microphone stopped: ${e.message}")
             runCatching { sock.close() }
         } finally {
+            audio.unregisterAudioDeviceCallback(watch)
             rec.stop()
             rec.release()
         }
@@ -263,6 +313,14 @@ class VoiceLinkService : Service() {
         private const val NOTIFICATION_ID = 7
         private const val ECHO_TAIL_MS = 400L
         private const val PREFS = "voice_link"
+
+        /** A microphone someone plugged in (USB, headset, line in), which beats the built-in one. */
+        fun pluggedInput(context: Context): AudioDeviceInfo? {
+            val order = listOf(AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_USB_HEADSET,
+                AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_LINE_ANALOG, AudioDeviceInfo.TYPE_LINE_DIGITAL)
+            val inputs = context.getSystemService(AudioManager::class.java).getDevices(AudioManager.GET_DEVICES_INPUTS)
+            return order.firstNotNullOfOrNull { type -> inputs.firstOrNull { it.type == type } }
+        }
 
         fun settings(context: Context): Settings? {
             val p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)

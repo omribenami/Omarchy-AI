@@ -21,7 +21,9 @@ class VoiceLinkActivity : Activity() {
         if (!host.isNullOrBlank() && !key.isNullOrBlank() && !pin.isNullOrBlank()) {
             VoiceLinkService.save(this, host, intent.getIntExtra("port", 8766), key, pin)
         }
-        if (intent.getBooleanExtra("stop", false)) {
+        if (intent.getBooleanExtra("probe", false)) {
+            startForegroundService(Intent(this, VoiceLinkService::class.java).putExtra("probe", true))
+        } else if (intent.getBooleanExtra("stop", false)) {
             stopService(Intent(this, VoiceLinkService::class.java))
         } else {
             startForegroundService(Intent(this, VoiceLinkService::class.java))

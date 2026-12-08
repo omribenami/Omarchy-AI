@@ -223,6 +223,7 @@ def fingerprint(key_path: Path) -> str:
 
 
 KEEP_ALIVE_SECONDS = 60
+PAUSE_PATH = CONFIG_DIR / "tv-voice-paused"   # present: keep_alive leaves the TV alone
 
 
 def _adb_target(config) -> str | None:
@@ -276,5 +277,5 @@ async def keep_alive(config) -> None:
     import asyncio
     while True:
         await asyncio.sleep(KEEP_ALIVE_SECONDS)
-        if not link.connected():
+        if not link.connected() and not PAUSE_PATH.exists():
             await asyncio.to_thread(start_on_tv, config)
