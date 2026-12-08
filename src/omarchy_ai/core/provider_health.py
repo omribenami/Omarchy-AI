@@ -60,6 +60,10 @@ _loaded: dict[str, Entry] = {}
 _restorers: dict[str, Restore] = {}
 # key -> the entry to write, or the time it was cleared (a float).
 _pending: dict[str, Entry | float] = {}
+# What this process knows is benched now (loaded at enable, then recorded):
+# active() lets one owner honour another's entry (runtime/llm.py skips the
+# Gateway API worker while quota:vercel says its credits are gone).
+_current: dict[str, Entry] = {}
 _timer: threading.Timer | None = None
 
 
@@ -161,6 +165,8 @@ def enable(file: Path | None = None) -> None:
     with _lock:
         _path = Path(file) if file is not None else None
         _loaded = _read(path())
+        _current.clear()
+        _current.update(_loaded)
         _enabled = True
         loaded = dict(_loaded)
         restorers = dict(_restorers)
@@ -176,6 +182,7 @@ def disable() -> None:
             _timer.cancel()
         _enabled, _path, _timer, _loaded = False, None, None, {}
         _pending.clear()
+        _current.clear()
 
 
 def enabled() -> bool:
@@ -197,6 +204,8 @@ def record(
         reason=" ".join(str(reason).split())[:300],
         since=time.time(),
     )
+    with _lock:
+        _current[_key(kind, provider)] = entry
     _queue(_key(kind, provider), entry)
 
 
@@ -204,7 +213,17 @@ def clear(kind: str, provider: str) -> None:
     """`provider` is healthy again."""
     if not _enabled:
         return
+    with _lock:
+        _current.pop(_key(kind, provider), None)
     _queue(_key(kind, provider), time.time())
+
+
+def active(kind: str, provider: str) -> Entry | None:
+    """The live entry benching `provider` under `kind` in this process
+    (restored at enable() or recorded since), or None."""
+    with _lock:
+        entry = _current.get(_key(kind, provider))
+    return entry if entry and entry["until"] > time.time() else None
 
 
 def _queue(key: str, change: Entry | float) -> None:

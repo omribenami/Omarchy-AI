@@ -25,6 +25,7 @@ import math
 import re
 import threading
 import time
+import urllib.request
 
 from . import provider_health, retry
 
@@ -189,21 +190,67 @@ class Jev:
             self._evaluate = GatewayClient(load_config()).evaluate_response
         return self._evaluate
 
+    @staticmethod
+    def _local_evaluate(state: str, questions: dict, timeout: float) -> dict:
+        """Use the configured local model when the Gateway/Jev is down."""
+        from ..config import load_config
+
+        config = load_config()
+        url = getattr(config, "local_model_url", None)
+        model = getattr(config, "local_model", None)
+        if not url or not model:
+            raise JevError("Jev unavailable and no local model fallback is configured")
+        instructions = (
+            "Answer the typed evaluation questions. Return only one JSON object "
+            "with an answers object. For each boolean question use "
+            "{type: boolean, probability: number}; for choice use "
+            "{type: choice, choice: exact option key, probabilities: object}; "
+            "for score use {type: score, score: number, probabilities: object}. "
+            "Use only the supplied state as evidence.\nQuestions: "
+            + json.dumps(questions, ensure_ascii=False)
+        )
+        payload = {
+            "model": model,
+            "stream": False,
+            "temperature": 0,
+            "messages": [{"role": "system", "content": instructions},
+                         {"role": "user", "content": state}],
+            "response_format": {"type": "json_object"},
+        }
+        request = urllib.request.Request(
+            url.rstrip("/") + "/v1/chat/completions",
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                raw = json.loads(response.read())
+            content = ((raw.get("choices") or [{}])[0].get("message") or {}).get("content", "")
+            answer = json.loads(content)
+            if not isinstance(answer, dict):
+                raise ValueError("local Jev reply was not an object")
+            return answer
+        except Exception as exc:  # noqa: BLE001
+            raise JevError(f"local Jev fallback failed: {exc}") from exc
+
     def ask(self, state, questions: dict, *, timeout: float = 8, retries: int = 2,
             fail_fast: bool = False) -> dict:
         """`retries` bounds transient-error retries; interactive callers use
         fewer so a flaky Gateway falls back fast instead of adding seconds.
         `fail_fast` callers (voice) skip the call entirely while the shared
         breaker is open; every call still feeds the breaker."""
-        if fail_fast and (left := BREAKER.open_for()) > 0:
-            raise JevError(f"Gateway circuit open ({left:.0f}s left)")
+        gateway_open = fail_fast and (left := BREAKER.open_for()) > 0
         text = state if isinstance(state, str) else json.dumps(state, ensure_ascii=False)
+        if gateway_open:
+            log.warning("Jev Gateway circuit is open; using the local model fallback")
+            return parse(self._local_evaluate(text, questions, timeout), questions)
         for attempt in range(retries + 1):
             try:
                 response = self._client()(text, questions, timeout=timeout)
                 break
-            except JevError:
-                raise
+            except JevError as exc:
+                log.warning("Jev Gateway unavailable; trying local model fallback: %s", exc)
+                return parse(self._local_evaluate(text, questions, timeout), questions)
             except Exception as exc:
                 # TypeSafe asks for backoff on 429/529; Gateway also returned
                 # a transient 503 in a real heartbeat run (2026-09-22).

@@ -102,6 +102,11 @@ class Config:
     # turns approved decisions/tool results into natural replies.
     vercel_gateway_api_key_path: str = str(VERCEL_GATEWAY_KEY_PATH)
     omarchy_jev_model: str = "typesafe-ai/jev"
+    # The vision model that decides, once a camera's sensor fired, whether
+    # what a watch waits for is happening (core/agenda.py _judge_scene). Live
+    # 2026-11-24 a pizza delivery at night: Jev scored it as a family member
+    # carrying bags (0.53 both); this model 0.80 against <= 0.15 for them.
+    watch_judge_model: str = "anthropic/claude-sonnet-5.5"
     omarchy_stt_model: str = "openai/gpt-4o-mini-transcribe"
     omarchy_end_silence_ms: int = 650
     omarchy_max_utterance_seconds: int = 20
@@ -309,11 +314,19 @@ class Config:
     # the catalog changes, escalating per task when a step fails. A model id
     # pins that model instead (no escalation, and it breaks if retired).
     task_agent_model: str | None = "auto"
-    # Who thinks for the internal workers (runtime/llm.py), in order: Claude
-    # Code, then Codex (both tool-less; every command still goes through the
-    # harness), then the Gateway API ladder above. A missing, logged-out or
+    # Who thinks for the internal workers (runtime/llm.py), in order: the
+    # local OpenAI-compatible model, then Claude Code and Codex (both
+    # tool-less; every command still goes through the harness), then the
+    # Gateway API ladder above, then Ollama. A missing, logged-out or
     # out-of-quota backend is skipped for that call.
-    task_worker_backends: list = field(default_factory=lambda: ["claude", "codex", "api"])
+    task_worker_backends: list = field(default_factory=lambda: ["local", "claude", "codex", "api", "ollama"])
+    # Optional OpenAI-compatible local worker. The readiness probe is cheap
+    # and the backend is skipped automatically while the machine is asleep or
+    # the model server is down.
+    local_model_url: str | None = None
+    local_model: str | None = None
+    ollama_url: str | None = None
+    ollama_model: str | None = None
     task_max_steps: int = 12
     task_max_minutes: int = 60
     task_coding_agent_timeout: int = 1200
@@ -357,15 +370,21 @@ class Config:
     # satellite_wake_threshold can make a far-field speaker more sensitive
     # without changing the desktop and phone detectors; unset inherits the
     # shared wake_threshold. satellite_mic_gain multiplies the device's
-    # microphone level; satellite_speech_rms is the
-    # level (after gain) that counts as the user speaking, for the stuck-turn
+    # microphone level; satellite_auto_gain is the most a conversation's
+    # audio is then raised by itself, so that speech from across the room
+    # arrives like speech said beside the device (1 switches it off; the
+    # wake word is not touched). satellite_speech_rms is the
+    # level (after both gains) that counts as the user speaking, for the stuck-turn
     # guard. satellite_voice_rms is the lower level that counts as speech for
     # recognizing who speaks (unset: 0.4 of satellite_speech_rms): on a
     # Voice PE normal speech averages 220-290 with a quiet room at 1-70
     # (journal 2026-10-09), so most of a sentence is under the guard's level.
     # satellite_talk_channel picks the microphone channel sent to the
-    # model when the device sends two (1 = the second, noise-suppressed one
-    # on a Voice PE); the wake word always uses the first.
+    # model when the device sends two (0 = the first; see the field). satellite_wake_channel 1 looks for the wake word on
+    # that second channel too (0: the first only), multiplied by
+    # satellite_wake_gain (4, as the Voice PE's stock firmware does for its
+    # own wake word); either channel wakes her. A device that sends one
+    # channel uses its first, without that gain.
     satellite_host: str | None = None
     # Optional second ESPHome voice satellite. Both satellites share the
     # assistant but keep independent audio streams and speakers.
@@ -384,10 +403,34 @@ class Config:
     # the phone and the inbox instead); one the user opens still answers.
     satellite_quiet_hours: str = ""
     satellite_room_2: str = ""
+    # Things she says or offers by herself (core/proactive.py): a YAML file of
+    # rules over a smart home's states, and the local program that reads
+    # those states (JSON {"entities": [...]} in, {id: {"state", "attributes"}}
+    # out). Either missing: off.
+    proactive_rules_path: str = str(CONFIG_DIR / "proactive.yaml")
+    proactive_state_command: str | None = None
+    proactive_poll_seconds: int = 30
+    # Spare quota (core/spare_quota.py): a daily check saves weekly resets and
+    # schedules each agent's run lead_hours before its reset. Recheck quota at
+    # start; retry unavailable usage every 15 minutes. Each unattended run fixes
+    # and improves this repository and opens a pull request (never merges).
+    spare_quota_enabled: bool = False
+    spare_quota_agents: list = field(default_factory=lambda: ["claude", "codex"])
+    spare_quota_lead_hours: float = 5.0
+    spare_quota_min_left_percent: float = 5.0
+    spare_quota_repo: str | None = None  # default: this checkout
+    # True: after the CI gates pass, the run's commits go straight to main, are
+    # applied to this checkout and the service restarts (rolled back if it does
+    # not come back healthy). False: a pull request for review.
+    spare_quota_push_to_main: bool = False
     # A Google Cast speaker (its address) that says the satellite's replies
     # instead of the satellite's own speaker; the satellite still listens.
     satellite_cast: str | None = None
     satellite_cast_2: str | None = None
+    # Speaker used whenever a wall display asks Omarchy to say a notification.
+    # When set, this route is exclusive for every display request: if that
+    # speaker is unavailable, the request fails rather than using another.
+    satellite_display_speaker: str | None = None
     # The satellite's LED as {state: [r, g, b]} (0-255) for wake (the wake
     # word was heard), listening (connected: talk now) and speaking; off
     # otherwise. Unset: the device's own firmware drives its LED.
@@ -395,6 +438,7 @@ class Config:
     satellite_led_colors_2: dict | None = None
     satellite_wake_threshold: float | None = None
     satellite_mic_gain: float = 1.0
+    satellite_auto_gain: float = 16.0
     satellite_speech_rms: float = 800.0
     satellite_voice_rms: float | None = None
     # A program of yours run each time a job she could not finish is handed
@@ -418,7 +462,60 @@ class Config:
     # {"token", "id", "speaker"?} to /question/ask on satellite_http_port.
     # Off unless this file holds a token of yours (random, mode 0600).
     satellite_ask_token_path: str = str(CONFIG_DIR / "satellite-ask-token")
-    satellite_talk_channel: int = 1
+    # 0 on a Voice PE. Its XMOS chip combines both microphones and sends the
+    # same processed signal twice (voice_kit channel_0_stage/channel_1_stage
+    # defaults): channel 0 after echo cancelling, interference cancelling,
+    # noise suppression AND the chip's auto gain; channel 1 the same without
+    # the auto gain, so 40-57 dB lower, and raised here only after the
+    # device cut it to 16 bits: the model heard no words in it even from
+    # beside the device (captures 2026-11-21..23).
+    satellite_talk_channel: int = 0
+    satellite_wake_channel: int = 1
+    satellite_wake_gain: float = 4.0
+    # 2: the wake word is also looked for on the first channel shifted by
+    # half a frame (40 ms), by a model of its own; the word wakes her on
+    # either. One more model's CPU for words the frame boundaries cut. 1: off.
+    satellite_wake_phases: int = 1
+    # Two-channel device (Voice PE): a wake word that arrived quieter than
+    # this on the second channel (frame RMS, the true loudness) is ignored:
+    # a video or TV far away, raised by the chip's auto gain, scored 0.84 and
+    # woke her (2026-11-25). 0: off. _2 for the second satellite.
+    satellite_wake_min_level: float = 0.0
+    satellite_wake_min_level_2: float | None = None
+    # How readily the model takes the satellite's audio as the start of
+    # speech (Gemini START_SENSITIVITY_HIGH / _LOW). The desktop keeps LOW
+    # against its own echo; a satellite cancels her voice in the device.
+    satellite_start_sensitivity: str = "START_SENSITIVITY_HIGH"
+    # While she speaks, how loud (frame RMS) and for how many 20 ms frames in
+    # a row the satellite's microphone must be before it reaches the model and
+    # can interrupt her. The device's gain control raises people talking across
+    # the room to the level of the user, and each of their words cut her off.
+    # 0: every frame passes (no gate).
+    satellite_barge_rms: float = 0.0
+    satellite_barge_frames: int = 5
+    satellite_barge_rms_2: float | None = None  # the second satellite's own, when set
+    satellite_barge_frames_2: int | None = None
+    # Near-speaker gate, for a device that sends two channels (Voice PE): the
+    # first (gain-controlled) channel reaches the model only while the second
+    # one, which keeps the true loudness, says someone is speaking close
+    # enough; otherwise the model gets silence. The chip's auto gain raises
+    # talk across the room to the user's own level, so she was cut off by it
+    # and, in a room full of talk, never heard a turn end and never answered
+    # (2026-11-24). satellite_near_gate is the bar (second-channel frame RMS)
+    # for a conversation started by the button or by her, where the user is
+    # at the device; after the wake word the bar is satellite_near_share of
+    # how loud the word itself arrived (whoever called from across the room
+    # is heard from there), never under satellite_near_min. While she speaks
+    # the bar is satellite_near_barge times higher. 0: no gate.
+    satellite_near_gate: float = 0.0
+    satellite_near_share: float = 0.3
+    satellite_near_min: float = 100.0
+    satellite_near_barge: float = 2.0
+    satellite_near_gate_2: float | None = None  # the second satellite's own, when set
+    # A folder for recordings of the satellite's microphone, for tuning its
+    # wake word and gain: the last 30 s before a wake, a near miss or a
+    # button press, and each conversation (10 kept). Unset: none.
+    satellite_capture_dir: str | None = None
 
     # Phone bridge (src/omarchy_ai/phone/server.py) — a local HTTP server
     # letting a phone on the same LAN open a live conversation from a
