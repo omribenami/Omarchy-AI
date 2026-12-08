@@ -978,11 +978,38 @@ class StuckTurnRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(.01)
             session.send_client_content.assert_awaited_once()
             self.assertTrue(session.send_client_content.call_args.kwargs["turn_complete"])
+            sent = session.send_client_content.call_args.kwargs["turns"].parts[0].text
+            self.assertEqual(sent, s._turn_recovery_text())
             self.assertEqual(s._forced_turn_closures, 1)
             self.assertEqual(s._force_close_at, 0.0)
         finally:
             worker.cancel()
             await asyncio.gather(worker, return_exceptions=True)
+
+    def test_forced_closure_carries_the_users_words_and_their_language(self):
+        # 2026-11-14 16:40: a Hebrew follow-up after the lights, three bare closures, no answer.
+        s = GeminiLiveSession(Config())
+        s._transcript.extend([{"role": "user", "text": "תדליקי אורות"}, {"role": "assistant", "text": "הדלקתי."},
+                              {"role": "user", "text": " את תבדקי"}, {"role": "user", "text": " גם במקווה."}])
+        text = s._turn_recovery_text()
+        self.assertTrue(text.startswith("[Turn recovery]"))
+        self.assertIn('"את תבדקי גם במקווה."', text)
+        self.assertNotIn("תדליקי", text)  # already answered
+        self.assertIn("Hebrew", text)
+
+    def test_forced_closure_with_no_words_follows_the_conversations_language(self):
+        # 2026-11-14 12:58: "I couldn't hear a request. How can I help you today?" in English.
+        s = GeminiLiveSession(Config(user_languages=["Hebrew", "English"]))
+        text = s._turn_recovery_text()
+        self.assertIn("in Hebrew", text)
+        self.assertIn("say it again", text)
+        s._transcript.extend([{"role": "user", "text": "מה השעה"}, {"role": "assistant", "text": "שלוש."}])
+        s.config = Config(user_languages=["English"])
+        self.assertIn("in Hebrew", s._turn_recovery_text())  # the earlier words, not the setting
+        self.assertIn("in English", GeminiLiveSession(Config(user_languages=["English"]))._turn_recovery_text())
+        english = GeminiLiveSession(Config(user_languages=["Hebrew"]))
+        english._transcript.append({"role": "user", "text": "turn on the lights"})
+        self.assertIn("in the language they spoke", english._turn_recovery_text())
 
     async def test_no_forced_turn_closure_while_a_blocking_tool_call_is_running(self):
         s = GeminiLiveSession(Config())

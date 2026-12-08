@@ -105,6 +105,22 @@ class ChatTests(AttachmentCase):
         self.push.assert_called_once()
         self.assertTrue(outbox.delivered(f"task-t1:attachment:{path}"))
 
+    def test_an_uncaptioned_file_is_an_attachment_not_a_reply_of_its_name(self):
+        # 2026-11-13: the chat showed her "reply" shabbat_end_hebrew.txt.
+        self.where("idle")
+        cid = conversations.create("phone-text")
+        outbox.attachment(
+            str(self.output("answer.txt", b"x")), origin_id="task-t1", conversation=cid
+        )
+        (line,) = self.lines(cid)
+        self.assertEqual(line["text"], "")
+        self.assertEqual(line["attachments"][0]["name"], "answer.txt")
+        self.assertTrue(
+            conversations.render_line(line).startswith(
+                "Omarchy: [Attachments: answer.txt"
+            )
+        )
+
     def test_untrusted_provenance_is_kept_with_the_file(self):
         self.where("idle")
         cid = conversations.create("phone-text")

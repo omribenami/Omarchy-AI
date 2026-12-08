@@ -119,12 +119,15 @@ def motion_process(name: str, config, seconds: int) -> subprocess.Popen:
     command = getattr(config, "camera_snapshot_command", None)
     if not command:
         raise LookupError("no cameras are set up (camera_snapshot_command is not configured)")
+    # Its first output line, if any, names the sensor that fired (core/agenda.py).
     return subprocess.Popen([*shlex.split(command), "wait", name, str(int(seconds))], stdin=subprocess.DEVNULL,
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
 
 
 def can_wait(name: str, config) -> bool:
     try:
-        return motion_process(name, config, 0).wait(timeout=_TIMEOUT) in (MOTION, QUIET)
+        process = motion_process(name, config, 0)
+        process.communicate(timeout=_TIMEOUT)
+        return process.returncode in (MOTION, QUIET)
     except (OSError, LookupError, ValueError, subprocess.SubprocessError):
         return False

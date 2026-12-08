@@ -23,7 +23,7 @@ class CastSpeaker:
     def __init__(self, host: str):
         self.host = host
         self._cast = None
-        self._loaded_at = 0.0            # last play_media (monotonic), for the start time logged
+        self._loaded_at = 0.0  # last play_media (monotonic), for the start time logged
         self._thread = ThreadPoolExecutor(1, thread_name_prefix="cast-speaker")
 
     def play(self, url: str) -> None:
@@ -41,8 +41,10 @@ class CastSpeaker:
         if cast is not None and cast.socket_client.is_connected:
             return cast
         import pychromecast
-        cast = pychromecast.get_chromecast_from_host((self.host, CAST_PORT, None, None, None),
-                                                     timeout=CONNECT_SECONDS)
+
+        cast = pychromecast.get_chromecast_from_host(
+            (self.host, CAST_PORT, None, None, None), timeout=CONNECT_SECONDS
+        )
         cast.wait(timeout=CONNECT_SECONDS)
         cast.media_controller.register_status_listener(_Started(self))
         self._cast = cast
@@ -52,7 +54,9 @@ class CastSpeaker:
         try:
             controller = self._device().media_controller
             self._loaded_at = time.monotonic()
-            controller.play_media(url, "audio/mpeg", stream_type="LIVE", title="Omarchy")
+            controller.play_media(
+                url, "audio/mpeg", stream_type="LIVE", title="Omarchy"
+            )
         except Exception as error:  # noqa: BLE001 -- a lost reply must not stop the satellite
             log.warning("cast speaker %s did not take the reply: %s", self.host, error)
             self._cast = None
@@ -86,8 +90,15 @@ class _Started:
         loaded = self.speaker._loaded_at
         if loaded and getattr(status, "player_state", "") == "PLAYING":
             self.speaker._loaded_at = 0.0
-            log.info("cast speaker %s started playing %.1fs after the load", self.speaker.host,
-                     time.monotonic() - loaded)
+            log.info(
+                "cast speaker %s started playing %.1fs after the load",
+                self.speaker.host,
+                time.monotonic() - loaded,
+            )
 
     def load_media_failed(self, queue_item_id, error_code) -> None:
-        log.warning("cast speaker %s could not play the reply (error %s)", self.speaker.host, error_code)
+        log.warning(
+            "cast speaker %s could not play the reply (error %s)",
+            self.speaker.host,
+            error_code,
+        )

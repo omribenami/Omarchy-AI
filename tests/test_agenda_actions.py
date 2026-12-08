@@ -259,6 +259,180 @@ class ScheduleToolTests(unittest.TestCase):
         self.assertIn("do not tell the user it was scheduled", result.message)
         self.assertIn("It is now", result.message)
 
+    def test_a_repeat_with_its_start_time_is_one_schedule(self):
+        # 2026-11-06 00:15: "every 20 minutes, starting at 01:40" failed five times on "Give only one of".
+        now = at(17, 33)
+        job = agenda.create({"title": "check", "kind": "action", "at": "18:40", "every_minutes": 20,
+                             "tool": "battery_status", "args": {}}, now=now)
+        self.assertEqual((job["next_run"], job["schedule"]["every_minutes"]), (at(18, 40), 20))
+        self.assertEqual(schedule.next_run(job["schedule"], at(18, 40)), at(19, 0))  # then every 20 minutes
+        self.assertIn("starting", agenda.summary(job)["schedule"])
+        job = agenda.create({"title": "check", "kind": "action", "in_minutes": 10, "every_minutes": 5,
+                             "tool": "battery_status", "args": {}}, now=now)
+        self.assertEqual(job["next_run"], now + 600)
+        for bad in ({"at": "18:40", "cron": "0 9 * * *"}, {"at": "18:40", "in_minutes": 5},
+                    {"at": "18:40", "in_minutes": 5, "every_minutes": 5}):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "only one of"):
+                agenda.create({"title": "x", "kind": "action", "tool": "battery_status", "args": {}, **bad}, now=now)
+
+    def test_a_pace_under_a_minute_becomes_the_fastest_one(self):
+        # 2026-10-25 13:33: "every 30 seconds" failed twice on the 1-minute floor.
+        result = actions.schedule_task({"title": "x", "kind": "action", "every_minutes": 0.5,
+                                        "tool": "battery_status", "args": {}})
+        self.assertTrue(result.ok, result.message)
+        out = json.loads(result.message)
+        self.assertEqual(out["scheduled"]["schedule"], "every 1 min")
+        self.assertIn("raised to 1", out["adjusted"])
+
+    def test_an_action_on_a_terminal_without_a_call_is_a_watch(self):
+        # 2026-11-06 00:17: kind 'action' with a terminal, a cron and no call.
+        with patch("omarchy_ai.execution.workbench.exists", return_value=True):
+            result = actions.schedule_task({"title": "build", "kind": "action", "terminal": "build",
+                                            "condition": "the build finished", "every_minutes": 5})
+        self.assertTrue(result.ok, result.message)
+        out = json.loads(result.message)
+        self.assertEqual(out["scheduled"]["kind"], "watch")
+        self.assertIn("watch", out["adjusted"])
+
+    def test_a_call_missing_an_argument_is_completed_from_the_request(self):
+        # 2026-10-24 09:57: seven schedules of one smart-home call failed "step 1: missing operation".
+        broken = {"title": "fan off", "kind": "action", "in_minutes": 30, "request": "turn off the fan in 30 minutes",
+                  "steps": [{"tool": "Device", "args": {"text": "turn off the fan"}}]}
+        fixed = {"tool": "device", "args": {"operation": "ask", "text": "turn off the fan"}}
+        with patch.object(actions.assistant, "_completed_step", return_value=fixed) as complete:
+            result = actions.schedule_task(dict(broken))
+        self.assertTrue(result.ok, result.message)
+        out = json.loads(result.message)
+        self.assertEqual(out["scheduled"]["steps"], [fixed])
+        self.assertIn("completed from the request", out["adjusted"])
+        self.assertEqual(complete.call_args.args[1], "turn off the fan in 30 minutes")
+        # Nothing to complete it with: the tool's own error, and nothing scheduled.
+        with patch.object(actions.assistant, "_completed_step", return_value=None):
+            result = actions.schedule_task(dict(broken))
+        self.assertFalse(result.ok)
+        self.assertIn("missing operation", result.message)
+        # A valid call is never sent to be completed.
+        with patch.object(actions.assistant, "_completed_step", side_effect=AssertionError("completed")):
+            self.assertTrue(actions.schedule_task({**broken, "steps": [fixed]}).ok)
+        self.assertEqual(len(agenda._load()), 2)
+
+    def test_completing_a_step_fills_it_by_the_tool_s_name(self):
+        seen = {}
+
+        def resolve(args, heard="", **kw):
+            seen.update(args=args, heard=heard)
+            return SimpleResolution(True, "device", {"operation": "ask", "text": "turn off the fan"})
+
+        with patch("omarchy_ai.execution.catalog.resolve", side_effect=resolve), \
+                patch("omarchy_ai.execution.actions.assistant.load_config"):
+            step = actions.assistant._completed_step({"tool": "Device", "args": {"text": "turn off the fan"}},
+                                                     "turn off the fan in 30 minutes")
+        self.assertEqual(step, {"tool": "device", "args": {"operation": "ask", "text": "turn off the fan"}})
+        self.assertEqual(seen["args"]["name"], "device")  # the near-miss name, normalized first
+        # The filler choosing another tool is not a completion of this one.
+        with patch("omarchy_ai.execution.catalog.resolve",
+                   return_value=SimpleResolution(True, "volume_set", {"percent": 5})), \
+                patch("omarchy_ai.execution.actions.assistant.load_config"):
+            self.assertIsNone(actions.assistant._completed_step({"tool": "device", "args": {}}, "x"))
+
+
+class SimpleResolution:
+    def __init__(self, run, tool, args):
+        self.run, self.tool, self.args = run, tool, args
+
+
+class RuntimeCountdownTests(unittest.TestCase):
+    def setUp(self):
+        from omarchy_ai.runtime import service
+        from omarchy_ai.runtime.task import RUNNING, Task
+
+        self.runtime = self.enterContext(patch.object(service, "get_runtime")).return_value
+        self.workers = self.enterContext(patch.object(service, "get_workers")).return_value
+        self.list_jobs = self.enterContext(patch.object(agenda, "list_jobs", return_value=[]))
+        self.cancel_job = self.enterContext(patch.object(agenda, "cancel", return_value=None))
+        self.task = Task(
+            id="countdown-test", workspace="",
+            goal="Continue this user-requested job autonomously.\nCurrent request:\n"
+                 "Start kids-countdown to lock the computers\n\nWorker instructions",
+            status=RUNNING,
+        )
+        self.runtime.store.list.return_value = [self.task]
+        self.runtime.cancel.return_value = {"ok": True, "message": f"cancelled {self.task.id}"}
+
+    def test_running_countdown_is_listed_and_cancelled_by_its_id(self):
+        listed = actions.list_scheduled_tasks({})
+        self.assertTrue(listed.ok)
+        out = json.loads(listed.message)
+        self.assertEqual(out["tasks"], [])
+        self.assertEqual(out["running_tasks"], [{
+            "id": self.task.id, "goal": "Start kids-countdown to lock the computers", "status": "running",
+        }])
+        cancelled = actions.cancel_scheduled_task({"id": out["running_tasks"][0]["id"]})
+        self.assertTrue(cancelled.ok)
+        self.assertIn(self.task.id, cancelled.message)
+        self.runtime.cancel.assert_called_once_with(self.task.id)
+        self.workers.cancel.assert_not_called()
+
+    def test_only_nonterminal_tasks_are_listed_even_with_include_finished(self):
+        from dataclasses import replace
+        from omarchy_ai.runtime.task import INTERRUPTED, PENDING, TERMINAL, WAITING_APPROVAL, WAITING_USER
+
+        open_statuses = {self.task.status, INTERRUPTED, PENDING, WAITING_APPROVAL, WAITING_USER}
+        self.runtime.store.list.return_value = [
+            replace(self.task, id=status, status=status, goal="x" * 500)
+            for status in sorted(open_statuses | TERMINAL)
+        ]
+        out = json.loads(actions.list_scheduled_tasks({"include_finished": True}).message)
+        self.assertEqual({t["status"] for t in out["running_tasks"]}, open_statuses)
+        self.assertTrue(all(len(t["goal"]) == 240 for t in out["running_tasks"]))
+        self.list_jobs.assert_called_once_with(True)
+
+    def test_agenda_listing_survives_runtime_failure(self):
+        self.list_jobs.return_value = [{"id": "agenda-test", "title": "reminder"}]
+        self.runtime.store.list.side_effect = RuntimeError("runtime unavailable")
+        result = actions.list_scheduled_tasks({})
+        self.assertTrue(result.ok)
+        out = json.loads(result.message)
+        self.assertEqual(out["tasks"], self.list_jobs.return_value)
+        self.assertIn("unknown", out["running_tasks_error"])
+
+    def test_background_worker_uses_worker_cancellation(self):
+        from omarchy_ai.runtime.workers import PREFIX
+
+        worker_id = PREFIX + "countdown-test"
+        self.workers.cancel.return_value = {"ok": True, "message": f"Cancelled background worker {worker_id}"}
+        result = actions.cancel_scheduled_task({"id": worker_id})
+        self.assertTrue(result.ok)
+        self.assertIn(worker_id, result.message)
+        self.workers.cancel.assert_called_once_with(worker_id)
+        self.runtime.cancel.assert_not_called()
+
+    def test_agenda_cancellation_does_not_cancel_runtime_tasks(self):
+        self.cancel_job.return_value = {"id": "agenda-test", "title": "reminder"}
+        result = actions.cancel_scheduled_task({"id": "agenda-test"})
+        self.assertTrue(result.ok)
+        self.assertEqual(result.message, "cancelled agenda-test: reminder")
+        self.runtime.cancel.assert_not_called()
+        self.workers.cancel.assert_not_called()
+
+    def test_missing_id_never_cancels_the_latest_task(self):
+        for args in ({}, {"id": ""}, {"id": "   "}):
+            with self.subTest(args=args):
+                self.assertFalse(actions.cancel_scheduled_task(args).ok)
+        self.cancel_job.assert_not_called()
+        self.runtime.cancel.assert_not_called()
+        self.workers.cancel.assert_not_called()
+
+    def test_unknown_id_and_runtime_failure_do_not_claim_cancellation(self):
+        self.runtime.cancel.return_value = {"ok": False, "message": "no such task"}
+        result = actions.cancel_scheduled_task({"id": "unknown"})
+        self.assertFalse(result.ok)
+        self.assertEqual(result.message, "no such task")
+        self.runtime.cancel.side_effect = RuntimeError("runtime unavailable")
+        result = actions.cancel_scheduled_task({"id": self.task.id})
+        self.assertFalse(result.ok)
+        self.assertIn("cancellation is not confirmed", result.message)
+
 
 class UseToolShapeTests(unittest.TestCase):
     def test_a_flat_schedule_call_keeps_the_later_calls_args(self):

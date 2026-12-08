@@ -244,8 +244,11 @@ class AgendaTests(unittest.TestCase):
             agenda.create({"title": "x", "kind": "watch", "screen": True, "condition": "c"}, now=self.now)
         short = self.camera_watch(for_minutes=20)
         self.assertEqual((short["schedule"], short["expires_at"]), ({"every_minutes": 1.0}, self.now + 1200))
-        self.assertEqual(self.camera_watch(motion=True, for_minutes=20)["schedule"], {"every_minutes": 1.0})
-        self.assertEqual(self.camera_watch(motion=True, for_minutes=240)["schedule"], {"every_minutes": 8.0})
+        # A camera with sensors is looked at when they fire; its timer only ends it (or looks while they fail).
+        self.assertEqual(self.camera_watch(motion=True, for_minutes=20)["schedule"],
+                         {"every_minutes": float(agenda.MOTION_FALLBACK_MINUTES)})
+        self.assertEqual(self.camera_watch(motion=True, for_minutes=240)["schedule"],
+                         {"every_minutes": float(agenda.MOTION_FALLBACK_MINUTES)})
         self.assertEqual(self.camera_watch(for_minutes=45)["schedule"], {"every_minutes": 1.5})
         self.assertEqual(self.camera_watch(for_minutes=20, every_minutes=5)["schedule"], {"every_minutes": 5})
         self.assertIn("until", agenda.summary(short))
@@ -339,11 +342,13 @@ class AgendaTests(unittest.TestCase):
                 Wait.calls += 1
                 self.first = Wait.calls == 1
 
-            def wait(self, timeout=None):
+            def communicate(self, timeout=None):
                 if self.first:
-                    return 0
+                    self.returncode = 0
+                    return "Driveway person detected\n", None
                 Wait.terminated.wait(5)
-                return -15
+                self.returncode = -15
+                return "", None
 
             def poll(self):
                 return None

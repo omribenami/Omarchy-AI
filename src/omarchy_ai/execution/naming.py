@@ -8,36 +8,107 @@ here by its words (English, a few common Hebrew/loan words for rooms and
 places, the article dropped), then by spelling; the one candidate that fits
 is used, and only a real tie is sent back as a question.
 """
+
 from __future__ import annotations
 
 import difflib
 import re
 
 # Words that say what kind of thing it is, not which one.
-_FILLER = frozenset({
-    "the", "a", "an", "my", "our", "in", "on", "at", "of", "to", "from",
-    "camera", "cameras", "cam", "cctv", "tv", "television", "telly", "screen",
-    "please", "one", "device",
-    "מצלמה", "מצלמת", "המצלמה", "טלוויזיה", "הטלוויזיה", "טלויזיה", "הטלויזיה", "של", "את", "ב", "ה",
-})
+_FILLER = frozenset(
+    {
+        "the",
+        "a",
+        "an",
+        "my",
+        "our",
+        "in",
+        "on",
+        "at",
+        "of",
+        "to",
+        "from",
+        "camera",
+        "cameras",
+        "cam",
+        "cctv",
+        "tv",
+        "television",
+        "telly",
+        "screen",
+        "please",
+        "one",
+        "device",
+        "מצלמה",
+        "מצלמת",
+        "המצלמה",
+        "טלוויזיה",
+        "הטלוויזיה",
+        "טלויזיה",
+        "הטלויזיה",
+        "של",
+        "את",
+        "ב",
+        "ה",
+    }
+)
 
 # Phrases first (longest first), then single words. Generic place words only.
 _PHRASES = {
-    "חדר שינה": "bedroom", "חדר השינה": "bedroom", "חדר ילדים": "kids room", "חדר הילדים": "kids room",
-    "חדר תינוק": "nursery", "חדר התינוק": "nursery", "חדר עבודה": "office", "חדר אוכל": "dining room",
-    "חדר משחקים": "playroom", "דלת כניסה": "front door", "דלת הכניסה": "front door",
-    "lounge room": "living room", "family room": "living room", "sitting room": "living room",
-    "front room": "living room", "main room": "living room", "salon": "living room",
+    "חדר שינה": "bedroom",
+    "חדר השינה": "bedroom",
+    "חדר ילדים": "kids room",
+    "חדר הילדים": "kids room",
+    "חדר תינוק": "nursery",
+    "חדר התינוק": "nursery",
+    "חדר עבודה": "office",
+    "חדר אוכל": "dining room",
+    "חדר משחקים": "playroom",
+    "דלת כניסה": "front door",
+    "דלת הכניסה": "front door",
+    "lounge room": "living room",
+    "family room": "living room",
+    "sitting room": "living room",
+    "front room": "living room",
+    "main room": "living room",
+    "salon": "living room",
 }
 _WORDS = {
-    "סלון": "living room", "מטבח": "kitchen", "דלת": "door", "כניסה": "entrance front door",
-    "חניה": "driveway parking", "חנייה": "driveway parking", "שביל": "driveway path", "חצר": "yard",
-    "גינה": "garden yard", "מרפסת": "balcony porch", "משרד": "office", "מוסך": "garage", "שער": "gate",
-    "מחסן": "shed storage", "פרגולה": "patio", "בריכה": "pool", "מדרגות": "stairs", "מסדרון": "hallway",
-    "תינוק": "nursery baby", "ילדים": "kids", "שינה": "bedroom", "אמבטיה": "bathroom", "גג": "roof",
-    "רחוב": "street", "אחורית": "back", "קדמית": "front", "אחורי": "back", "קדמי": "front",
-    "lounge": "living", "backyard": "back yard", "frontdoor": "front door", "doorbell": "door",
-    "entry": "entrance", "kid": "kids", "baby": "nursery",
+    "סלון": "living room",
+    "מטבח": "kitchen",
+    "דלת": "door",
+    "כניסה": "entrance front door",
+    "חניה": "driveway parking",
+    "חנייה": "driveway parking",
+    "שביל": "driveway path",
+    "חצר": "yard",
+    "גינה": "garden yard",
+    "מרפסת": "balcony porch",
+    "משרד": "office",
+    "מוסך": "garage",
+    "שער": "gate",
+    "מחסן": "shed storage",
+    "פרגולה": "patio",
+    "בריכה": "pool",
+    "מדרגות": "stairs",
+    "מסדרון": "hallway",
+    "תינוק": "nursery baby",
+    "ילדים": "kids",
+    "שינה": "bedroom",
+    "אמבטיה": "bathroom",
+    "גג": "roof",
+    "רחוב": "street",
+    "אחורית": "back",
+    "קדמית": "front",
+    "אחורי": "back",
+    "קדמי": "front",
+    "lounge": "living",
+    "backyard": "back yard",
+    "frontdoor": "front door",
+    "doorbell": "door",
+    "entry": "entrance",
+    "kid": "kids",
+    "baby": "nursery",
 }
 
 
@@ -46,7 +117,11 @@ def _translate_word(word: str) -> str:
         return _WORDS[word]
     # Hebrew article/conjunction/preposition prefixes: הדלת, והחניה, בסלון.
     for cut in (2, 1):
-        if len(word) > cut + 1 and all(c in "הובלמ" for c in word[:cut]) and word[cut:] in _WORDS:
+        if (
+            len(word) > cut + 1
+            and all(c in "הובלמ" for c in word[:cut])
+            and word[cut:] in _WORDS
+        ):
             return _WORDS[word[cut:]]
     return word
 
@@ -55,7 +130,9 @@ def words(text: str) -> list[str]:
     """The identifying words of a name, translated and singular-ish."""
     text = " ".join(re.sub(r"[^\w]+", " ", str(text).casefold()).split())
     for phrase in sorted(_PHRASES, key=len, reverse=True):
-        text = re.sub(rf"(?<!\w)[הוב]?{re.escape(phrase)}(?!\w)", f" {_PHRASES[phrase]} ", text)
+        text = re.sub(
+            rf"(?<!\w)[הוב]?{re.escape(phrase)}(?!\w)", f" {_PHRASES[phrase]} ", text
+        )
     out = []
     for word in text.split():
         for part in _translate_word(word).split():
@@ -65,7 +142,10 @@ def words(text: str) -> list[str]:
 
 
 def _covers(said: str, name: str) -> bool:
-    return said == name or (min(len(said), len(name)) >= 3 and (name.startswith(said) or said.startswith(name)))
+    return said == name or (
+        min(len(said), len(name)) >= 3
+        and (name.startswith(said) or said.startswith(name))
+    )
 
 
 def match(said: str, candidates: dict[str, list[str]]) -> tuple[str | None, list[str]]:
@@ -77,7 +157,11 @@ def match(said: str, candidates: dict[str, list[str]]) -> tuple[str | None, list
     said_clean = " ".join(str(said).casefold().split())
     if not said_clean:
         return None, []
-    exact = [k for k, names in candidates.items() if any(said_clean == " ".join(n.casefold().split()) for n in names)]
+    exact = [
+        k
+        for k, names in candidates.items()
+        if any(said_clean == " ".join(n.casefold().split()) for n in names)
+    ]
     if len(exact) == 1:
         return exact[0], []
     said_words = words(said_clean)
@@ -95,11 +179,11 @@ def match(said: str, candidates: dict[str, list[str]]) -> tuple[str | None, list
             else:
                 hit = [w for w in said_words if any(_covers(w, n) for n in name_words)]
                 if len(hit) == len(said_words):
-                    score = 3          # every word said is in the name ("door" -> "front door")
+                    score = 3  # every word said is in the name ("door" -> "front door")
                 elif all(any(_covers(w, n) for w in said_words) for n in name_words):
-                    score = 3          # the whole name is in what was said ("the front door, the ring one")
+                    score = 3  # the whole name is in what was said ("the front door, the ring one")
                 elif hit:
-                    score = 1 + (len(hit) / len(said_words) >= .5)
+                    score = 1 + (len(hit) / len(said_words) >= 0.5)
                 else:
                     score = 0
             best = max(best, score)
@@ -110,9 +194,26 @@ def match(said: str, candidates: dict[str, list[str]]) -> tuple[str | None, list
         return (top[0], []) if len(top) == 1 else (None, top)
     # Spelling: "drivway", "kitchn", a garbled transcript.
     joined = " ".join(said_words)
-    scored = sorted(((max(difflib.SequenceMatcher(None, joined, " ".join(words(n)) or n.casefold()).ratio()
-                          for n in names), key) for key, names in candidates.items()), reverse=True)
-    if scored and scored[0][0] >= .75 and (len(scored) == 1 or scored[0][0] - scored[1][0] >= .1):
+    scored = sorted(
+        (
+            (
+                max(
+                    difflib.SequenceMatcher(
+                        None, joined, " ".join(words(n)) or n.casefold()
+                    ).ratio()
+                    for n in names
+                ),
+                key,
+            )
+            for key, names in candidates.items()
+        ),
+        reverse=True,
+    )
+    if (
+        scored
+        and scored[0][0] >= 0.75
+        and (len(scored) == 1 or scored[0][0] - scored[1][0] >= 0.1)
+    ):
         return scored[0][1], []
-    close = [key for ratio, key in scored if ratio >= .75]
+    close = [key for ratio, key in scored if ratio >= 0.75]
     return None, close

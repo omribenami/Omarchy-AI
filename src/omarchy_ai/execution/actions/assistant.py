@@ -55,9 +55,90 @@ def _resolve_scheduled(request: str) -> tuple[dict | None, str]:
     return None, pick.message
 
 
+def _completed_step(step: dict, request: str) -> dict | None:
+    """A scheduled call whose arguments do not fit its tool, completed from
+    the user's request the way a use_tool call by name is (catalog.resolve
+    fills what is missing). Live 2026-10-24 09:57: seven schedules of one
+    smart-home call failed "step 1 (home_assistant): missing operation"."""
+    from .. import catalog
+    from ...core import agenda
+    from ...voice.omarchy import GatewayClient
+    config = load_config()
+    name = str(step.get("tool") or step.get("name") or "").strip()
+    name = name if name in (registry := agenda._registry()) else (agenda._tool_named(name, registry) or name)
+    given = step.get("args")
+    given = given if isinstance(given, dict) else {}
+
+    def fill(tool, text, heard):
+        return catalog.fill_args(tool, text, heard,
+                                 lambda system, user: GatewayClient(config).complete_json(system, user, timeout=8))
+    pick = catalog.resolve({"name": name, "args": dict(given), "request": request}, request, fill=fill)
+    return {"tool": pick.tool, "args": dict(pick.args)} if pick.run and pick.tool == name else None
+
+
+# A watch's sources: an 'action' given one of these and no call is a watch.
+_WATCH_SOURCES = ("window", "terminal", "path", "camera", "screen")
+
+
+def _repaired(args: dict) -> list[str]:
+    """Fix the mistakes the live model makes in a schedule_task call that
+    leave no doubt what it meant, in place; return what was changed, for the
+    reply. Journal 2026-10-01..11-24: 37 schedule_task calls failed."""
+    from ...core import agenda
+    notes = []
+    every = args.get("every_minutes")
+    if isinstance(every, (int, float)) and not isinstance(every, bool) and 0 < every < 1:
+        # 2026-10-25 13:33 "check every 30 seconds": failed twice on the 1-minute floor.
+        args["every_minutes"] = 1
+        notes.append("every_minutes raised to 1, the fastest pace")
+    has_calls = args.get("steps") not in (None, "", []) or bool(args.get("tool"))
+    if args.get("kind") == "action" and not has_calls and any(args.get(k) for k in _WATCH_SOURCES):
+        # 2026-11-06 00:17: kind 'action' with a terminal and a cron: a watch on it.
+        args["kind"] = "watch"
+        notes.append("kind changed to 'watch': it checks a " + next(k for k in _WATCH_SOURCES if args.get(k)))
+    request = str(args.get("request") or args.get("title") or "").strip()
+    if args.get("kind") != "action" or not has_calls or not request:
+        return notes
+    try:
+        agenda.steps_from(args)
+        return notes
+    except ValueError:
+        pass
+    raw = args.get("steps") if args.get("steps") not in (None, "", []) else [{"tool": args.get("tool"),
+                                                                              "args": args.get("args")}]
+    if isinstance(raw, dict):
+        raw = [raw]
+    if not isinstance(raw, list):
+        return notes
+    steps = []
+    for step in raw:
+        if not isinstance(step, dict):
+            return notes
+        try:
+            agenda.steps_from({"steps": [step]})
+            steps.append(step)
+            continue
+        except ValueError:
+            pass
+        try:
+            fixed = _completed_step(step, request)
+        except Exception:  # noqa: BLE001 -- the original error is reported instead
+            log.warning("schedule_task: could not complete a step from %r", request[:120], exc_info=True)
+            fixed = None
+        if fixed is None:
+            return notes
+        steps.append(fixed)
+    args.pop("tool", None)
+    args.pop("args", None)
+    args["steps"] = steps
+    notes.append("the call's arguments were completed from the request; read back `steps`")
+    return notes
+
+
 def schedule_task(args: dict) -> ActionResult:
     from ...core import agenda, schedule
     args = dict(args or {})
+    repairs = _repaired(args)
     kind = str(args.get("kind") or "").strip()
     args.pop("announce", None)  # only set here, from announce_on_speaker
     said = args.pop("announce_on_speaker", None)
@@ -103,6 +184,8 @@ def schedule_task(args: dict) -> ActionResult:
     elif summary.get("if_missed"):
         note += " Say what happens if it is missed (`if_missed`)."
     out = {"scheduled": summary, "now": schedule.describe(time.time()), "note": note}
+    if repairs:
+        out["adjusted"] = "; ".join(repairs)
     if job.get("replaces"):
         out["replaced"] = job["replaces"] + " (cancelled; this task takes its place)"
     return ActionResult(True, json.dumps(out, ensure_ascii=False))
@@ -169,9 +252,24 @@ def look_camera(args: dict) -> ActionResult:
 
 def list_scheduled_tasks(args: dict) -> ActionResult:
     from ...core import agenda, schedule
-    return ActionResult(True, json.dumps({"now": schedule.describe(time.time()),
-                                          "tasks": agenda.list_jobs(bool(args.get("include_finished")))},
-                                         ensure_ascii=False))
+    out = {"now": schedule.describe(time.time()),
+           "tasks": agenda.list_jobs(bool(args.get("include_finished")))}
+    try:
+        from ...runtime import service
+        from ...runtime.task import TERMINAL, request_text
+
+        # 2026-11-21: a skill countdown ran as a Task Runtime task, so she found
+        # "no countdowns" here. An open task rewrites its file each step, so it
+        # is among the newest 50 (as store.latest assumes).
+        out["running_tasks"] = [
+            {"id": task.id, "goal": request_text(task.goal)[:240], "status": task.status}
+            for task in service.get_runtime().store.list(50)
+            if task.status not in TERMINAL
+        ]
+    except Exception:  # noqa: BLE001 -- agenda remains available without the runtime
+        log.warning("list_scheduled_tasks: could not list runtime tasks", exc_info=True)
+        out["running_tasks_error"] = "Could not list running background tasks; their status is unknown."
+    return ActionResult(True, json.dumps(out, ensure_ascii=False))
 
 
 def show_tasks_hud(args: dict) -> ActionResult:
@@ -200,8 +298,19 @@ def hide_routines_hud(args: dict) -> ActionResult:
 
 def cancel_scheduled_task(args: dict) -> ActionResult:
     from ...core import agenda
-    job = agenda.cancel(str(args.get("id") or ""))
-    return ActionResult(bool(job), f"cancelled {job['id']}: {job['title']}" if job else "no task with that id")
+    task_id = str(args.get("id") or "").strip()
+    if not task_id:
+        return ActionResult(False, "id is required; no task cancelled")
+    job = agenda.cancel(task_id)
+    if job:
+        return ActionResult(True, f"cancelled {job['id']}: {job['title']}")
+    try:
+        from ...runtime import service
+
+        return service.task_respond({"task_id": task_id, "cancel": True})
+    except Exception:  # noqa: BLE001 -- do not claim cancellation when the runtime fails
+        log.warning("cancel_scheduled_task: could not cancel %s", task_id, exc_info=True)
+        return ActionResult(False, f"Could not cancel background task {task_id}; cancellation is not confirmed.")
 
 
 def run_scheduled_task_now(args: dict) -> ActionResult:

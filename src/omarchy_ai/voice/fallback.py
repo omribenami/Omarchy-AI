@@ -265,7 +265,8 @@ def _decode(path, rate: int) -> bytes:
 STALLED = ("[Turn recovery] The voice connection stopped answering the user and was restarted just now. This is "
            "the same conversation; the user heard nothing for a while and probably repeated themselves. If their "
            "last message is still unanswered, answer or act on it now, and begin with a few spoken words so they "
-           "know you are on it. If you cannot tell what they last asked, say in one short sentence, in their "
+           "know you are on it. If your own last words were a question they never answered, ask it again in a "
+           "few words. If you cannot tell what they last asked, say in one short sentence, in their "
            "language, that you lost them for a moment and ask them to say it again. Do not greet.")
 
 

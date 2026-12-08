@@ -53,6 +53,7 @@ import os
 import secrets
 import socket
 import time
+import wave
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -62,8 +63,12 @@ log = logging.getLogger("omarchy_ai.voice.satellite")
 
 
 def quiet_now(config, now: datetime.datetime | None = None) -> bool:
-    """Inside satellite_quiet_hours ("22:00-07:00", local time): a speaker
-    starts no conversation by itself. A malformed value means none."""
+    """Inside satellite_quiet_hours ("22:00-07:00", local time), or while the
+    house's state asks for quiet (proactive quiet_when): a speaker starts no
+    conversation by itself. A malformed value means none."""
+    from ..core import proactive
+    if proactive.speaker_quiet(now.timestamp() if now else None):
+        return True
     spec = str(getattr(config, "satellite_quiet_hours", "") or "").strip()
     if not spec:
         return False
@@ -82,6 +87,17 @@ def _wake_threshold(config) -> float:
     return float(config.wake_threshold if threshold is None else threshold)
 
 WAKE_FRAME_BYTES = 2560      # 1280 samples, 80 ms: openWakeWord's frame
+NEAR_MISS_SHARE = 0.4        # a wake score this share of the threshold is logged as a near miss
+NEAR_MISS_SECONDS = 3.0      # at most one such line per word
+IDLE_STREAM_SECONDS = 3.0    # audio while no run is open: the device listens, so must we (_on_audio)
+CAPTURE_SECONDS = 30         # wake-phase audio kept for a capture (satellite_capture_dir)
+CAPTURE_KEEP = 10            # captures kept; older ones are deleted
+# Recordings for training the wake word, started by a file in
+# satellite_capture_dir naming the speaker: "record-word-<host>" (people
+# saying it; the word wakes no one meanwhile) or "record-room-<host>" (the
+# room as it is: what is not the word). The speakers share the folder.
+RECORD_SECONDS = {"word": 150, "room": 600}
+WAKE_LEVEL_SECONDS = 1.5   # the end of the audio the wake word was found in: the word itself
 GATE_FRAME_BYTES = 640       # 20 ms: the frame the session's echo gate was tuned on
 USE_WAKE_WORD = 2            # VoiceAssistantCommandFlag.USE_WAKE_WORD
 MIC_BUFFER_CHUNKS = 600      # ~19 s of 32 ms chunks while Gemini connects
@@ -212,11 +228,19 @@ class Satellite:
         self._unsubscribe = None
         self._server = None
         self._model = None
+        self._clean_model = None            # the same word on a Voice PE's second channel (_wake_audio)
+        self._shift_model = None            # the first channel again, half a frame later (satellite_wake_phases)
+        self._last_raw: np.ndarray | None = None
         self._pool = ThreadPoolExecutor(1, thread_name_prefix="satellite-wake")
         self._phase = "off"                 # off | idle | wake | talk
         self._wake_buffer = bytearray()
+        self._clean_buffer = bytearray()
         self._wake_frames: asyncio.Queue = asyncio.Queue(maxsize=50)
         self._mic: asyncio.Queue = asyncio.Queue(maxsize=MIC_BUFFER_CHUNKS)
+        self._near_levels: collections.deque = collections.deque(maxlen=400)  # (time, second-channel rms) while waiting for the word
+        self._wake_level: float | None = None  # how loud the last wake word arrived on the second channel
+        self._near: NearGate | None = None
+        self._two_channels = False          # the device sends a second channel (Voice PE)
         self._streams: dict[str, ReplyStream] = {}
         self._stream: ReplyStream | None = None
         self._spoke_until = 0.0             # when her last speech finished (or will)
@@ -233,6 +257,16 @@ class Satellite:
         self._tasks: list[asyncio.Task] = []
         self._address = ""
         self._device_heard = 0.0            # last microphone audio or stream start from the device
+        self._idle_audio_since = 0.0        # audio arriving while the phase is idle (monotonic)
+        # Opt-in recordings for tuning (satellite_capture_dir): the last
+        # CAPTURE_SECONDS of wake-phase audio and each conversation's, both channels.
+        self._capture_dir = getattr(config, "satellite_capture_dir", None)
+        self._capture_ring: collections.deque = collections.deque()
+        self._capture_bytes = 0            # first-channel bytes in the ring
+        self._record: tuple | None = None   # (kind, until monotonic, chunks) while a training recording runs
+        self._record_checked = 0.0
+        self._capture_talk: list[tuple] = []
+        self._capture_near_at = 0.0
         self._subscribed = 0.0              # last time the device was asked for its voice assistant
         self._connected_at = 0.0
         self._drops = 0                     # unexpected disconnects not yet logged as a warning
@@ -245,9 +279,13 @@ class Satellite:
         self._cast = None                   # CastSpeaker saying her replies (satellite_cast), else the device
         self._gain = float(config.satellite_mic_gain)
         self._talk_channel = int(config.satellite_talk_channel)
+        self._wake_channel = int(config.satellite_wake_channel)
+        self._wake_gain = float(config.satellite_wake_gain)
+        self._near_miss_at = 0.0           # last "wake word near miss" line (monotonic)
         self._diagnostics = os.environ.get("OMARCHY_AI_WAKE_DIAGNOSTICS") == "1"
         self._metrics = {"score": 0.0, "rms": 0.0}
         self._talk_levels: list[float] = []  # frame rms of one conversation, for level_summary
+        self._talk_gain = TalkGain(config.satellite_auto_gain)  # a new one for each conversation
         self._loop = None
         self._waiting: list[dict] = []      # results for the next conversation to say (announce)
         self._calling: asyncio.Task | None = None
@@ -260,6 +298,10 @@ class Satellite:
 
         self._loop = asyncio.get_running_loop()
         self._model = await asyncio.to_thread(Model, wakeword_model_paths=_resolve_model_paths(self.config))
+        if self._wake_channel == 1:  # its own state: one model's frames must not run into the other's
+            self._clean_model = await asyncio.to_thread(Model, wakeword_model_paths=_resolve_model_paths(self.config))
+        if int(self.config.satellite_wake_phases) >= 2:
+            self._shift_model = await asyncio.to_thread(Model, wakeword_model_paths=_resolve_model_paths(self.config))
         self._server = await asyncio.start_server(self._serve_reply, "0.0.0.0", self.config.satellite_http_port)
         key_path = Path(self.config.satellite_key_path)
         key = key_path.read_text().strip() if key_path.is_file() else None
@@ -699,13 +741,21 @@ class Satellite:
         starts now."""
         self._device_heard = time.monotonic()
         self._wake_buffer.clear()
+        self._clean_buffer.clear()
         self._runs += 1
         if self._phase == "talk":
             self._hang_up()  # it restarted its stream on its own: that conversation is over
+        self._idle_audio_since = 0.0
         if flags & USE_WAKE_WORD:
             self._pool.submit(self._model.reset)
+            if self._clean_model is not None:
+                self._pool.submit(self._clean_model.reset)
+            self._reset_shift()
             self._phase = "wake"
         else:
+            self._capture("button", self._capture_ring)  # what came before: often a call she missed
+            self._capture_ring.clear()
+            self._capture_bytes = 0
             self._begin(woke=False)
         return 0  # audio comes over this connection, not to a UDP port
 
@@ -717,14 +767,56 @@ class Satellite:
         self._phase = "idle"
 
     async def _on_audio(self, data: bytes, data2: bytes | None = None) -> None:
-        self._device_heard = time.monotonic()
+        now = self._device_heard = time.monotonic()
+        if self._phase == "idle":
+            # After a run ends the device opens a new one (_on_start). If that
+            # start is lost while it keeps streaming, nothing would listen
+            # for the wake word again until a reconnect.
+            if not self._idle_audio_since:
+                self._idle_audio_since = now
+            elif now - self._idle_audio_since >= IDLE_STREAM_SECONDS:
+                log.warning("voice satellite %s streams its microphone but opened no run; listening for the "
+                            "wake word", self.config.satellite_host)
+                self._idle_audio_since = 0.0
+                self._pool.submit(self._model.reset)
+                if self._clean_model is not None:
+                    self._pool.submit(self._clean_model.reset)
+                self._reset_shift()
+                self._phase = "wake"
+            return
+        self._idle_audio_since = 0.0
+        if self._capture_dir:
+            self._recording(now, data, data2)
+            if self._phase == "wake":
+                self._capture_ring.append((data, data2))
+                self._capture_bytes += len(data)
+                while self._capture_bytes > CAPTURE_SECONDS * 32000:  # 16 kHz, 2 bytes a sample
+                    self._capture_bytes -= len(self._capture_ring.popleft()[0])
+            elif self._phase == "talk" and len(self._capture_talk) < 20000:
+                self._capture_talk.append((data, data2))
         if self._phase == "wake":
+            # The word is looked for on both of a Voice PE's channels: the
+            # first, raw one alone missed it from across the living room
+            # (none heard 2026-11-10 21:25..11-14 while the detector ran),
+            # and the second, noise-suppressed one at 4x alone (the stock
+            # firmware's choice for its own engine) woke three times in six
+            # days (11-14..20) while the user kept calling.
+            if data2:
+                self._two_channels = True
+                self._near_levels.append((now, _rms(data2)))
             self._wake_buffer.extend(data)
+            clean = self._wake_audio(data2) if self._clean_model is not None and data2 else None
+            if clean is not None:
+                self._clean_buffer.extend(clean)
             while len(self._wake_buffer) >= WAKE_FRAME_BYTES:
                 frame = bytes(self._wake_buffer[:WAKE_FRAME_BYTES])
                 del self._wake_buffer[:WAKE_FRAME_BYTES]
+                second = None
+                if len(self._clean_buffer) >= WAKE_FRAME_BYTES:
+                    second = bytes(self._clean_buffer[:WAKE_FRAME_BYTES])
+                    del self._clean_buffer[:WAKE_FRAME_BYTES]
                 if not self._wake_frames.full():  # behind by 4 s: skip, never queue old audio
-                    self._wake_frames.put_nowait(frame)
+                    self._wake_frames.put_nowait((frame, second))
         elif self._phase == "talk":
             if self._mic.full():
                 self._mic.get_nowait()
@@ -732,7 +824,66 @@ class Satellite:
             # (2026-09-30): the first never falls silent (rms 300-650, three
             # quarters of it below 300 Hz), so Gemini never heard a request
             # end; the second is noise-suppressed (rms 1 between words).
-            self._mic.put_nowait(data2 if self._talk_channel == 1 and data2 else data)
+            # The second channel goes along for the near-speaker gate (NearGate).
+            self._mic.put_nowait((data2 if self._talk_channel == 1 and data2 else data, data2))
+
+    def _capture(self, kind: str, chunks, keep: bool = True) -> None:
+        """Save chunks as a WAV (left: first channel, right: second) in
+        satellite_capture_dir, in the background. Only when it is set."""
+        if not self._capture_dir or not chunks:
+            return
+        chunks = list(chunks)
+        host = str(self.config.satellite_host).replace(":", "_")
+
+        def write() -> None:
+            folder = Path(self._capture_dir).expanduser()
+            folder.mkdir(parents=True, exist_ok=True)
+            first = np.frombuffer(b"".join(c[0] for c in chunks), dtype="<i2")
+            second = np.frombuffer(b"".join(c[1] or bytes(len(c[0])) for c in chunks), dtype="<i2")
+            size = min(len(first), len(second))
+            path = folder / f"{time.strftime('%Y%m%d-%H%M%S')}-{host}-{kind}.wav"
+            with wave.open(str(path), "wb") as out:
+                out.setnchannels(2)
+                out.setsampwidth(2)
+                out.setframerate(16000)
+                out.writeframes(np.column_stack([first[:size], second[:size]]).astype("<i2").tobytes())
+            if keep:  # training recordings are not counted, and not deleted
+                for old in sorted(p for p in folder.glob("*.wav") if "-record-" not in p.name)[:-CAPTURE_KEEP]:
+                    old.unlink(missing_ok=True)
+            log.info("satellite capture saved: %s (%.1fs)", path.name, size / 16000)
+
+        def run() -> None:
+            try:
+                write()
+            except Exception:  # noqa: BLE001 -- a recording must never cost a conversation
+                log.warning("satellite capture not saved", exc_info=True)
+        asyncio.get_running_loop().run_in_executor(None, run)
+
+    def _recording(self, now: float, data: bytes, data2: bytes | None) -> None:
+        """A training recording: started by its file, saved when its time is up."""
+        if self._record is None:
+            if now - self._record_checked < 1.0:
+                return
+            self._record_checked = now
+            for kind, seconds in RECORD_SECONDS.items():
+                flag = Path(self._capture_dir).expanduser() / f"record-{kind}-{self.config.satellite_host}"
+                if flag.exists():
+                    flag.unlink(missing_ok=True)
+                    self._record = (kind, now + seconds, [])
+                    log.info("satellite training recording started: %s, %ds", kind, seconds)
+                    break
+            return
+        kind, until, chunks = self._record
+        chunks.append((data, data2))
+        if now >= until:
+            self._record = None
+            self._capture(f"record-{kind}", chunks, keep=False)
+
+    def _wake_audio(self, data2: bytes) -> bytes:
+        if self._wake_gain == 1.0:
+            return data2
+        samples = np.frombuffer(data2[:len(data2) // 2 * 2], dtype="<i2").astype(np.float32) * self._wake_gain
+        return np.clip(samples, -32768, 32767).astype("<i2").tobytes()
 
     def _amplified(self, pcm: bytes) -> np.ndarray:
         samples = np.frombuffer(pcm[:len(pcm) // 2 * 2], dtype="<i2")
@@ -740,25 +891,45 @@ class Satellite:
             samples = np.clip(samples.astype(np.float32) * self._gain, -32768, 32767).astype(np.int16)
         return samples
 
-    def _predict(self, frame: bytes) -> dict:
+    def _reset_shift(self) -> None:
+        if self._shift_model is not None:
+            def reset() -> None:
+                self._shift_model.reset()
+                self._last_raw = None  # on the pool, between two predictions
+            self._pool.submit(reset)
+
+    def _predict(self, frames: tuple) -> dict:
+        """{channel: {word: score}}: "raw" always, "clean" from a Voice PE's second channel."""
+        frame, second = frames
         samples = self._amplified(frame)
-        scores = self._model.predict(samples)
+        scores = {"raw": self._model.predict(samples)}
+        if self._shift_model is not None:
+            # The same channel 40 ms later. The model scores a word by where the
+            # frames cut it: a call from across the room scored 0.16 two frames in
+            # a row, and 0.36 (a wake) shifted half a frame (replay 2026-11-24).
+            last, self._last_raw = self._last_raw, samples
+            if last is not None and len(last) == len(samples):
+                half = len(samples) // 2
+                scores["shift"] = self._shift_model.predict(np.concatenate((last[half:], samples[:half])))
+        if second is not None and self._clean_model is not None:
+            scores["clean"] = self._clean_model.predict(np.frombuffer(second, dtype="<i2"))
         if self._diagnostics:
-            self._metrics["score"] = max(self._metrics["score"], max(scores.values(), default=0.0))
+            self._metrics["score"] = max(self._metrics["score"], max(scores["raw"].values(), default=0.0))
             self._metrics["rms"] = max(self._metrics["rms"], float(np.sqrt(np.mean(samples.astype(np.float32) ** 2))))
         return scores
 
     async def _wake_loop(self) -> None:
         loop = asyncio.get_running_loop()
         names = list(self._model.models)
-        consecutive = dict.fromkeys(names, 0)
+        fresh = lambda: {(channel, name): 0 for channel in ("raw", "shift", "clean") for name in names}  # noqa: E731
+        consecutive = fresh()
         next_report = time.monotonic() + 5
         while True:
             frame = await self._wake_frames.get()
             if self._phase != "wake":
-                consecutive = dict.fromkeys(names, 0)
+                consecutive = fresh()
                 continue
-            scores = await loop.run_in_executor(self._pool, self._predict, frame)
+            channels = await loop.run_in_executor(self._pool, self._predict, frame)
             if self._diagnostics and time.monotonic() >= next_report:
                 log.info("satellite wake diagnostics: %s", {k: round(float(v), 4) for k, v in self._metrics.items()})
                 self._metrics = dict.fromkeys(self._metrics, 0.0)
@@ -767,17 +938,48 @@ class Satellite:
             # phone detectors. Existing configurations inherit the shared
             # threshold.
             threshold = _wake_threshold(self.config)
-            for name in names:
-                score = scores.get(name, 0.0)
-                if score < threshold:
-                    consecutive[name] = 0
+            # Each channel's best score, for both log lines: which one hears the word from where.
+            heard = " ".join(f"{channel}={max(map(float, scores.values()), default=0.0):.2f}"
+                             for channel, scores in channels.items())
+            best = max((float(v) for scores in channels.values() for v in scores.values()), default=0.0)
+            now = time.monotonic()
+            if NEAR_MISS_SHARE * threshold <= best < threshold and now - self._near_miss_at >= NEAR_MISS_SECONDS:
+                # What a word said too far away scored: the data for tuning the gain and threshold.
+                self._near_miss_at = now
+                log.info("wake word near miss on %s: %s threshold=%.2f", self.config.satellite_host, heard, threshold)
+                if now - self._capture_near_at >= CAPTURE_SECONDS:
+                    self._capture_near_at = now
+                    # Saved a moment later, so the ring holds the whole word.
+                    loop.call_later(1.0, lambda: self._capture("nearmiss", self._capture_ring))
+            woke = None
+            for channel, scores in channels.items():
+                for name in names:
+                    if float(scores.get(name, 0.0)) < threshold:
+                        consecutive[(channel, name)] = 0
+                        continue
+                    consecutive[(channel, name)] += 1
+                    if consecutive[(channel, name)] >= self.config.wake_trigger_frames:
+                        woke = woke or (name, channel)
+            if woke and self._phase == "wake" and self._record is not None and self._record[0] == "word":
+                log.info("wake word heard during a word recording: %s on %s (%s)", woke[0], woke[1], heard)
+                consecutive = fresh()
+            elif woke and self._phase == "wake":
+                # How loud the word arrived where it is not gain-controlled: how far away the caller is.
+                recent = sorted(level for at, level in self._near_levels if at >= time.monotonic() - WAKE_LEVEL_SECONDS)
+                level = recent[int(len(recent) * 0.9)] if recent else None
+                floor = float(self.config.satellite_wake_min_level or 0.0)
+                if floor > 0 and self._two_channels and level is not None and level < floor:
+                    log.info("wake word ignored on %s: %s (%s) arrived at %.0f, under satellite_wake_min_level %.0f",
+                             self.config.satellite_host, woke[0], heard, level, floor)
+                    consecutive = fresh()
                     continue
-                consecutive[name] += 1
-                if consecutive[name] >= self.config.wake_trigger_frames and self._phase == "wake":
-                    log.info("wake word detected: %s (score=%.2f, microphone=satellite)", name, score)
-                    consecutive = dict.fromkeys(names, 0)
-                    self._begin(woke=True)
-                    break
+                log.info("wake word detected: %s on %s (%s, microphone=satellite)", woke[0], woke[1], heard)
+                self._wake_level = level
+                self._capture("wake", self._capture_ring)
+                self._capture_ring.clear()
+                self._capture_bytes = 0
+                consecutive = fresh()
+                self._begin(woke=True)
 
     # ------------------------------------------------------- a conversation
     def _announce(self, entry: dict, here: bool = False) -> None:
@@ -922,21 +1124,46 @@ class Satellite:
 
     async def _send_audio(self, adapter, session) -> None:
         from google.genai import types
-        pending = bytearray()
+        pending, second = bytearray(), bytearray()
         while True:
-            pending.extend(await self._mic.get())
+            data, data2 = await self._mic.get()
+            pending.extend(data)
+            if self._near is not None:
+                second.extend(data2 if data2 and len(data2) == len(data) else bytes(len(data)))
             while len(pending) >= GATE_FRAME_BYTES:
                 samples = self._amplified(bytes(pending[:GATE_FRAME_BYTES]))
                 del pending[:GATE_FRAME_BYTES]
-                levels = samples.astype(np.float32)
-                rms = float(np.sqrt(np.mean(levels * levels)))
                 now = time.monotonic()
-                adapter._mic_levels.append((now, rms, int(np.max(np.abs(levels)))))
-                if now >= adapter._playback_until + adapter.ECHO_TAIL_SECONDS and len(self._talk_levels) < MAX_TALK_LEVELS:
-                    self._talk_levels.append(rms)  # the room and the user, not her own voice
-                # The session's stuck-turn guard, as on the desktop (its echo gate is off).
-                for part in adapter._gate(samples.tobytes(), rms, now):
-                    await session.send_realtime_input(audio=types.Blob(data=part, mime_type="audio/pcm;rate=16000"))
+                speaking = now < adapter._playback_until + adapter.ECHO_TAIL_SECONDS
+                samples = self._talk_gain.apply(samples, speaking)
+                frames = [samples]
+                if self._near is not None:
+                    level = _rms(bytes(second[:GATE_FRAME_BYTES]))
+                    del second[:GATE_FRAME_BYTES]
+                    frames = self._near.apply(samples, level, speaking)
+                for samples in frames:
+                    levels = samples.astype(np.float32)
+                    rms = float(np.sqrt(np.mean(levels * levels)))
+                    adapter._mic_levels.append((now, rms, int(np.max(np.abs(levels)))))
+                    if not speaking and len(self._talk_levels) < MAX_TALK_LEVELS:
+                        self._talk_levels.append(rms)  # the room and the user, not her own voice
+                    # The session's stuck-turn guard, as on the desktop (its echo gate is off).
+                    for part in adapter._gate(samples.tobytes(), rms, now):
+                        await session.send_realtime_input(audio=types.Blob(data=part, mime_type="audio/pcm;rate=16000"))
+
+    def _near_gate(self, proactive: bool) -> NearGate | None:
+        """This conversation's near-speaker gate, when the device sends a
+        second channel and satellite_near_gate is set."""
+        wake_level, self._wake_level = self._wake_level, None
+        default = float(self.config.satellite_near_gate or 0.0)
+        if default <= 0 or not self._two_channels:
+            return None
+        if wake_level is None or proactive:
+            return NearGate(default, self.config.satellite_near_barge, "button" if not proactive else "her")
+        # Called from wherever the user is: heard from there, not further away. Never above the
+        # bar for the user at the device: a word said into it must not lock out a softer request.
+        bar = min(default, max(float(self.config.satellite_near_min), self.config.satellite_near_share * wake_level))
+        return NearGate(bar, self.config.satellite_near_barge, f"wake word at {wake_level:.0f}")
 
     @staticmethod
     async def _drain_audio(adapter) -> None:
@@ -965,7 +1192,8 @@ class Satellite:
     async def _run_session(self, previous: asyncio.Task | None, run: int, proactive: bool = False) -> None:
         from ..core import agenda, conversations
         from ..core.history import append_session
-        from .gemini_live import GeminiLiveSession, build_live_config, gemini_client, live_connect, origin_note
+        from .gemini_live import (GeminiLiveSession, StuckTurn, build_live_config, gemini_client, live_connect,
+                                  origin_note)
 
         if previous is not None and not previous.done():
             await asyncio.gather(previous, return_exceptions=True)  # it saves the conversation this one continues
@@ -981,6 +1209,7 @@ class Satellite:
             adapter.announce(entry)
         adapter.on_message = self._on_message
         adapter.channel = "satellite"  # core/origin.py, if the conversation cannot say
+        adapter.restart_deaf = True  # a connection that hears nothing is replaced (_receive)
         adapter.hold_until_spoken = not proactive  # a (maybe false) wake word: nothing until the user speaks
         adapter._loop = asyncio.get_running_loop()  # notice() from other threads (quota)
         # No echo gate: the device cancels her voice itself (microphone level
@@ -988,10 +1217,16 @@ class Satellite:
         # the quiet parts of words said over her: "turn off the dining light"
         # arrived as "the dining light", and the light was turned ON
         # (2026-09-30 22:24). With a floor of 0 every frame passes.
-        adapter.BARGE_FLOOR_RMS = 0.0
+        adapter.BARGE_FLOOR_RMS = float(self.config.satellite_barge_rms or 0.0)
+        # Live 2026-11-24: on the gain-controlled channel, talk across the room
+        # cut 29 of 29 replies; a floor and a longer run keep it to her listener.
+        adapter.BARGE_FRAMES = max(1, int(self.config.satellite_barge_frames or 5))
+        adapter._barge_run = collections.deque(maxlen=adapter.BARGE_FRAMES)
         adapter._splice_abort_rms = float(self.config.satellite_speech_rms)
         adapter._voice_rms = float(self.config.satellite_voice_rms or 0.4 * adapter._splice_abort_rms)
         self._adapter = adapter
+        self._talk_gain = TalkGain(self.config.satellite_auto_gain)
+        self._near = self._near_gate(proactive)
         self._stream, self._spoke_until = None, 0.0
         tasks: list[asyncio.Task] = []
         client = None
@@ -1007,6 +1242,12 @@ class Satellite:
             prepared = time.monotonic()
             live_config = build_live_config(self.config)
             live_config["system_instruction"] += SATELLITE_NOTE + origin_note(conversation)
+            # The device cancels her voice itself, so the desktop's guard against her own echo (a
+            # low start sensitivity) only costs words here: live 2026-11-14 12:58, a request said
+            # across the living room, raised to the level of near speech, never opened a turn.
+            detection = live_config.get("realtime_input_config", {}).get("automatic_activity_detection")
+            if detection is not None:
+                detection["start_of_speech_sensitivity"] = self.config.satellite_start_sensitivity
             built = time.monotonic()
             client = gemini_client(self.config)
             attempt = 0
@@ -1043,7 +1284,8 @@ class Satellite:
                     await asyncio.gather(*tasks, return_exceptions=True)
                     tasks = []
                     attempt += 1
-                    if not adapter._resume_dropped(error):
+                    if not (isinstance(error, StuckTurn) and adapter._resume_stalled(error)
+                            or adapter._resume_dropped(error)):
                         raise
         except asyncio.CancelledError:
             raise
@@ -1055,6 +1297,10 @@ class Satellite:
                 quota.report("gemini", f"satellite: {error}", user_initiated=True)
         finally:
             adapter._hangup.set()
+            # Running house actions and an unlock under way finish and report
+            # through the outbox instead of being cancelled with this
+            # conversation's tasks (as the phone and desktop conversations do).
+            adapter._release_house_calls()
             agenda.detach_call(adapter)
             agenda.mark_delivered(adapter.acknowledged_ids())
             for task in tasks:
@@ -1083,6 +1329,11 @@ class Satellite:
             log.info("satellite conversation ended: session=%s", adapter._audit_session)
             log.info("satellite microphone levels: session=%s %s", adapter._audit_session,
                      level_summary(self._talk_levels, adapter._voice_rms, adapter._splice_abort_rms))
+            log.info("satellite talk gain: session=%s %s", adapter._audit_session, self._talk_gain.summary())
+            if self._near is not None:
+                log.info("satellite near gate: session=%s %s", adapter._audit_session, self._near.summary())
+            self._capture("talk", self._capture_talk)
+            self._capture_talk = []
             self._talk_levels = []
 
 
@@ -1095,6 +1346,128 @@ class Satellite:
 
 
 MAX_TALK_LEVELS = 200_000  # frames of one conversation kept for its level summary
+
+
+def _rms(data: bytes) -> float:
+    samples = np.frombuffer(data[:len(data) // 2 * 2], dtype="<i2").astype(np.float32)
+    return float(np.sqrt(np.mean(samples * samples))) if samples.size else 0.0
+
+
+class NearGate:
+    """What of a two-channel device's audio the model hears: the first,
+    gain-controlled channel, but only while the second one, which keeps the
+    true loudness, says someone is speaking near enough. The rest becomes
+    silence. Live 2026-11-24 on a Voice PE: the chip's auto gain brought talk
+    across the room to the user's own level (first channel 3x between near
+    and far talk, the second 20x): it cut 31 of 50 replies, and in a room
+    full of talk the model never heard a turn end and said nothing at all."""
+    OPEN_FRAMES = 3           # 60 ms over the bar opens it
+    BARGE_OPEN_FRAMES = 10    # while she speaks: 200 ms, and over a higher bar
+    HOLD_FRAMES = 25          # 500 ms under the bar before it closes: pauses inside a sentence
+    PRE_ROLL_FRAMES = 10      # 200 ms before the opening go with it: the first syllable
+
+    def __init__(self, bar: float, barge: float, origin: str):
+        self.bar, self.barge, self.origin = float(bar), float(barge), origin
+        self._open = False
+        self._run = 0
+        self._hold = 0
+        self._pre: collections.deque = collections.deque(maxlen=self.PRE_ROLL_FRAMES)
+        self.opened = self.barged = self.passed = self.frames = 0
+
+    def apply(self, samples: np.ndarray, level: float, speaking: bool) -> list[np.ndarray]:
+        """Frames to send for this one (several when it opens)."""
+        self.frames += 1
+        bar = self.bar * (self.barge if speaking else 1.0)
+        if self._open:
+            self._hold = 0 if level >= bar else self._hold + 1
+            if self._hold <= self.HOLD_FRAMES:
+                self.passed += 1
+                return [samples]
+            self._open, self._run = False, 0
+        self._pre.append(samples)
+        self._run = self._run + 1 if level >= bar else 0
+        if self._run >= (self.BARGE_OPEN_FRAMES if speaking else self.OPEN_FRAMES):
+            self._open, self._hold = True, 0
+            self.opened += 1
+            self.barged += int(speaking)
+            held = list(self._pre)
+            self._pre.clear()
+            self.passed += 1
+            # The silence already sent for the frames held stays: the model
+            # hears them a moment late, which costs nothing.
+            return held
+        return [np.zeros_like(samples)]
+
+    def summary(self) -> str:
+        share = 100.0 * self.passed / self.frames if self.frames else 0.0
+        return (f"bar={self.bar:.0f} ({self.origin}) barge_x{self.barge:g} opened={self.opened} "
+                f"over_her={self.barged} passed={share:.1f}% of {self.frames} frames")
+
+
+class TalkGain:
+    """Automatic gain for one conversation's microphone frames. A Voice PE
+    sends its noise-suppressed channel as it is and leaves the gain to the
+    server: 1-5 between words, speech beside it averaging 220-290, speech
+    from across the room 25-80. Live 2026-11-10 20:17: four requests said
+    from the sofa peaked at 41-83 and the model heard none of them. Speech
+    is brought to the level of speech said beside the device; the room
+    between words is not."""
+    TARGET_RMS = 600.0         # where the louder frames of speech end up
+    START_GAIN = 4.0           # before any speech was measured
+    SPEECH_MIN_RMS = 10.0      # quieter frames are the room
+    SPEECH_OVER_NOISE = 4.0
+    QUIET_CEILING_RMS = 100.0  # the amplified room stays under the voice level
+    ECHO_MAX_GAIN = 4.0        # while she speaks: what is left of her voice must not interrupt her
+    RISE = 1.1                 # per 20 ms frame; a fall is immediate (no clipping)
+    NOISE_FRAMES = 250         # 5 s
+    SPEECH_FRAMES = 100        # 2 s of speech
+    MIN_SPEECH_FRAMES = 5
+
+    def __init__(self, max_gain: float):
+        self.max_gain = float(max_gain)
+        self._room = collections.deque(maxlen=self.NOISE_FRAMES)
+        self._speech = collections.deque(maxlen=self.SPEECH_FRAMES)
+        self._gain = 1.0
+        self._raw: list[float] = []
+        self._gains: list[float] = []
+
+    def apply(self, samples: np.ndarray, echo: bool) -> np.ndarray:
+        if self.max_gain <= 1.0 or not samples.size:
+            return samples
+        levels = samples.astype(np.float32)
+        raw = float(np.sqrt(np.mean(levels * levels)))
+        if not echo:  # her own voice says nothing about the room or the user
+            self._room.append(raw)
+        room = sorted(self._room)
+        noise = max(1.0, room[len(room) // 5]) if room else 1.0
+        if not echo and raw >= max(self.SPEECH_MIN_RMS, self.SPEECH_OVER_NOISE * noise):
+            self._speech.append(raw)
+        if len(self._speech) < self.MIN_SPEECH_FRAMES:
+            wanted = self.START_GAIN
+        else:
+            speech = sorted(self._speech)
+            # Not the loudest frame: one bang must not hold the gain down for the next sentence.
+            wanted = self.TARGET_RMS / speech[int(len(speech) * 0.9)]
+        wanted = min(max(1.0, wanted), self.max_gain, max(1.0, self.QUIET_CEILING_RMS / noise))
+        if echo:
+            wanted = min(wanted, self.ECHO_MAX_GAIN)
+        previous = self._gain
+        self._gain = min(wanted, previous * self.RISE)
+        if not echo and len(self._raw) < MAX_TALK_LEVELS:
+            self._raw.append(raw)
+            self._gains.append(self._gain)
+        ramp = np.linspace(previous, self._gain, samples.size, dtype=np.float32)  # no step, no click
+        return np.clip(levels * ramp, -32768, 32767).astype(np.int16)
+
+    def summary(self) -> str:
+        """The levels before the gain and the gain itself, next to
+        level_summary's levels after it."""
+        if not self._raw:
+            return "frames=0"
+        raw, gains = sorted(self._raw), sorted(self._gains)
+        at = lambda values, q: values[min(len(values) - 1, int(q * len(values)))]  # noqa: E731
+        return (f"frames={len(raw)} raw " + " ".join(f"p{int(q * 100)}={at(raw, q):.0f}" for q in (.5, .9, .99))
+                + f" max={raw[-1]:.0f} gain p50={at(gains, .5):.1f} max={gains[-1]:.1f}")
 
 
 def level_summary(levels: list[float], voice_rms: float | None, speech_rms: float) -> str:
@@ -1130,6 +1503,9 @@ async def start(config) -> Satellite | None:
         second.satellite_room = getattr(config, "satellite_room_2", "") or config.satellite_room
         second.satellite_cast = getattr(config, "satellite_cast_2", None)
         second.satellite_led_colors = getattr(config, "satellite_led_colors_2", None)
+        for name in ("satellite_barge_rms", "satellite_barge_frames", "satellite_near_gate", "satellite_wake_min_level"):
+            if getattr(config, f"{name}_2", None) is not None:
+                setattr(second, name, getattr(config, f"{name}_2"))
         configs.append(second)
     owner = None
     for satellite_config in configs:
@@ -1209,6 +1585,13 @@ def known(host: str | None) -> bool:
     return _satellite(host) is not None
 
 
+def display_speaker() -> str | None:
+    """Configured speaker for requests initiated by a wall display."""
+    first = next(iter(_running.values()), None)
+    host = getattr(first.config, "satellite_display_speaker", None) if first else None
+    return host if isinstance(host, str) and host else None
+
+
 def reachable(host: str | None) -> bool:
     """The speaker can say something now and hear the answer: connected,
     and in a conversation or streaming its microphone for the wake word."""
@@ -1216,6 +1599,13 @@ def reachable(host: str | None) -> bool:
     if satellite is None or satellite._loop is None or satellite._loop.is_closed() or satellite._phase == "off":
         return False
     return satellite._phase == "talk" or time.monotonic() - satellite._device_heard < STREAM_QUIET_SECONDS
+
+
+def idle(host: str | None) -> bool:
+    """Reachable and waiting for its wake word: nobody is talking to her
+    there, so an offer of her own (core/proactive.py) does not cut in."""
+    satellite = _satellite(host)
+    return reachable(host) and satellite is not None and satellite._phase == "wake"
 
 
 def ask(entry: dict) -> bool:

@@ -122,7 +122,26 @@ def exists(cid) -> bool:
 
 def continue_or_create(cid, source: str) -> str:
     """The call's conversation: the one the phone named, or a new one."""
-    return cid if exists(cid) else create(source)
+    if exists(cid):
+        _held_on(cid, source)
+        return cid
+    return create(source)
+
+
+def _held_on(cid: str, source: str) -> None:
+    """A conversation went on from another place (one begun at a speaker,
+    picked up on the phone): source() says where it is held now, so what a
+    task asks or says goes there, not to the speaker it began at (live
+    2026-11-04: a Concur question woke the bedroom speaker at night)."""
+    with _lock:
+        conv = _load(cid)
+        if conv is None or (conv.get("held_on") or conv["source"]) == source:
+            return
+        if source == conv["source"]:
+            conv.pop("held_on", None)
+        else:
+            conv["held_on"] = source
+        _save(conv, force=True)
 
 
 def desktop(source: str = "desktop-voice", device: str | None = None) -> str:
@@ -132,6 +151,7 @@ def desktop(source: str = "desktop-voice", device: str | None = None) -> str:
     latest = next((c for c in _summaries(empty=True) if c["source"] == source
                    and (device is None or c.get("device") == device)), None)
     if latest and time.time() - latest["updated"] < DESKTOP_GAP:
+        _held_on(latest["id"], source)
         return latest["id"]
     return create(source, device)
 
@@ -288,14 +308,16 @@ def deliver_file(cid: str, meta: dict, label: str = "") -> dict:
     if not exists(cid):
         raise KeyError("no such conversation")
     untrusted = bool(meta.get("untrusted"))
-    text = label.strip() or str(meta.get("name") or "file")
+    # No caption: the attachment alone, not a reply whose whole text is the
+    # file's name ("shabbat_end_hebrew.txt", 2026-11-13).
+    text = label.strip()
     if meta.get("inline"):
         source = Path(str(meta["path"]))
         return store_attachment(cid, source.name, str(meta.get("mime") or ""), source.read_bytes(),
                                 role="assistant", text=text, untrusted=untrusted)
     from .outputs import human_size
-    note = (f"{text}\nFile on the desktop: {meta.get('path')} ({meta.get('mime')}, "
-            f"{human_size(int(meta.get('size') or 0))})")
+    note = (f"{text}\n" if text else "") + (f"File on the desktop: {meta.get('path')} ({meta.get('mime')}, "
+                                            f"{human_size(int(meta.get('size') or 0))})")
     if untrusted:
         note += " [untrusted content]"
     add_line(cid, "assistant", note, separate=True)
@@ -342,7 +364,7 @@ def render_line(line: dict) -> str:
         return f"[Task {line.get('task_id')} {line.get('kind')}] {line.get('text') or line.get('question', '')}"
     text = str(line.get("text", "")).strip()
     if attached:
-        text += f" [Attachments: {attached}]"
+        text = f"{text} [Attachments: {attached}]".lstrip()
     return f"{'User' if line.get('role') == 'user' else 'Omarchy'}: {text}"
 
 
@@ -723,10 +745,11 @@ def device(cid) -> str:
 
 
 def source(cid) -> str:
-    """Where a conversation happens ("satellite", "desktop-voice", ...); "" if unknown."""
+    """Where a conversation happens now ("satellite", "desktop-voice", ...):
+    where it began, unless another place picked it up since; "" if unknown."""
     with _lock:
         conv = _load(cid)
-        return str(conv.get("source") or "") if conv else ""
+        return str(conv.get("held_on") or conv.get("source") or "") if conv else ""
 
 
 def get(cid, tasks=None) -> dict | None:

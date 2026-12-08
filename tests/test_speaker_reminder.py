@@ -13,6 +13,7 @@ from omarchy_ai.config import Config
 from omarchy_ai.core import outbox
 from omarchy_ai.core import agenda, conversations
 from omarchy_ai.execution import actions
+from omarchy_ai.execution.actions import desktop
 from omarchy_ai.voice import satellite as voice_satellite
 
 
@@ -44,6 +45,27 @@ class SpeakerReminderTests(unittest.TestCase):
         self.assertTrue(result.ok, result.message)
         self.assertEqual(json.loads(result.message)["scheduled"]["announce"], "satellite")
         self.assertEqual([j.get("announce") for j in agenda._load()], ["satellite"])
+
+    def test_set_reminder_on_satellite_schedules_a_spoken_reminder(self):
+        with patch.object(desktop, "_run") as run:
+            result = actions.set_reminder({"minutes": 5})
+        self.assertTrue(result.ok, result.message)
+        run.assert_not_called()
+        jobs = agenda._load()
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0]["kind"], "remind")
+        self.assertEqual(jobs[0]["title"], "Your 5 minutes are up")
+        self.assertEqual(jobs[0]["next_run"], time.time() + 300)
+        self.assertEqual((jobs[0]["announce"], jobs[0]["speaker"]),
+                         ("satellite", conversations.device(conversations.CURRENT.get())))
+
+    def test_set_reminder_on_desktop_keeps_the_cli(self):
+        self.source.return_value = "desktop-voice"
+        with patch.object(desktop, "_run", return_value=actions.ActionResult(True, "")) as run:
+            result = actions.set_reminder({"minutes": 5})
+        self.assertTrue(result.ok, result.message)
+        run.assert_called_once_with(["omarchy", "reminder", "5"], timeout=15)
+        self.assertEqual(agenda._load(), [])
 
     def test_asked_for_by_name_away_from_the_speaker_goes_to_the_default_speaker(self):
         # The user, 2026-10-26: where it was asked from, "or if explicitly asked".

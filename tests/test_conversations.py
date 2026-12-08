@@ -269,11 +269,12 @@ class ConversationTests(unittest.TestCase):
         def down(state, questions, timeout=8):
             raise RuntimeError("HTTP 503")
         fresh = OPEN_QUESTION  # the module's own function; a fixture swaps it out for every test
-        with patch.object(jev.Jev, "_client", lambda self: gateway):
+        # Earlier tests that simulate a Gateway outage leave the shared breaker open.
+        with patch.object(jev, "BREAKER", jev._Breaker()), patch.object(jev.Jev, "_client", lambda self: gateway):
             self.assertTrue(fresh("Can you tell me more precisely what you want done?"))
             self.assertFalse(fresh("Shall I restart the bar now?"))
             self.assertFalse(fresh(" "))
-        with patch.object(jev.Jev, "_client", lambda self: down):
+        with patch.object(jev, "BREAKER", jev._Breaker()), patch.object(jev.Jev, "_client", lambda self: down):
             self.assertFalse(fresh("Which file?"))
         self.assertEqual(len(asked), 2)
 
@@ -297,6 +298,17 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual(conversations.desktop(), first)
         with patch.object(conversations, "DESKTOP_GAP", -1):
             self.assertNotEqual(conversations.desktop(), first)
+
+    def test_a_speaker_talk_picked_up_on_the_phone_is_held_on_the_phone(self):
+        # Live 2026-11-04: a task started from the phone in a talk begun at
+        # the speaker asked its question on the speaker.
+        cid = conversations.desktop("satellite", "speaker-host")
+        conversations.add_line(cid, "user", "hi")
+        self.assertEqual(conversations.continue_or_create(cid, "phone-voice"), cid)
+        self.assertEqual(conversations.source(cid), "phone-voice")
+        self.assertEqual(conversations.device(cid), "speaker-host")
+        self.assertEqual(conversations.desktop("satellite", "speaker-host"), cid)  # back at the speaker
+        self.assertEqual(conversations.source(cid), "satellite")
 
     def test_notifications_point_to_their_conversation(self):
         conversations.notified("Omarchy AI · Approval: Omarchy task needs approval", "c1")

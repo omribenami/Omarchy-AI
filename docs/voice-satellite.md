@@ -75,7 +75,13 @@ Assistant, or in whatever else serves it. Restart `omarchy-ai.service`.
 | `satellite_mic_gain` | 1.0 | Multiplies the device's microphone level, for the wake word and the conversation |
 | `satellite_wake_threshold` | unset | Wake threshold for this far-field speaker; unset uses `wake_threshold` |
 | `satellite_speech_rms` | 800 | Level (after gain) that counts as the user speaking, for the stuck-turn guard |
-| `satellite_talk_channel` | 1 | Which microphone channel goes to the model when the device sends two: 1 is the noise-suppressed one on a Voice PE, 0 the raw one. The wake word always uses the first |
+| `satellite_talk_channel` | 0 | Which microphone channel goes to the model when the device sends two. On a Voice PE both carry the same signal, made by its XMOS chip from both microphones (echo cancelling, interference cancelling, noise suppression): 0 also has the chip's auto gain, 1 does not, so 1 arrives 40-57 dB quieter, already cut to 16 bits, and too coarse to understand once raised. The wake word always uses the first |
+| `satellite_near_gate` | 0 | Near-speaker gate for a two-channel device (Voice PE): the first channel reaches the model only while the second, which keeps the true loudness, is over this bar (frame RMS); otherwise the model gets silence, so talk across the room neither cuts her off nor keeps her waiting for a turn to end. Used as is for a conversation started by the button or by her; 0 is off. `satellite_near_gate_2` for the second speaker |
+| `satellite_near_share` | 0.3 | After the wake word, the bar is this share of how loud the word arrived on the second channel (a caller across the room is heard from there), between `satellite_near_min` (100) and `satellite_near_gate` |
+| `satellite_near_barge` | 2.0 | While she speaks the bar is this many times higher, and must be passed for 200 ms |
+| `satellite_wake_phases` | 1 | 2 also looks for the wake word on the first channel shifted by 40 ms, with its own model: words the frame boundaries cut still wake her |
+| `satellite_wake_min_level` | 0 | Two-channel device: a wake word quieter than this on the second channel (frame RMS) is ignored, so a far-away TV or video does not wake her; 0 is off. `satellite_wake_min_level_2` for the second speaker |
+| `satellite_display_speaker` | unset | Exclusive satellite host for every notification requested by a wall display; if unavailable, the notification is not spoken elsewhere |
 
 ### Showing the conversation somewhere else
 

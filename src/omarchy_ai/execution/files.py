@@ -14,6 +14,7 @@ import os
 import subprocess
 import tempfile
 import time
+from datetime import datetime
 from pathlib import Path
 
 from ..config import Config
@@ -62,6 +63,7 @@ def list_files(value: object, config: Config, recursive: bool = False) -> list[d
     if not root.is_dir():
         raise FileAccessError("that path is a file; use read_file for its contents")
     entries: list[dict] = []
+    mtimes: dict[str, float] = {}
     iterator = root.rglob("*") if recursive else root.iterdir()
     try:
         for path in iterator:
@@ -77,9 +79,14 @@ def list_files(value: object, config: Config, recursive: bool = False) -> list[d
             entries.append({
                 "path": str(path), "type": "directory" if path.is_dir() else "file",
                 "size": stat.st_size if path.is_file() else None,
+                "modified": datetime.fromtimestamp(stat.st_mtime).isoformat(timespec="minutes"),
             })
+            mtimes[str(path)] = stat.st_mtime
     except OSError as exc:
         raise FileAccessError(f"couldn't list that folder: {exc}") from exc
+    # Newest first, with the time. 2026-11-05 22:29: asked for the zip just sent
+    # from the phone, she had names in disk order and no dates to tell which was new.
+    entries.sort(key=lambda entry: mtimes[entry["path"]], reverse=True)
     return entries
 
 

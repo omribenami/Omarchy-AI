@@ -117,6 +117,19 @@ WATCH_THRESHOLD = 0.85
 CUE_THRESHOLD = 0.7
 CUE_CONFIRM = 0.6
 CONFIRM_DELAY_SECONDS = 1.5  # between a visual watch's frame and its confirming frame
+# A watch whose camera has sensors is decided from what happened after they
+# fired: the sensors and the frames of the looks after them, on every camera
+# watched for the same thing, judged together (execution/vision.py
+# judge_scene). Live 2026-11-24 18:40: a pizza delivery at night (car at the
+# curb, a walk to the door, the doorbell) was never announced: one dark frame
+# asked "a person carrying a pizza box?" scored 0.27 at most.
+# Replayed without the doorbell (most deliveries do not ring): the delivery
+# peaked 0.60-0.80 over three runs; kids, family with bags, a visitor and a
+# passer-by 0.03-0.30.
+SCENE_THRESHOLD = 0.55
+SCENE_WINDOW_SECONDS = 180   # sensors and frames that belong to one event
+SCENE_FRAMES = 8             # the newest frames shown to the judge (two cameras: four moments)
+SCENE_KEPT = 8               # frames kept per watch (FRAME_DIR/<id>-<n>)
 
 # In-memory state only (calls, briefed ids, motion listeners). The files
 # have their own cross-process locks (core/statefile.py).
@@ -341,8 +354,15 @@ def _text(args, key, limit):
 
 def _schedule_from(args: dict, kind: str, now: float) -> dict:
     given = [k for k in ("at", "in_minutes", "every_minutes", "cron") if args.get(k) not in (None, "")]
+    # "every 20 minutes starting at 01:40": a repeat and when it starts. Live
+    # 2026-10-24 and 11-06: seven schedules failed "Give only one of ..." on
+    # exactly that pair; the user had said both.
+    if len(given) == 2 and "every_minutes" in given and ("at" in given or "in_minutes" in given):
+        start = _schedule_from({k: args[k] for k in given if k != "every_minutes"}, kind, now)["at"]
+        return {**_schedule_from({"every_minutes": args["every_minutes"]}, kind, now), "starts": start}
     if len(given) > 1:
-        raise ValueError("Give only one of at, in_minutes, every_minutes or cron")
+        raise ValueError("Give only one of at, in_minutes, every_minutes or cron (every_minutes may be given "
+                         "with at or in_minutes for when the repeat starts)")
     if not given:
         if kind == "watch":
             return {"every_minutes": WATCH_DEFAULT_MINUTES}
@@ -597,8 +617,13 @@ def create(args: dict, now: float | None = None) -> dict:
         minutes = min(minutes, 60 * 24 * 31)
         job["expires_at"] = now + 60 * minutes
         if visual and not any(args.get(k) not in (None, "") for k in ("at", "in_minutes", "every_minutes", "cron")):
-            slowest = MOTION_FALLBACK_MINUTES if job.get("trigger") == "motion" else WATCH_DEFAULT_MINUTES
-            job["schedule"] = {"every_minutes": round(min(max(minutes / VISUAL_LOOKS, 1.0), slowest), 1)}
+            if job.get("trigger") == "motion":
+                # Looked at when its sensors fire; the timer only ends it, or
+                # looks while the sensors cannot be followed (_run_watch).
+                job["schedule"] = {"every_minutes": float(MOTION_FALLBACK_MINUTES)}
+            else:
+                job["schedule"] = {"every_minutes": round(min(max(minutes / VISUAL_LOOKS, 1.0),
+                                                              WATCH_DEFAULT_MINUTES), 1)}
     elif kind == "desktop":
         job["goal"] = _text(args, "goal", 1000)
         if not job["goal"]:
@@ -624,7 +649,8 @@ def create(args: dict, now: float | None = None) -> dict:
         raise ValueError(f"catch_up must be one of {', '.join(CATCH_UP)}")
     if not job.get("on"):
         job["catch_up"] = asked or _default_catch_up(job)
-    job["next_run"] = now if (kind == "watch" and "every_minutes" in job["schedule"]) or job.get("on") else \
+    job["next_run"] = job["schedule"]["starts"] if "starts" in job["schedule"] else \
+        now if (kind == "watch" and "every_minutes" in job["schedule"]) or job.get("on") else \
         job["schedule"]["at"] if "at" in job["schedule"] else schedule.next_run(job["schedule"], now)
     if job["next_run"] is None:
         raise ValueError(f"That time has already passed (it is now {schedule.describe(now)})")
@@ -699,6 +725,8 @@ def summary(job: dict) -> dict:
     out["schedule"] = (f"once at {schedule.describe(sched['at'])}" if "at" in sched else
                        f"every {sched['every_minutes']:g} min" if "every_minutes" in sched else
                        f"cron {sched.get('cron')}")
+    if "starts" in sched and "every_minutes" in sched:
+        out["schedule"] += f", starting {schedule.describe(sched['starts'])}"
     if job.get("on"):
         out["schedule"] = (triggers.describe(job["on"]) + f" (checked every {sched.get('every_minutes', 1):g} min"
                            + (", until cancelled)" if job.get("repeat") else ", once)"))
@@ -1064,6 +1092,13 @@ def _run_watch(job, now, jev):
                        title="Stopped watching", body=f"{job['title']}: nothing happened before it expired.")
         _finish(job, now, "expired", done=True)
         return
+    if job.get("trigger") == "motion" and job.get("camera"):
+        mode = _waking.get(job["id"])
+        if mode is None and _listening_ok(job["id"]):
+            _finish(job, now, "waiting for its sensors", count=False)
+            return
+        _scene_look(job, now, mode or "judge")
+        return
     visual = bool(job.get("camera") or job.get("screen"))
     try:
         text, facts = ("", {}) if visual else _observe(job)
@@ -1116,6 +1151,109 @@ def _run_watch(job, now, jev):
                 **extra)
         return
     _finish(job, now, result, last_digest=digest, last_met=met, **extra)
+
+
+def _siblings(job: dict) -> list[dict]:
+    """The active motion watches for the same thing as `job` (one request on
+    several cameras makes one watch per camera), `job` included."""
+    key = (job.get("requester"), job.get("condition"))
+    found = [j for j in _load() if j.get("status") == "active" and j.get("trigger") == "motion"
+             and (j.get("requester"), j.get("condition")) == key]
+    return found or [job]
+
+
+def _scene_look(job: dict, now: float, mode: str) -> None:
+    """One look at a motion watch's camera: the frame is kept, and with mode
+    "judge" the event so far (every sibling camera's sensors and frames from
+    the last SCENE_WINDOW_SECONDS) is judged; "collect" only keeps the frame
+    (the quick looks while the detector tracks something)."""
+    from ..config import load_config
+    from ..execution import cameras, vision
+    config = load_config()
+    slot = int(job.get("runs") or 0) % SCENE_KEPT
+    try:
+        frame = cameras.snapshot(job["camera"], config, f"{job['id']}-{slot}")
+    except (OSError, LookupError, subprocess.SubprocessError) as exc:
+        _finish(job, now, f"source unavailable: {str(exc)[:200]}")
+        return
+    close = cameras.focus(job["camera"], config, f"{job['id']}-focus-{slot}")
+    taken = time.time()
+    with _scene_lock:
+        kept = [(t, p) for t, p in _scene_frames.get(job["id"], []) if taken - t <= SCENE_WINDOW_SECONDS
+                and p not in (str(frame), str(close))]
+        kept += [(taken, str(frame))] + ([(taken + 0.001, str(close))] if close is not None else [])
+        _scene_frames[job["id"]] = kept[-SCENE_KEPT:]
+    tracking = {"last_tracking": close is not None}
+    if mode == "collect":
+        _finish(job, now, "frame kept", **tracking)
+        return
+    siblings = _siblings(job)
+    ids = {j["id"] for j in siblings}
+    cams = {j.get("camera") for j in siblings}
+    # One sensor wakes every camera watched for the same thing: the user's
+    # driveway sensor fires, and the door camera, whose own sensor stayed
+    # quiet through the 2026-11-24 delivery, is looked at with it.
+    for other in siblings:
+        if other["id"] == job["id"] or other.get("camera") == job.get("camera"):
+            continue
+        try:
+            seen = cameras.snapshot(other["camera"], config, f"{other['id']}-{slot}")
+        except (OSError, LookupError, subprocess.SubprocessError) as exc:
+            log.info("agenda: %s camera gave no frame for %s: %s", other["camera"], job["id"], str(exc)[:120])
+            continue
+        with _scene_lock:
+            theirs = [(t, p) for t, p in _scene_frames.get(other["id"], []) if p != str(seen)]
+            _scene_frames[other["id"]] = (theirs + [(time.time(), str(seen))])[-SCENE_KEPT:]
+    key = f"{job.get('requester')}|{job.get('condition')}"
+    with _scene_lock:
+        if taken - _scene_said.get(key, 0.0) <= SCENE_WINDOW_SECONDS:
+            said = True
+        else:
+            said = False
+            frames = sorted(f for i in ids for f in _scene_frames.get(i, []) if taken - f[0] <= SCENE_WINDOW_SECONDS)
+            sensors = [f"{time.strftime('%H:%M:%S', time.localtime(t))} {what}" for t, cam, what in _sensors_fired
+                       if cam in cams and taken - t <= SCENE_WINDOW_SECONDS]
+    if said:
+        _finish(job, now, "already announced for this event", **tracking)
+        return
+    # The event the user asked about (the watch's title, without the camera
+    # it was split onto), with the assistant's picture of it as a hint only:
+    # judged on "a person carrying a pizza box" the real delivery stayed at
+    # 0.60, "no pizza box visible" in the dark.
+    event = re.sub(r"\s*\([^)]*\)\s*$", "", str(job.get("title") or "")).strip()
+    looks = [job["condition"], *[c for c in job.get("cues") or [] if c != job.get("condition")]]
+    request = (f"{event or job['condition']} (the assistant pictured it as: {'; '.join(looks)}; a detail too small "
+               "or dark to see on these cameras does not count against it)")
+    if job.get("expires_at") and job.get("created_at"):
+        # Expected now: a car stopping and someone walking to the door is far
+        # likelier the delivery inside the time the user gave than at random.
+        clock = lambda t: time.strftime("%H:%M", time.localtime(t))  # noqa: E731
+        request += (f". The user is expecting it now: they asked at {clock(job['created_at'])} to watch until "
+                    f"{clock(job['expires_at'])}, and it is {clock(taken)}")
+    try:
+        verdict = vision.judge_scene([Path(p) for _, p in frames[-SCENE_FRAMES:]], request, sensors, config)
+    except JevError as exc:
+        _finish(job, now, f"judge unavailable: {exc}", **tracking)
+        return
+    log.info("agenda: watch %s judged %d frame(s) after %s: p=%.2f %s", job["id"], len(frames[-SCENE_FRAMES:]),
+             sensors or "no sensor (timer)", verdict["p"], verdict["reason"])
+    result = f"p={verdict['p']:.2f}: {verdict['reason']}"
+    met, was_met = verdict["p"] >= SCENE_THRESHOLD, bool(job.get("last_met"))
+    if met and not was_met:
+        with _scene_lock:
+            _scene_said[key] = taken
+        _inbox_add(job, "condition_met", f"Watch fired: {job['condition']} -- {verdict['reason']} "
+                   f"(p={verdict['p']:.2f}). Evidence: the frame saved at {frame}", verdict["urgent"],
+                   title=job["title"], body=verdict["reason"] or job["condition"])
+        if not job.get("repeat"):
+            for other in siblings:  # one request: its other cameras stop too
+                if other["id"] != job["id"]:
+                    _update(other["id"], status="done", next_run=None, last_result="fired on another camera")
+            _finish(job, now, "fired: " + result, done=True, last_met=True, **tracking)
+            return
+        _finish(job, now, "fired: " + result, last_met=True, fired=int(job.get("fired") or 0) + 1, **tracking)
+        return
+    _finish(job, now, result, last_met=met, **tracking)
 
 
 RUNNERS = {"remind": _run_remind, "assistant": _run_assistant, "desktop": _run_desktop,
@@ -1318,41 +1456,70 @@ class _MotionListener(threading.Thread):
                 return
             try:
                 self.process = cameras.motion_process(job["camera"], load_config(), MOTION_WAIT_SECONDS)
+                _listening[self.job_id] = time.time()
                 if self.stopped.is_set():  # stopped while the wait was starting
                     self.process.terminate()
-                code = self.process.wait(timeout=MOTION_WAIT_SECONDS + 30)
+                out, _ = self.process.communicate(timeout=MOTION_WAIT_SECONDS + 30)
+                code = self.process.returncode
             except (OSError, LookupError, ValueError, subprocess.SubprocessError) as exc:
                 if self.process is not None:
                     self.process.kill()
-                code = f"{type(exc).__name__}: {exc}"
+                code, out = f"{type(exc).__name__}: {exc}", ""
             if self.stopped.is_set():
                 return
             if code == cameras.QUIET:
+                _listening[self.job_id] = time.time()
                 continue
             if code != cameras.MOTION:
-                # The watch's own timer still looks; try the sensor again later.
+                # The watch's own timer looks while its sensors cannot be followed.
+                _listening.pop(self.job_id, None)
                 log.warning("agenda: motion wait for %s failed (%s)", self.job_id, code)
                 self.stopped.wait(60)
                 continue
+            _listening[self.job_id] = time.time()
+            sensor = next((line.strip() for line in str(out or "").splitlines() if line.strip()), "")
+            sensor = sensor[:120] or f"{job['camera']} camera motion"
+            log.info("agenda: %s camera sensor fired for %s: %s", job["camera"], self.job_id, sensor)
+            with _scene_lock:
+                _sensors_fired.append((time.time(), job["camera"], sensor))
+                del _sensors_fired[:-50]
             self._burst()
 
     def _burst(self) -> None:
         """The looks after movement: MOTION_LOOKS, and every BURST_SECONDS
         in between while the camera's detector still tracks something (a
         person too small to judge yet comes closer)."""
-        started, pauses = time.monotonic(), list(MOTION_LOOKS)
+        started, pauses = time.monotonic(), [(p, "judge") for p in MOTION_LOOKS]
         while pauses:
-            if self.stopped.wait(pauses.pop(0)) or self._job() is None:
+            pause, mode = pauses.pop(0)
+            if self.stopped.wait(pause) or self._job() is None:
                 return
-            run_now(self.job_id)
+            # The quick looks while something is tracked only keep their
+            # frame; the planned looks judge everything kept so far.
+            _waking[self.job_id] = mode
+            try:
+                run_now(self.job_id)
+            finally:
+                _waking.pop(self.job_id, None)
             job = self._job()
             if job is None:
                 return
             if job.get("last_tracking") and time.monotonic() - started < BURST_MAX_SECONDS:
-                pauses.insert(0, BURST_SECONDS)
+                pauses.insert(0, (BURST_SECONDS, "collect"))
 
 
 _motion: dict[str, _MotionListener] = {}
+_scene_lock = threading.Lock()
+_sensors_fired: list[tuple[float, str, str]] = []      # (when, camera, the sensor that fired)
+_scene_frames: dict[str, list[tuple[float, str]]] = {}  # watch id -> (when, frame path), newest last
+_scene_said: dict[str, float] = {}                      # requester|condition -> when it was announced
+_listening: dict[str, float] = {}                       # watch id -> when its sensor wait last worked
+_waking: dict[str, str] = {}                            # watch id -> "judge" | "collect" while its listener looks
+
+
+def _listening_ok(job_id: str) -> bool:
+    """Its sensors are being followed: the timer need not look."""
+    return time.time() - _listening.get(job_id, 0.0) <= MOTION_WAIT_SECONDS + 90
 
 
 def _sync_motion() -> None:
