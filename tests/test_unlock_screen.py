@@ -30,6 +30,7 @@ class UnlockScreenTests(unittest.TestCase):
         result = actions.run_action("unlock_screen", {})
         self.assertFalse(result.ok)
         self.assertIn("paired phone", result.message)
+        self.assertIn("owner's voice is recognized", result.message)
 
     def test_types_the_password_on_stdin_and_verifies(self):
         result, runs = self.unlock([True, True, False])
@@ -70,6 +71,55 @@ class UnlockRoutingTests(unittest.TestCase):
             real.assert_not_called()
             self.assertTrue(self.session(True)._run_tool("unlock_screen", {}).ok)
             real.assert_called_once()
+
+    def test_the_owners_recognized_voice_unlocks_and_an_unknown_voice_does_not(self):
+        # The user, 2026-11-14: "unlocking the screen should work without my
+        # fingerprint when she recognizes my voice".
+        from omarchy_ai.core import identities
+        with patch("omarchy_ai.execution.actions.unlock_screen_for_paired_phone",
+                   return_value=ActionResult(True, "unlocked")) as real, \
+                patch.object(identities, "owner", return_value="alice"):
+            room = self.session(False)
+            for who in (None, identities.Identity("bob", "voice"), identities.Identity("alice", "typed")):
+                with patch.object(room, "identity", return_value=who or identities.Identity()):
+                    refused = room._run_tool("unlock_screen", {})
+                self.assertFalse(refused.ok, who)
+                self.assertIn("voice is recognized", refused.message)
+            real.assert_not_called()
+            with patch.object(room, "identity", return_value=identities.Identity("alice", "voice")):
+                self.assertTrue(room._run_tool("unlock_screen", {}).ok)
+            real.assert_called_once()
+
+    def test_an_unlock_under_way_outlives_its_conversation(self):
+        # 2026-11-11 19:11 (phone): the screen unlocked after the call ended;
+        # the result was dropped and nobody was told.
+        import threading
+        from omarchy_ai.execution import runner
+        s = self.session(True)
+        started, finish = threading.Event(), threading.Event()
+
+        def slow(name, args):
+            started.set()
+            finish.wait(5)
+            return ActionResult(True, "unlocked and verified")
+        tool_runner = runner.ToolRunner()
+        sent = []
+        with patch.object(runner, "default_runner", return_value=tool_runner), \
+                patch("omarchy_ai.voice.gemini_live.outbox.send", side_effect=sent.append):
+            worker = threading.Thread(target=lambda: tool_runner.run("unlock_screen", {}, execute=slow, owner=s))
+            worker.start()
+            self.assertTrue(started.wait(5))
+            s._release_house_calls()
+            tool_runner.cancel(owner=s, reason="the conversation ended")
+            finish.set()
+            worker.join(5)
+            for _ in range(50):
+                if sent:
+                    break
+                threading.Event().wait(.02)
+        self.assertEqual(len(sent), 1)
+        self.assertIn("unlock screen", sent[0].title)
+        self.assertTrue(sent[0].title.startswith("Done"))
 
     def test_lock_and_unlock_are_told_apart_in_the_catalog(self):
         from omarchy_ai.execution import catalog

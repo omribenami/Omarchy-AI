@@ -76,6 +76,7 @@ sed \
 
 systemctl --user daemon-reload
 
+bash "$PROJECT_DIR/scripts/install-agent-desktop.sh"
 bash "$PROJECT_DIR/scripts/install-plugins.sh"
 bash "$PROJECT_DIR/scripts/install-terminal-context.sh"
 bash "$PROJECT_DIR/scripts/install-keybinding.sh"

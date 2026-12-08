@@ -9,17 +9,27 @@ import logging
 import re
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 
 from ...config import load_config
 from .. import sudo_approval
-from .base import ActionResult, _TIMEOUT, _clamp_percent, _desktop_env, _hyprctl_dispatch, _run, _run_detached
+from .base import (
+    ActionResult,
+    _TIMEOUT,
+    _clamp_percent,
+    _desktop_env,
+    _hyprctl_dispatch,
+    _run,
+    _run_detached,
+)
 
 log = logging.getLogger("omarchy_ai.execution.actions")
 
 
 # --- brightness ----------------------------------------------------------
+
 
 def brightness_up(args: dict) -> ActionResult:
     return _run(["omarchy-brightness-display", "+10%"])
@@ -36,19 +46,29 @@ def brightness_set(args: dict) -> ActionResult:
 
 # --- notifications -----------------------------------------------------------
 
+
 def dismiss_notifications(args: dict) -> ActionResult:
     """Omarchy's own Super+Shift+comma / Super+comma. 2026-10-29 21:17-21:22:
     she had no way to clear a stack of stuck popups, and the shortcut never
     reached the desktop (no window focused)."""
-    which = "dismissOne" if str(args.get("which") or "all").lower() == "last" else "dismissAll"
+    which = (
+        "dismissOne"
+        if str(args.get("which") or "all").lower() == "last"
+        else "dismissAll"
+    )
     result = _run(["omarchy-shell", "notifications", which])
     if not result.ok:
         return result
-    return ActionResult(True, "Closed the latest notification" if which == "dismissOne"
-                        else "Closed all notification popups (they stay in the notification history)")
+    return ActionResult(
+        True,
+        "Closed the latest notification"
+        if which == "dismissOne"
+        else "Closed all notification popups (they stay in the notification history)",
+    )
 
 
 # --- capture / launchers -----------------------------------------------------
+
 
 def screenshot(args: dict) -> ActionResult:
     from ...config import load_config
@@ -56,7 +76,9 @@ def screenshot(args: dict) -> ActionResult:
 
     path = _capture()
     if path is None:
-        return ActionResult(False, "Screenshot capture failed; no saved image verified.")
+        return ActionResult(
+            False, "Screenshot capture failed; no saved image verified."
+        )
     sent = _to_away_chat(path)
     cfg = load_config()
     if _gateway_key_configured(cfg):
@@ -68,8 +90,13 @@ def screenshot(args: dict) -> ActionResult:
             context=_screen_context(),
         )
         if evidence.startswith("error:"):
-            return ActionResult(False, f"Screenshot saved at {path}, but visual inspection failed: {evidence}")
-        return ActionResult(True, f"Screenshot saved at {path}{sent}. Visual evidence: {evidence}")
+            return ActionResult(
+                False,
+                f"Screenshot saved at {path}, but visual inspection failed: {evidence}",
+            )
+        return ActionResult(
+            True, f"Screenshot saved at {path}{sent}. Visual evidence: {evidence}"
+        )
     return ActionResult(True, f"Screenshot saved at {path}{sent}")
 
 
@@ -78,12 +105,17 @@ def _to_away_chat(path) -> str:
     (typing on the phone, 2026-10-29 21:30: they could not see what she
     captured). Returns the note for the result, "" when not sent."""
     from ...core import conversations, origin, outbox
+
     cid = conversations.CURRENT.get()
     try:
         if not cid or origin.current(cid).get("at_this_computer") is not False:
             return ""
-        used = outbox.attachment(str(path), origin_id=f"screenshot-{Path(path).name}", conversation=cid,
-                                 channels=(outbox.CHAT,))
+        used = outbox.attachment(
+            str(path),
+            origin_id=f"screenshot-{Path(path).name}",
+            conversation=cid,
+            channels=(outbox.CHAT,),
+        )
     except Exception:  # noqa: BLE001 -- the screenshot itself still worked
         log.warning("could not put the screenshot in the chat", exc_info=True)
         return ""
@@ -101,8 +133,12 @@ def _screen_locked() -> bool | None:
     # The shell's IPC is down; the compositor still knows (exit 0 locked,
     # 1 unlocked, 2 undetermined).
     try:
-        code = subprocess.run(["omarchy-hyprland-session-locked"], capture_output=True, timeout=2,
-                              env=_desktop_env()).returncode
+        code = subprocess.run(
+            ["omarchy-hyprland-session-locked"],
+            capture_output=True,
+            timeout=2,
+            env=_desktop_env(),
+        ).returncode
     except (OSError, subprocess.TimeoutExpired):
         return None
     return {0: True, 1: False}.get(code)
@@ -112,30 +148,58 @@ def _screen_locked() -> bool | None:
 # otherwise everything she does ends up in the password field". Keystrokes on
 # a locked screen go to the lock screen's password field, and failed
 # attempts lock the account (pam_faillock here: 10 failures, 2 minutes).
-SCREEN_LOCKED = ("Not run: the screen is locked. Anything typed now would go into the lock screen's password field, "
-                 "and failed attempts can lock the account. Tell the user the screen is locked and ask them to unlock "
-                 "it (from their paired phone: say unlock, or press its Unlock button), then do it again.")
+SCREEN_LOCKED = (
+    "Not run: the screen is locked. Do not type the task into its password field. "
+    "Call unlock_screen and, after it verifies success, continue the original request. "
+    "The paired phone or recognized owner's voice needs no fingerprint or extra permission. "
+    "If unlocking fails, report its specific blocker."
+)
 
 
 def _keyboard_blocked() -> ActionResult | None:
     """A refusal when the screen is locked, else None (unknown state: allowed,
     as before this check existed)."""
     if _screen_locked():
+        from ...core import identities
+
+        if identities.current().recognized_owner:
+            result = unlock_screen_for_paired_phone()
+            if not result.ok:
+                return result
+            if _screen_locked() is False:
+                return None
         log.warning("keyboard input refused: the screen is locked")
         return ActionResult(False, SCREEN_LOCKED)
     return None
 
 
 def unlock_screen(args: dict) -> ActionResult:
-    """Refused here: only the paired phone may unlock (the user's decision,
-    2026-09-27), through unlock_screen_for_paired_phone. Anyone near the room
-    microphone could otherwise unlock the computer by talking."""
-    return ActionResult(False, "Not run: unlocking works only from the user's paired phone (talking in the phone "
-                               "app, or its Unlock button); the room microphone cannot unlock this computer. "
-                               "Tell the user that.")
+    """Refused here: only the paired phone (the user's decision, 2026-09-27)
+    or the owner recognized by their voice (2026-11-14: "unlocking the screen
+    should work without my fingerprint when she recognizes my voice") may
+    unlock, through unlock_screen_for_paired_phone (voice/gemini_live.py
+    _run_tool, phone/server.py). Anyone else near a microphone could
+    otherwise unlock the computer by talking."""
+    return ActionResult(
+        False,
+        "Not run: unlocking works only from the user's paired phone (talking in the phone "
+        "app, or its Unlock button) or when the owner's voice is recognized; this voice "
+        "was not recognized as the owner's, so it cannot unlock this computer. "
+        "Tell the user that.",
+    )
+
+
+_UNLOCK_LOCK = threading.Lock()
 
 
 def unlock_screen_for_paired_phone() -> ActionResult:
+    # Multiple conversations can need the desktop at once. Recheck the lock
+    # after the previous unlock, rather than typing the password twice.
+    with _UNLOCK_LOCK:
+        return _unlock_screen()
+
+
+def _unlock_screen() -> ActionResult:
     """Type the saved Sudo Access password into Omarchy's lock screen. Its
     IPC has lock/isLocked/status/preview and no unlock: PAM checks the typed
     password. 2026-09-27 09:05-09:06: asked from the phone to unlock, the
@@ -143,22 +207,44 @@ def unlock_screen_for_paired_phone() -> ActionResult:
     locked = _screen_locked()
     if locked is False:
         return ActionResult(True, "the screen is not locked")
+    if locked is None:
+        return ActionResult(
+            False,
+            "Could not determine whether the screen is locked; no password was typed.",
+        )
     if shutil.which("wtype") is None:
         return ActionResult(False, "wtype is not installed")
     if not load_config().sudo_access_enabled:
-        return ActionResult(False, "unlocking needs the saved password: turn on Sudo Access in Assistant Settings")
+        return ActionResult(
+            False,
+            "unlocking needs the saved password: turn on Sudo Access in Assistant Settings",
+        )
     password = sudo_approval.retrieve()
     if password is None:
-        return ActionResult(False, "no password is saved in GNOME Keyring; add it in Assistant Settings > Sudo Access")
+        return ActionResult(
+            False,
+            "no password is saved in GNOME Keyring; add it in Assistant Settings > Sudo Access",
+        )
     environment = _desktop_env()
     try:
         # Wake the panel (the lock powers it off), then type. The password
         # goes on stdin (`wtype -`), never on a command line.
         _hyprctl_dispatch('hl.dsp.dpms({ action = "enable" })', ["dpms", "on"])
-        typed = subprocess.run(["wtype", "-"], input=password, capture_output=True, text=True,
-                               timeout=_TIMEOUT, env=environment)
-        entered = subprocess.run(["wtype", "-k", "return"], capture_output=True, text=True,
-                                 timeout=_TIMEOUT, env=environment)
+        typed = subprocess.run(
+            ["wtype", "-"],
+            input=password,
+            capture_output=True,
+            text=True,
+            timeout=_TIMEOUT,
+            env=environment,
+        )
+        entered = subprocess.run(
+            ["wtype", "-k", "return"],
+            capture_output=True,
+            text=True,
+            timeout=_TIMEOUT,
+            env=environment,
+        )
     except (OSError, subprocess.TimeoutExpired):
         return ActionResult(False, "couldn't type into the lock screen")
     if typed.returncode or entered.returncode:
@@ -167,7 +253,10 @@ def unlock_screen_for_paired_phone() -> ActionResult:
         time.sleep(0.25)
         if _screen_locked() is False:
             return ActionResult(True, "unlocked and verified: the lock screen is gone")
-    return ActionResult(False, "typed the saved password but the screen is still locked (wrong saved password?)")
+    return ActionResult(
+        False,
+        "typed the saved password but the screen is still locked (wrong saved password?)",
+    )
 
 
 def _existing(args: dict) -> Path | None:
@@ -184,7 +273,11 @@ def open_files(args: dict) -> ActionResult:
     path = _existing(args)
     if path is None:
         return _run_detached(["omarchy-launch-nautilus"])
-    argv = ["nautilus", "--new-window", "--select", str(path)] if path.is_file() else ["nautilus", "--new-window", str(path)]
+    argv = (
+        ["nautilus", "--new-window", "--select", str(path)]
+        if path.is_file()
+        else ["nautilus", "--new-window", str(path)]
+    )
     if shutil.which("uwsm-app"):
         argv = ["uwsm-app", "--", *argv]
     return _run_detached(argv)
@@ -193,11 +286,15 @@ def open_files(args: dict) -> ActionResult:
 def open_editor(args: dict) -> ActionResult:
     """The default editor; with `path`, that file opened in it."""
     path = _existing(args)
-    return _run_detached(["omarchy-launch-editor"] + ([str(path)] if path is not None and path.is_file() else []))
+    return _run_detached(
+        ["omarchy-launch-editor"]
+        + ([str(path)] if path is not None and path.is_file() else [])
+    )
 
 
 def list_bar_icons(args: dict) -> ActionResult:
     from ..bar import entries
+
     try:
         return ActionResult(True, json.dumps(entries()))
     except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
@@ -206,6 +303,7 @@ def list_bar_icons(args: dict) -> ActionResult:
 
 def close_bar_panel(args: dict) -> ActionResult:
     from ..bar import close_panel
+
     try:
         return ActionResult(*close_panel(args.get("id", "")))
     except Exception as exc:
@@ -214,6 +312,7 @@ def close_bar_panel(args: dict) -> ActionResult:
 
 def open_bar_panel(args: dict) -> ActionResult:
     from ..bar import open_panel
+
     try:
         return ActionResult(*open_panel(args.get("id", "")))
     except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
@@ -235,7 +334,15 @@ def execute_command(args: dict) -> ActionResult:
     return ActionResult(ok, message)
 
 
-_TERMINAL_CLASSES = ("foot", "kitty", "alacritty", "ghostty", "wezterm", "konsole", "terminal")
+_TERMINAL_CLASSES = (
+    "foot",
+    "kitty",
+    "alacritty",
+    "ghostty",
+    "wezterm",
+    "konsole",
+    "terminal",
+)
 
 
 def _paste_text(text: str) -> ActionResult:
@@ -250,15 +357,27 @@ def _paste_text(text: str) -> ActionResult:
     try:
         # wl-copy forks a child that keeps serving the clipboard; with the
         # output pipes captured subprocess.run would wait on that child.
-        proc = subprocess.run(["wl-copy"], input=text, text=True, timeout=5, check=False,
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=_desktop_env())
+        proc = subprocess.run(
+            ["wl-copy"],
+            input=text,
+            text=True,
+            timeout=5,
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=_desktop_env(),
+        )
     except (OSError, subprocess.TimeoutExpired):
         return ActionResult(False, "wl-copy failed")
     if proc.returncode:
         return ActionResult(False, "wl-copy failed")
     active = _run(["hyprctl", "activewindow", "-j"], timeout=2)
     try:
-        app = str(json.loads(active.message).get("class") or "").casefold() if active.ok else ""
+        app = (
+            str(json.loads(active.message).get("class") or "").casefold()
+            if active.ok
+            else ""
+        )
     except ValueError:
         app = ""
     terminal = any(name in app for name in _TERMINAL_CLASSES)
@@ -268,7 +387,9 @@ def _paste_text(text: str) -> ActionResult:
     argv += (["-m", "shift"] if terminal else []) + ["-m", "ctrl"]
     result = _run(argv)
     if result.ok:
-        return ActionResult(True, "pasted multi-line text as one block (clipboard now holds it)")
+        return ActionResult(
+            True, "pasted multi-line text as one block (clipboard now holds it)"
+        )
     return result
 
 
@@ -297,8 +418,11 @@ _MODMASK = {"shift": 1, "ctrl": 4, "alt": 8, "logo": 64, "super": 64, "win": 64}
 # A binding with one of these in its description acts on the focused window
 # (Super+W "Close window", Super+F "Full screen") or on the whole session
 # (Super+Ctrl+L "Lock system"): it keeps the focus check.
-_WINDOW_BINDING = re.compile(r"window|full ?screen|full width|float|pin|split|group|move|resize|swap|focus"
-                             r"|lock|power|suspend|shut|reboot|log ?out|exit", re.I)
+_WINDOW_BINDING = re.compile(
+    r"window|full ?screen|full width|float|pin|split|group|move|resize|swap|focus"
+    r"|lock|power|suspend|shut|reboot|log ?out|exit",
+    re.I,
+)
 
 
 def desktop_shortcut(key, modifiers) -> str | None:
@@ -315,15 +439,25 @@ def desktop_shortcut(key, modifiers) -> str | None:
     for name in names:
         mask |= _MODMASK[name]
     try:
-        binds = json.loads(subprocess.check_output(["hyprctl", "binds", "-j"], env=_desktop_env(), text=True,
-                                                   timeout=5))
+        binds = json.loads(
+            subprocess.check_output(
+                ["hyprctl", "binds", "-j"], env=_desktop_env(), text=True, timeout=5
+            )
+        )
     except Exception:  # noqa: BLE001 -- unknown: it needs focus as before
         return None
     for bind in binds:
-        if bind.get("modmask") == mask and str(bind.get("key") or "").lower() == str(key).lower() \
-                and not bind.get("submap"):
+        if (
+            bind.get("modmask") == mask
+            and str(bind.get("key") or "").lower() == str(key).lower()
+            and not bind.get("submap")
+        ):
             description = str(bind.get("description") or "")
-            return description if description and not _WINDOW_BINDING.search(description) else None
+            return (
+                description
+                if description and not _WINDOW_BINDING.search(description)
+                else None
+            )
     return None
 
 
@@ -367,6 +501,7 @@ def press_key(args: dict) -> ActionResult:
     if probe is None or not result.ok:
         return result
     from ..browser_control import after_enter
+
     return after_enter(*probe)
 
 
@@ -377,15 +512,25 @@ def _browser_enter_probe(key: str, modifiers: list) -> tuple | None:
         return None
     try:
         from ..browser_jev import _dedicated_window
+
         env = _desktop_env()
-        clients = json.loads(subprocess.check_output(["hyprctl", "clients", "-j"], env=env, text=True, timeout=5))
-        active = json.loads(subprocess.check_output(["hyprctl", "activewindow", "-j"], env=env, text=True, timeout=5))
+        clients = json.loads(
+            subprocess.check_output(
+                ["hyprctl", "clients", "-j"], env=env, text=True, timeout=5
+            )
+        )
+        active = json.loads(
+            subprocess.check_output(
+                ["hyprctl", "activewindow", "-j"], env=env, text=True, timeout=5
+            )
+        )
         window = _dedicated_window(clients)
     except Exception:  # noqa: BLE001 -- unknown: the key goes as before
         return None
     if not window or window.get("address") != active.get("address"):
         return None
     from ..browser_control import enter_probe
+
     return enter_probe()
 
 
@@ -394,26 +539,39 @@ def submit_sudo_password(_args: dict) -> ActionResult:
     if shutil.which("wtype") is None:
         return ActionResult(False, "wtype is not installed")
     if not load_config().sudo_access_enabled:
-        return ActionResult(False, "persistent Sudo Access is disabled in Assistant Settings")
+        return ActionResult(
+            False, "persistent Sudo Access is disabled in Assistant Settings"
+        )
     if blocked := _keyboard_blocked():
         return blocked
     password = sudo_approval.retrieve()
     if password is None:
-        return ActionResult(False, "no sudo password is saved in GNOME Keyring; add it in Assistant Settings")
+        return ActionResult(
+            False,
+            "no sudo password is saved in GNOME Keyring; add it in Assistant Settings",
+        )
     try:
         environment = _desktop_env()
         typed = subprocess.run(
-            ["wtype", "--", password], capture_output=True, text=True,
-            timeout=_TIMEOUT, env=environment,
+            ["wtype", "--", password],
+            capture_output=True,
+            text=True,
+            timeout=_TIMEOUT,
+            env=environment,
         )
         if typed.returncode != 0:
             return ActionResult(False, "couldn't enter the approved password")
         entered = subprocess.run(
-            ["wtype", "-k", "return"], capture_output=True, text=True,
-            timeout=_TIMEOUT, env=environment,
+            ["wtype", "-k", "return"],
+            capture_output=True,
+            text=True,
+            timeout=_TIMEOUT,
+            env=environment,
         )
         if entered.returncode != 0:
-            return ActionResult(False, "password was entered but Return could not be sent")
+            return ActionResult(
+                False, "password was entered but Return could not be sent"
+            )
     except (OSError, subprocess.TimeoutExpired):
         return ActionResult(False, "couldn't enter the approved password")
     return ActionResult(True, "approved sudo password submitted")
@@ -431,12 +589,21 @@ def _terminal_text_hint() -> str:
     written from those summaries. When the focused window is a terminal
     with a readable log, say so in the result she is reading."""
     from .. import tile_logs
-    focused = next((c for c in tile_logs._clients() if c.get("focusHistoryID") == 0), {})
+
+    focused = next(
+        (c for c in tile_logs._clients() if c.get("focusHistoryID") == 0), {}
+    )
     address = focused.get("address")
-    if not address or focused.get("class") not in tile_logs._TERMINAL_CLASSES or not tile_logs.find_log(address):
+    if (
+        not address
+        or focused.get("class") not in tile_logs._TERMINAL_CLASSES
+        or not tile_logs.find_log(address)
+    ):
         return ""
-    return (f"\n[The focused window is a terminal with a readable log: for its exact text use "
-            f"read_tile_log window='{address}', not screenshots.]")
+    return (
+        f"\n[The focused window is a terminal with a readable log: for its exact text use "
+        f"read_tile_log window='{address}', not screenshots.]"
+    )
 
 
 def _describe_screen_raw(args: dict) -> ActionResult:
@@ -446,11 +613,22 @@ def _describe_screen_raw(args: dict) -> ActionResult:
     question = args.get("question") or "Briefly describe what's on the screen."
     cfg = load_config()
     if not _gateway_key_configured(cfg):
-        return ActionResult(False, "error: a Vercel AI Gateway key is required for Jev image recognition")
+        return ActionResult(
+            False,
+            "error: a Vercel AI Gateway key is required for Jev image recognition",
+        )
     path = _capture()
     if path is None:
-        return ActionResult(False, "Screenshot capture failed; screen contents unverified.")
-    text = look(path, question, cfg, subject="the visible desktop screen", context=_screen_context())
+        return ActionResult(
+            False, "Screenshot capture failed; screen contents unverified."
+        )
+    text = look(
+        path,
+        question,
+        cfg,
+        subject="the visible desktop screen",
+        context=_screen_context(),
+    )
     return ActionResult(not text.startswith("error:"), text)
 
 
@@ -462,7 +640,9 @@ def _screen_context() -> str:
         clients = tile_logs._clients()
     except Exception:
         return ""
-    focused = next((client for client in clients if client.get("focusHistoryID") == 0), {})
+    focused = next(
+        (client for client in clients if client.get("focusHistoryID") == 0), {}
+    )
     focused_class = str(focused.get("class") or "unknown")[:120]
     titles = []
     for client in clients[:20]:
@@ -487,6 +667,7 @@ def _gateway_key_configured(cfg) -> bool:
 
 # --- misc system toggles -----------------------------------------------------
 
+
 def bluetooth_toggle(args: dict) -> ActionResult:
     return _run(["omarchy-bluetooth-power", "toggle"])
 
@@ -498,7 +679,10 @@ def nightlight_toggle(args: dict) -> ActionResult:
 def battery_status(args: dict) -> ActionResult:
     if shutil.which("omarchy-battery-present"):
         present = subprocess.run(
-            ["omarchy-battery-present"], capture_output=True, timeout=_TIMEOUT, check=False
+            ["omarchy-battery-present"],
+            capture_output=True,
+            timeout=_TIMEOUT,
+            check=False,
         )
         if present.returncode != 0:
             return ActionResult(True, "no battery detected")
@@ -518,12 +702,30 @@ def battery_status(args: dict) -> ActionResult:
 
 def set_reminder(args: dict) -> ActionResult:
     minutes = args.get("minutes")
-    if isinstance(minutes, bool) or not isinstance(minutes, (int, float)) or minutes <= 0:
+    if (
+        isinstance(minutes, bool)
+        or not isinstance(minutes, (int, float))
+        or minutes <= 0
+    ):
         return ActionResult(False, "minutes must be a positive number")
     minutes = int(minutes)
     message = args.get("message")
     if message is not None and not isinstance(message, str):
         return ActionResult(False, "message must be a string")
+    from ...core import conversations
+
+    if conversations.source(conversations.CURRENT.get()) == "satellite":
+        from .assistant import schedule_task
+
+        # Reminders asked on Voice PE must be spoken there when they fire.
+        ending = "minute is up" if minutes == 1 else "minutes are up"
+        return schedule_task(
+            {
+                "kind": "remind",
+                "title": message or f"Your {minutes} {ending}",
+                "in_minutes": minutes,
+            }
+        )
     argv = ["omarchy", "reminder", str(minutes)]
     if message:
         argv.append(message)
@@ -531,7 +733,11 @@ def set_reminder(args: dict) -> ActionResult:
     if not result.ok:
         return result
     unit = "minute" if minutes == 1 else "minutes"
-    return ActionResult(True, f"Reminder set for {minutes} {unit} from now" + (f": {message}" if message else "."))
+    return ActionResult(
+        True,
+        f"Reminder set for {minutes} {unit} from now"
+        + (f": {message}" if message else "."),
+    )
 
 
 def list_reminders(args: dict) -> ActionResult:
@@ -583,7 +789,11 @@ _OMARCHY_BLOCKED_SUBCOMMANDS = {
 
 def run_omarchy_command(args: dict) -> ActionResult:
     argv = args.get("args")
-    if not isinstance(argv, list) or not argv or not all(isinstance(a, str) and a for a in argv):
+    if (
+        not isinstance(argv, list)
+        or not argv
+        or not all(isinstance(a, str) and a for a in argv)
+    ):
         return ActionResult(False, "no command given")
     group = argv[0].strip().lower()
     if group not in _OMARCHY_SAFE_GROUPS:
@@ -606,8 +816,11 @@ def run_omarchy_command(args: dict) -> ActionResult:
         # 2026-10-29 21:30: "capture screen" ran the region picker, which
         # waited 30 s for a mouse drag nobody made; its leftover slurp then
         # made the next real capture exit without an image.
-        return ActionResult(False, "Not run: that capture waits for the user to drag a region with the mouse. "
-                            "For a picture of the screen use the screenshot tool (or describe_screen to look).")
+        return ActionResult(
+            False,
+            "Not run: that capture waits for the user to drag a region with the mouse. "
+            "For a picture of the screen use the screenshot tool (or describe_screen to look).",
+        )
     return _run(["omarchy", *argv], timeout=30)
 
 
@@ -619,5 +832,8 @@ def _interactive_capture(argv: list[str]) -> bool:
         words = words[1:]
     if not words or words[0] not in ("screenshot", "screenrecord"):
         return False
-    mode = next((w for w in words[1:] if not w.startswith("-")), "smart" if words[0] == "screenshot" else "")
+    mode = next(
+        (w for w in words[1:] if not w.startswith("-")),
+        "smart" if words[0] == "screenshot" else "",
+    )
     return mode in ("smart", "region", "windows", "window")
