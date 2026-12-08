@@ -9,6 +9,10 @@
          granted, that setup can throw. Requested at runtime in
          MainActivity. See WebRtcClient.kt. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- The voice link outside a cast (VoiceLinkService). -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
 
     <uses-feature android:name="android.software.leanback" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
@@ -34,6 +38,19 @@
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- Only the adb shell (which holds WRITE_SECURE_SETTINGS) may open it:
+             it sets where the microphone goes. -->
+        <activity
+            android:name=".VoiceLinkActivity"
+            android:exported="true"
+            android:permission="android.permission.WRITE_SECURE_SETTINGS"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+        <service
+            android:name=".VoiceLinkService"
+            android:exported="false"
+            android:foregroundServiceType="microphone|mediaPlayback" />
     </application>
 
 </manifest>

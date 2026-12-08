@@ -125,6 +125,9 @@ class Config:
     # A TV's ADB-over-network address (host:port) to cast to when none is
     # discoverable on the network. None: casting then says so.
     cast_fallback_address: str | None = None
+    # TVs whose receiver app may open the voice link outside a cast
+    # (voice/tv_voice.py): IP addresses. None: cast_fallback_address's host.
+    tv_voice_hosts: list[str] | None = None
     # Wake word (openWakeWord). See jarvisd's README for tuning notes —
     # same detector, same knobs. Custom-trained models (any number) load
     # simultaneously — anyone whose name is in this list wakes it, not

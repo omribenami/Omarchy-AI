@@ -561,12 +561,33 @@ class _Handler(BaseHTTPRequestHandler):
         presence.seen()
         return True
 
+    def _handle_tv_voice(self) -> None:
+        """The TV voice link (voice/tv_voice.py): the TV app's microphone in, her speech out,
+        on this connection until it closes."""
+        from ..voice import tv_voice
+        host = self.client_address[0]
+        if not tv_voice.authorized(self.config, host, self.headers.get("X-Omarchy-TV-Key", "")):
+            log.warning("phone bridge: TV voice link refused for %s", host)
+            self._send_json(403, {"error": "not allowed"})
+            return
+        self.send_response(101, "Switching Protocols")
+        self.send_header("Upgrade", "omarchy-tv-voice")
+        self.send_header("Connection", "Upgrade")
+        self.end_headers()
+        self.wfile.flush()
+        self.close_connection = True
+        self.connection.settimeout(None)
+        tv_voice.link.serve(self.connection, host)
+
     def do_GET(self) -> None:  # noqa: N802 — stdlib method name
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
 
         if path == "/pair":
             self._handle_pair(urllib.parse.parse_qs(parsed.query))
+            return
+        if path == "/tv-voice":
+            self._handle_tv_voice()
             return
 
         if path.startswith("/api/conversations/") and "/attachments/" in path:

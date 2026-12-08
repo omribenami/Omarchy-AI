@@ -414,8 +414,11 @@ class GeminiLiveSession:
     # result then stays pending for the next conversation.
     PROACTIVE_SILENCE_SECONDS = 25
 
-    def __init__(self, config, announcements=None):
+    def __init__(self, config, announcements=None, mic_source="desktop"):
         self.config = config
+        # "tv": woken by the TV's microphone; her speech then goes to the TV
+        # while its voice link is up (voice/tv_voice.py).
+        self._mic_source = mic_source
         self._announcements = asyncio.Queue()
         for entry in announcements or []:
             self._announcements.put_nowait(entry)
@@ -749,6 +752,9 @@ class GeminiLiveSession:
                     self._generation += 1
                     while not self._audio.empty():
                         self._audio.get_nowait()
+                    from . import tv_voice
+
+                    tv_voice.link.flush()
                     if self._speaker and self._speaker.returncode is None:
                         try:
                             self._speaker.terminate()
@@ -4120,41 +4126,48 @@ class GeminiLiveSession:
             generation, raw = await self._audio.get()
             if generation != self._generation:
                 continue
-            if (
-                self._speaker is None
-                or self._speaker.returncode is not None
-                or generation != self._speaker_generation
-            ):
-                await self._stop_process(self._speaker)
-                self._speaker = await asyncio.create_subprocess_exec(
-                    "pw-play",
-                    "--rate",
-                    "24000",
-                    "--channels",
-                    "1",
-                    "--format",
-                    "s16",
-                    "--latency",
-                    PLAYBACK_LATENCY,
-                    "--target",
-                    self._echo.sink,
-                    "-a",
-                    "-",
-                    stdin=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.DEVNULL,
-                )
-                self._speaker_generation = generation
-                if generation != self._generation:
-                    continue
-            try:
-                self._speaker.stdin.write(raw)
-                await self._speaker.stdin.drain()
+            from . import tv_voice
+
+            if self._mic_source == "tv" and tv_voice.link.play(raw):
+                # The user is at the TV: she speaks there, not on the desktop.
                 self._last_playback_at = time.monotonic()
                 self._submitted_audio_bytes += len(raw)
-            except (BrokenPipeError, ConnectionResetError):
-                if generation != self._generation:
-                    continue
-                raise
+            else:
+                if (
+                    self._speaker is None
+                    or self._speaker.returncode is not None
+                    or generation != self._speaker_generation
+                ):
+                    await self._stop_process(self._speaker)
+                    self._speaker = await asyncio.create_subprocess_exec(
+                        "pw-play",
+                        "--rate",
+                        "24000",
+                        "--channels",
+                        "1",
+                        "--format",
+                        "s16",
+                        "--latency",
+                        PLAYBACK_LATENCY,
+                        "--target",
+                        self._echo.sink,
+                        "-a",
+                        "-",
+                        stdin=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.DEVNULL,
+                    )
+                    self._speaker_generation = generation
+                    if generation != self._generation:
+                        continue
+                try:
+                    self._speaker.stdin.write(raw)
+                    await self._speaker.stdin.drain()
+                    self._last_playback_at = time.monotonic()
+                    self._submitted_audio_bytes += len(raw)
+                except (BrokenPipeError, ConnectionResetError):
+                    if generation != self._generation:
+                        continue
+                    raise
             self._state = "speaking"
             samples = np.frombuffer(raw[: len(raw) // 2 * 2], dtype="<i2").astype(float)
             self._level = (

@@ -268,6 +268,10 @@ class OmaDaemon:
         # turns, beside the desktop conversation loop. None when not set up.
         from ..voice import satellite as voice_satellite
         satellite = await voice_satellite.start(self.config)
+        # A TV's voice link outside a cast (voice/tv_voice.py): reopened over adb when it drops.
+        from ..voice import tv_voice
+        tv_keep_alive = (asyncio.create_task(tv_voice.keep_alive(self.config))
+                         if self._phone_server is not None and tv_voice.allowed_hosts(self.config) else None)
         # The outbox (core/outbox.py) says results in this conversation while
         # one is open, and may wake her to say an agenda result when none is.
         from . import agenda, outbox
@@ -287,6 +291,8 @@ class OmaDaemon:
                 watchdog.stop()
             if satellite is not None:
                 await satellite.stop()
+            if tv_keep_alive is not None:
+                tv_keep_alive.cancel()
             if stable is not None:
                 stable.cancel()
             for job in background:
@@ -370,7 +376,8 @@ class OmaDaemon:
             if self.config.provider == "gemini":
                 self._state = 'starting'
                 announcements, self._pending_announcements = self._pending_announcements, []
-                session = GeminiLiveSession(self.config, announcements=announcements)
+                session = GeminiLiveSession(self.config, announcements=announcements,
+                                            mic_source='desktop' if manual else self.wake_detector.last_source)
                 self._session = session
                 session.on_connected = lambda: setattr(self, '_state', 'active')
             elif self.config.provider == "omarchy":
