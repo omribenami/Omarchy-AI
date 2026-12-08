@@ -404,7 +404,10 @@ def check_settings_applied(ctx: Context) -> Result:
             {"pending_files": newer},
         )
     return Result(
-        "settings_applied", title, GREEN, "running assistant has loaded the saved settings"
+        "settings_applied",
+        title,
+        GREEN,
+        "running assistant has loaded the saved settings",
     )
 
 

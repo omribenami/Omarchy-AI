@@ -190,7 +190,12 @@ class ConfigAndKeysTests(DoctorCase):
         self.key("vercel-ai-gateway-key")
         unit = {**UNIT, "MainPID": str(os.getpid())}
         key = (
-            "systemctl", "--user", "show", "omarchy-ai", "-p", doctor.UNIT_PROPERTIES
+            "systemctl",
+            "--user",
+            "show",
+            "omarchy-ai",
+            "-p",
+            doctor.UNIT_PROPERTIES,
         )
         runner = FakeRunner(
             {key: Completed(0, "".join(f"{k}={v}\n" for k, v in unit.items()))}
@@ -204,7 +209,12 @@ class ConfigAndKeysTests(DoctorCase):
     def test_offline_assistant_loads_settings_when_started(self):
         unit = {**UNIT, "ActiveState": "inactive", "MainPID": "0"}
         key = (
-            "systemctl", "--user", "show", "omarchy-ai", "-p", doctor.UNIT_PROPERTIES
+            "systemctl",
+            "--user",
+            "show",
+            "omarchy-ai",
+            "-p",
+            doctor.UNIT_PROPERTIES,
         )
         runner = FakeRunner(
             {key: Completed(0, "".join(f"{k}={v}\n" for k, v in unit.items()))}

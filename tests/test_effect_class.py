@@ -16,7 +16,9 @@ from omarchy_ai.execution.catalog import USE_TOOL
 
 SRC = Path(__file__).resolve().parent.parent / "src" / "omarchy_ai"
 # A tool a session declares on its own, outside execution/tools.py.
-_DECLARED = re.compile(r'"name": "([a-z_]+)",\s*\n\s*"description"')
+_DECLARED = re.compile(
+    r'["\']name["\']: ["\']([a-z_]+)["\'],\s*\n\s*["\']description["\']'
+)
 
 # What core/agenda.py never retried before effect classes (its old regex).
 _WAS_NOT_REPEATABLE = re.compile(
@@ -27,6 +29,7 @@ _WAS_NOT_REPEATABLE = re.compile(
 
 def declared_tools() -> set[str]:
     names = {t["name"] for t in tools.TOOLS + tools.MYAPI_TOOLS + [USE_TOOL]}
+    names.update(tools.INTERNAL_TOOLS)
     for folder in ("voice", "phone"):
         for path in (SRC / folder).glob("*.py"):
             names.update(_DECLARED.findall(path.read_text()))
