@@ -71,7 +71,10 @@ class RoutingTests(OutboxCase):
 
     def test_in_a_conversation_it_is_said_there_and_pushed_to_the_phone(self):
         said = self.conversation()
-        self.assertEqual(outbox.send(self.result(conversation="c1")), (outbox.VOICE, outbox.CHAT, outbox.PUSH))
+        self.assertEqual(
+            outbox.send(self.result(conversation="c1")),
+            (outbox.VOICE, outbox.CHAT, outbox.PUSH),
+        )
         self.assertEqual(said[0]["title"], "Done: backup")
         self.desktop.assert_not_called()
         self.push.assert_called_once()

@@ -58,6 +58,12 @@ class OmaDaemon:
             return self._chat_command(name, argument)
         if name == 'approval':
             return self._approval_command(argument)
+        if name == 'notify':  # a notice from a local program (core/inbound.py)
+            from . import inbound
+            return inbound.command(argument)
+        if name == 'display':  # a page on the phone call's screen (core/inbound.py)
+            from . import inbound
+            return inbound.display_command(argument)
         if command == 'activate':
             if self._state != 'listening':
                 return {'state': self._state, 'error': 'A conversation is already starting or active.'}
@@ -180,7 +186,10 @@ class OmaDaemon:
                     await asyncio.to_thread(task_service.get_runtime().expire_confirmations)
                     await asyncio.to_thread(task_service.get_runtime().expire_stale_questions)
                     await asyncio.to_thread(task_service.get_runtime().report_running_progress)
+                    await asyncio.to_thread(task_service.get_runtime().resume_due)
                     from . import conversations
+                    from ..execution import user_tools
+                    await asyncio.to_thread(user_tools.reconcile)  # changed or proposed tools reach the user
                     await asyncio.to_thread(conversations.sync_installs)  # a tool install to approve, in its chat
                 except Exception:
                     log.warning("Approval tidy failed", exc_info=True)
@@ -230,6 +239,11 @@ class OmaDaemon:
             nonlocal heart
             background.append(asyncio.create_task(refresh_updates()))
             background.append(asyncio.create_task(handover()))
+            from . import proactive
+            background.append(asyncio.create_task(proactive.run(self.config)))
+            if getattr(self.config, "spare_quota_enabled", False):
+                from . import spare_quota
+                background.append(asyncio.create_task(spare_quota.run(self.config)))
             if self.config.heartbeat_enabled:
                 self._heart_beat_at = time.monotonic()
                 heart = asyncio.create_task(heartbeat())

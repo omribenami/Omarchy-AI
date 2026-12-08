@@ -246,9 +246,13 @@ def attached(session) -> bool:
         return session in _calls
 
 
-def calls_open() -> bool:
+def calls_open(conversation: str = "") -> bool:
     with _lock:
-        return any(not loop.is_closed() for loop in _calls.values())
+        return any(
+            not loop.is_closed()
+            and (not conversation or _call_conversation(session) == conversation)
+            for session, loop in _calls.items()
+        )
 
 
 def _call_conversation(session) -> str:
@@ -263,10 +267,13 @@ def announce_to_calls(entry: dict) -> bool:
     phone was also said on the living-room speaker, in a conversation a false
     wake word had just opened."""
     with _lock:
-        calls = [(session, loop) for session, loop in _calls.items() if not loop.is_closed()]
+        calls = [
+            (session, loop) for session, loop in _calls.items() if not loop.is_closed()
+        ]
     target = entry.get("for_conversation") or ""
     if target:
-        calls = [call for call in calls if _call_conversation(call[0]) == target] or calls
+        matching = [call for call in calls if _call_conversation(call[0]) == target]
+        calls = matching if entry.get("strict_conversation") else matching or calls
     for session, loop in calls:
         loop.call_soon_threadsafe(session.announce, dict(entry))
     return bool(calls)
