@@ -145,6 +145,16 @@ Rules for every release:
 
 ### Under the hood
 
+- `core/spare_quota.py` (off by default, `spare_quota_enabled`): once a day it
+  reads Claude Code's and Codex's weekly reset times and schedules one
+  unattended maintenance run per agent, 5 hours before its reset. Right
+  before starting it checks that at least 5% of the week is left. The run
+  works in its own git worktree and is stopped at the reset. Its commits
+  become a pull request, or with `spare_quota_push_to_main` they go to main
+  once the CI checks pass, are applied to the running checkout when no
+  conversation is open, and the service restarts (rolled back if it does
+  not come back healthy). The run's summary arrives as a message. Schedules
+  survive restarts; a reset never runs twice.
 - `execution/dispatch.py`: one tool registry (`registry_tools`: built-in,
   MyApi when connected, user tools) and one dispatch path
   (`arun`/`run`: the ToolRunner wrapped in the conversation's InputGuard)
