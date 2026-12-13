@@ -767,6 +767,13 @@ class Engine:
 _engine: Engine | None = None  # the live one (run()); satellite.quiet_now asks it
 
 
+def house_speaker() -> str | None:
+    """The speaker the house's lines are said on (proactive.yaml top-level `speaker`), if set."""
+    engine = _engine
+    speaker = engine.rules.get("speaker") if engine is not None else None
+    return str(speaker) if speaker else None
+
+
 def speaker_quiet(now: float | None = None) -> bool:
     """The house says the speakers keep quiet now (`quiet_when`)."""
     engine = _engine

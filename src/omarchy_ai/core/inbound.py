@@ -15,6 +15,8 @@ its picture are also kept in a phone chat of that name (one per source), and the
 opens it; a reply typed or said in that chat goes to her with the chat's lines, so "resume" there
 reaches the tool that can act on it. `channels` (voice, push, desktop, chat) limits where it may
 go; `wake` lets her start a conversation to say it when none is open (off unless asked for).
+`speaker: true` also has her say it out loud on the house speaker (proactive.yaml `speaker`),
+unless it is quiet hours there (satellite_quiet_hours / quiet_when): then only the other channels.
 
 What a program sends is outside content: the words are fenced as untrusted where the model reads
 them (execution/provenance.py) and the picture is stored as untrusted. `key` delivers a notice at
@@ -108,9 +110,9 @@ def parse(data) -> dict:
     key = str(data.get("key") or "")
     if key and not KEY.match(key):
         raise ValueError("key must be 1-120 characters of A-Z, a-z, 0-9, _ . : @ / -")
-    urgent, wake = data.get("urgent", False), data.get("wake", False)
-    if not isinstance(urgent, bool) or not isinstance(wake, bool):
-        raise ValueError("urgent and wake must be true or false")
+    urgent, wake, speaker = data.get("urgent", False), data.get("wake", False), data.get("speaker", False)
+    if not isinstance(urgent, bool) or not isinstance(wake, bool) or not isinstance(speaker, bool):
+        raise ValueError("urgent, wake and speaker must be true or false")
     channels = data.get("channels")
     if channels is not None and (
         not isinstance(channels, list)
@@ -125,6 +127,7 @@ def parse(data) -> dict:
         "key": key,
         "urgent": urgent,
         "wake": wake,
+        "speaker": speaker,
         "channels": channels,
         "chat": _text(data.get("chat"), CHAT_CHARS, one_line=True),
         "image": _image(data["image"]) if data.get("image") else None,
@@ -242,6 +245,11 @@ def _deliver(notice: dict, key: str) -> tuple[str, ...]:
         "urgent": notice["urgent"],
         "untrusted": origin,
     }
+    if notice.get("speaker") and _say_on_speaker(entry) and wanted and "voice" in wanted:
+        wanted = [c for c in wanted if c != "voice"]  # said aloud already: not again in a conversation
+        if not wanted:
+            log.info("inbound: %s notice %r -> speaker", notice["source"], notice["title"][:80])
+            return (outbox.SPEAKER,)
     names = {
         "voice": outbox.VOICE,
         "push": outbox.PUSH,
@@ -269,6 +277,21 @@ def _deliver(notice: dict, key: str) -> tuple[str, ...]:
         ", ".join(used) or "nowhere",
     )
     return used
+
+
+def _say_on_speaker(entry: dict) -> bool:
+    """Say the notice on the house speaker; False in quiet hours or with no speaker running."""
+    from ..voice import satellite
+    from . import proactive
+
+    host = proactive.house_speaker()
+    try:
+        spoken = satellite.announce({**entry, "speaker": host} if host else dict(entry))
+    except Exception:  # noqa: BLE001 -- the other channels still carry it
+        log.warning("inbound: speaker announce failed", exc_info=True)
+        return False
+    log.info("inbound: %r %s on the speaker", entry["title"][:80], "said" if spoken else "not said (quiet or off)")
+    return spoken
 
 
 def display_command(argument: str) -> dict:

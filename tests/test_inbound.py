@@ -119,6 +119,39 @@ class InboundTests(unittest.TestCase):
         self.assertEqual((self.pushed, self.desktop, self.said), ([], [], []))
         self.assertFalse(inbound.INDEX_PATH.exists())
 
+    def test_speaker_says_it_on_the_house_speaker_and_not_again_in_a_conversation(self):
+        from omarchy_ai.core import proactive
+        from omarchy_ai.voice import satellite
+
+        announced = []
+        outbox.register_voice(lambda: True, self.said.append)
+        with patch.object(proactive, "house_speaker", lambda: "speaker-host"), \
+                patch.object(satellite, "announce", lambda e: announced.append(e) or True):
+            used = inbound.deliver(self.notice(speaker=True, channels=["voice", "desktop"]))
+        [entry] = announced
+        self.assertEqual(entry["speaker"], "speaker-host")
+        self.assertTrue(provenance.fenced(entry["detail"]))
+        self.assertEqual(self.said, [])                   # said aloud once, on the speaker
+        self.assertEqual(used, (outbox.DESKTOP,))
+
+    def test_speaker_in_quiet_hours_falls_back_to_the_other_channels(self):
+        from omarchy_ai.core import proactive
+        from omarchy_ai.voice import satellite
+
+        outbox.register_voice(lambda: True, self.said.append)
+        with patch.object(proactive, "house_speaker", lambda: "speaker-host"), \
+                patch.object(satellite, "announce", lambda e: False):
+            used = inbound.deliver(self.notice(speaker=True, channels=["voice"], chat="", image=None))
+        self.assertEqual(used, (outbox.VOICE,))
+        self.assertEqual(len(self.said), 1)
+
+    def test_speaker_only_notice_is_said_on_the_speaker(self):
+        from omarchy_ai.voice import satellite
+
+        with patch.object(satellite, "announce", lambda e: True):
+            used = inbound.deliver(self.notice(speaker=True, channels=["voice"], chat="", image=None))
+        self.assertEqual(used, (outbox.SPEAKER,))
+
     def test_what_a_program_may_send(self):
         bad = [
             {"title": "no source"},
