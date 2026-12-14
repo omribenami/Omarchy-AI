@@ -401,6 +401,10 @@ def run(name: str, args: dict):
     folder = _approved(name)
     if folder is None:
         return ActionResult(False, f"{name} is not an approved tool (or changed since it was approved)")
+    if name == "forge":
+        from .forge_missions import handoff
+        if (handed := handoff(args)) is not None:
+            return handed
     if problem := _not_a_choice(folder, args):
         return ActionResult(False, f"{name}: {problem}")
     try:
