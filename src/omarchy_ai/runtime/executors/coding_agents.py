@@ -444,6 +444,24 @@ class ClaudeCode(ExternalCodingAgent):
         return str(data.get("result") or "")[-8000:], meta
 
 
+def _codex_choices() -> list[str]:
+    """`-m` and the reasoning effort for Codex missions, from codex_model / codex_reasoning_effort."""
+    try:
+        from ...config import load_config
+
+        config = load_config()
+    except Exception:  # noqa: BLE001 -- Codex's own defaults
+        return []
+    out: list[str] = []
+    model = str(getattr(config, "codex_model", "") or "").strip()
+    effort = str(getattr(config, "codex_reasoning_effort", "") or "").strip()
+    if model:
+        out += ["-m", model]
+    if effort:
+        out += ["-c", f"model_reasoning_effort={json.dumps(effort)}"]
+    return out
+
+
 class Codex(ExternalCodingAgent):
     name = "CODEX"
     binary = "codex"
@@ -467,6 +485,7 @@ class Codex(ExternalCodingAgent):
             "--color",
             "never",
             "--yolo",
+            *_codex_choices(),
             "-o",
             str(last),
             "-",

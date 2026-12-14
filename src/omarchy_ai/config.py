@@ -333,6 +333,9 @@ class Config:
     task_max_steps: int = 12
     task_max_minutes: int = 60
     task_coding_agent_timeout: int = 1200
+    # Codex missions: model and reasoning effort ("" = Codex's own default, ~/.codex/config.toml)
+    codex_model: str = ""
+    codex_reasoning_effort: str = ""
     heartbeat_enabled: bool = True
     heartbeat_seconds: int = 60
 

@@ -602,6 +602,10 @@ def run(name: str, args: dict):
     args, moved = conform(schema, dict(args or {}))
     if moved:
         log.info("Tool %s arguments fitted to its schema: %s", name, ", ".join(moved))
+    if name == "forge":
+        from .forge_missions import handoff
+        if (handed := handoff(args)) is not None:
+            return handed
     if problem := _not_a_choice(folder, args):
         return ActionResult(False, f"{name}: {problem}")
     props = schema.get("properties") or {}
