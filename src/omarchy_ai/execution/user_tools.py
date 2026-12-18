@@ -496,7 +496,7 @@ def _fetch_context(name: str, args: dict) -> None:
         result = run(name, args)
         if result.ok:
             text = result.message
-            if name == "forge":
+            if name == "forge" and not (args.get("operation") == "status" and args.get("brief")):
                 from .forge_references import guidance
                 text = guidance(text)
             with _context_lock:
@@ -602,6 +602,9 @@ def run(name: str, args: dict):
     from .catalog import conform, usage
     spec = _spec(folder)
     schema = spec.get("parameters") if isinstance(spec.get("parameters"), dict) else {}
+    if name == "forge":
+        from .forge_references import normalize
+        args = normalize(args or {})
     args, moved = conform(schema, dict(args or {}))
     if moved:
         log.info("Tool %s arguments fitted to its schema: %s", name, ", ".join(moved))
@@ -636,6 +639,9 @@ def run(name: str, args: dict):
     if name == "forge" and args.get("operation") == "playground":
         from .forge_references import compare_pose
         output = compare_pose(output)
+    elif name == "forge" and args.get("operation") == "status" and args.get("brief"):
+        from .forge_references import guidance
+        output = guidance(output)[:OUTPUT_CHARS]
     return ActionResult(True, output or "done")
 
 

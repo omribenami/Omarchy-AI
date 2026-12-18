@@ -52,6 +52,11 @@ def conflict(args: dict) -> str:
     ids = args.get("model_ids")
     references = ids[1:] if isinstance(ids, list) else []
     scene = args.get("scene")
+    if isinstance(scene, str):
+        try:
+            scene = json.loads(scene)
+        except ValueError:
+            return "Scene unchanged. Supply a valid JSON scene."
     if isinstance(scene, dict) and isinstance(scene.get("refs"), list):
         references.extend(
             r.get("model_id") for r in scene["refs"] if isinstance(r, dict)
@@ -105,3 +110,28 @@ def compare_pose(output: str) -> str:
     if not comparisons:
         return output
     return json.dumps({"assembly_comparison": comparisons, **data}, ensure_ascii=False)
+
+
+def normalize(args: dict) -> dict:
+    """Accept display aliases only for operations that address a screen."""
+    args = dict(args)
+    if "operation" not in args and args.get("action") in (
+        "show",
+        "playground",
+        "viewer",
+    ):
+        args["operation"] = args.pop("action")
+    if (
+        args.get("operation") in ("show", "playground", "viewer")
+        and "target" not in args
+    ):
+        display = args.get("display")
+        if isinstance(display, str) and display.casefold() in (
+            "projector",
+            "tablet",
+            "phone",
+            "pc",
+            "all",
+        ):
+            args["target"] = args.pop("display").casefold()
+    return args

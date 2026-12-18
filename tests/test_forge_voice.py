@@ -121,6 +121,21 @@ class ReviewApprovalTests(unittest.TestCase):
 
 
 class ReferenceTests(unittest.TestCase):
+    def test_display_aliases_preserve_explicit_targets(self):
+        from omarchy_ai.execution.forge_references import normalize
+
+        self.assertEqual(
+            normalize({"action": "show", "display": "Projector"}),
+            {"operation": "show", "target": "projector"},
+        )
+        self.assertEqual(
+            normalize({"operation": "show", "display": "pc", "target": "phone"})[
+                "target"
+            ],
+            "phone",
+        )
+        self.assertNotIn("target", normalize({"operation": "print", "display": "pc"}))
+
     def test_rejected_reference_cannot_return_by_title_id_or_label(self):
         from omarchy_ai.execution import forge_references as refs
 
@@ -133,6 +148,7 @@ class ReferenceTests(unittest.TestCase):
         }
         with patch.object(refs, "identities", return_value=data):
             for args in [
+                {"operation": "playground", "scene": '{"refs":[{"model_id":"m_old"}]}'},
                 {"operation": "show", "model_ids": ["m_frame", " Camera Base "]},
                 {
                     "operation": "playground",
