@@ -192,6 +192,9 @@ def _normalize(args: dict, tools: dict[str, dict]) -> tuple[str, dict]:
     for key, value in args.items():
         if key not in ("name", "args", "request") and key in props:
             given.setdefault(key, value)
+    if name == "forge":
+        from .forge_references import normalize
+        given = normalize(given)
     return name, given
 
 

@@ -401,6 +401,11 @@ def run(name: str, args: dict):
     folder = _approved(name)
     if folder is None:
         return ActionResult(False, f"{name} is not an approved tool (or changed since it was approved)")
+    if name == "forge":
+        from .forge_references import conflict, normalize
+        args = normalize(args)
+        if problem := conflict(args):
+            return ActionResult(False, problem)
     if problem := _not_a_choice(folder, args):
         return ActionResult(False, f"{name}: {problem}")
     try:
@@ -412,4 +417,10 @@ def run(name: str, args: dict):
     output = (done.stdout.strip() or done.stderr.strip())[:OUTPUT_CHARS]
     if done.returncode:
         return ActionResult(False, f"{name} failed (exit {done.returncode}): {output or 'no output'}")
+    if name == "forge":
+        from .forge_references import compare_pose, guidance
+        if args.get("operation") == "playground":
+            output = compare_pose(output)
+        elif args.get("operation") == "status" and args.get("brief"):
+            output = guidance(output)[:OUTPUT_CHARS]
     return ActionResult(True, output or "done")
