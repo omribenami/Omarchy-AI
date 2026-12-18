@@ -1,16 +1,6 @@
-"""Forge jobs that go to a coding agent instead of the live assistant (the user, 2026-12-13):
+"""Route Forge designs, revisions and assembly checks through configured Codex missions.
 
-- creating a new model (forge `design` / `generate`): Codex, which always runs with --yolo
-  (runtime/executors/coding_agents.py; model and effort from codex_model / codex_reasoning_effort),
-  with the design brief CONFIG_DIR/forge-design-brief.md filled in;
-- showing a model together with another object to see whether it fits and works (a `playground`
-  call that composes references or checks the fit): Claude Code, with CONFIG_DIR/forge-fit-brief.md.
-  The live assistant had not been good enough at seating parts by herself.
-
-The briefs are local files: they name this house's printer and programs. Without one the call runs
-as it was. A brief is a str.format template with {request} (what the user said), {name} and
-{call} (the assistant's call, as JSON). It should not name a coding agent: start_task would read
-the name as the user's choice of agent.
+Local briefs describe the printer and tools. Without a brief Forge handles the call directly.
 """
 
 from __future__ import annotations
@@ -25,14 +15,17 @@ log = logging.getLogger(__name__)
 
 DESIGN_BRIEF = CONFIG_DIR / "forge-design-brief.md"
 FIT_BRIEF = CONFIG_DIR / "forge-fit-brief.md"
-DESIGN_OPS = frozenset({"design", "generate"})
-DESIGN_AGENT, FIT_AGENT = "codex", "claude_code"
-AGENT_LABELS = {"codex": "Codex", "claude_code": "Claude Code"}
+DESIGN_OPS = frozenset({"design", "generate", "edit_design"})
+MAX_GOAL = 4000
 
 
 def mission(args: dict) -> str:
-    """"design", "fit" or "" for a forge call."""
+    """Classify design and fit calls that need a mission."""
     op = str(args.get("operation") or "")
+    if args.get("operation") == "edit_design" and not all(
+        str(args.get(key) or "").strip() for key in ("model_id", "instruction")
+    ):
+        return ""
     if op in DESIGN_OPS:
         return "design"
     if op != "playground" or args.get("clear"):
@@ -57,7 +50,9 @@ def _said() -> str:
     try:
         from ..core import conversations
 
-        lines = conversations.user_lines_before(conversations.CURRENT.get(), time.time() + 1, limit=3)
+        lines = conversations.user_lines_before(
+            conversations.CURRENT.get(), time.time() + 1, limit=16, window=12 * 3600
+        )
     except Exception:  # noqa: BLE001 -- the call's own description still says what to make
         log.debug("forge mission: no conversation lines", exc_info=True)
         return ""
@@ -71,12 +66,40 @@ def goal(kind: str, args: dict, said: str = "") -> str:
         template = path.read_text()
     except OSError:
         return ""
-    asked = str(args.get("description") or args.get("prompt") or args.get("instruction") or "").strip()
-    request = "\n".join(part for part in (said.strip(), f"(The assistant's summary: {asked})" if asked else "") if part)
+    asked = str(
+        args.get("description") or args.get("prompt") or args.get("instruction") or ""
+    ).strip()
     call = {k: v for k, v in args.items() if v not in (None, "", [], {})}
-    values = {"request": request or asked or "(not given)", "name": str(args.get("name") or "").strip() or "(choose one)",
-              "call": json.dumps(call, ensure_ascii=False)}
-    return template.format_map(_Blank(values)).strip()[:4000]
+    values = _Blank(
+        name=str(args.get("name") or "").strip() or "(choose one)",
+        call=json.dumps(call, ensure_ascii=False),
+    )
+    revision = ""
+    if args.get("operation") == "edit_design":
+        revision = (
+            f"REVISION of Forge model {args.get('model_id')}. Inspect the original, "
+            "preserve unchanged interfaces and save a separate version.\n"
+        )
+    summary = f"(The assistant's summary: {asked})" if asked else ""
+
+    def render(history: str) -> str:
+        values["request"] = "\n".join(filter(None, (history, summary))) or "(not given)"
+        return revision + template.format_map(values).strip()
+
+    # Reserve the complete tool request and verification instructions before adding history.
+    history = said.strip()
+    while len(text := render(history)) > MAX_GOAL:
+        if not history:
+            raise ValueError(
+                "Forge brief and request exceed 4000 characters. Shorten the request or brief."
+            )
+        lines = history.splitlines()
+        if len(lines) > 2:
+            del lines[1]  # retain the original spec and latest corrections
+            history = "\n".join(lines)
+        else:
+            history = history[len(text) - MAX_GOAL :]
+    return text
 
 
 class _Blank(dict):
@@ -89,26 +112,37 @@ def handoff(args: dict):
     kind = mission(args)
     if not kind:
         return None
-    text = goal(kind, args, _said())
+    try:
+        text = goal(kind, args, _said())
+    except ValueError as exc:
+        from .actions import ActionResult
+
+        return ActionResult(False, str(exc))
     if not text:
         return None
     from ..runtime.service import start_task
 
-    agent = DESIGN_AGENT if kind == "design" else FIT_AGENT
-    result = start_task({"goal": text, "agent": agent})
-    log.info("forge %s handed to %s: %s", args.get("operation"), agent, "started" if result.ok else result.message[:200])
+    result = start_task({"goal": text, "agent": "codex"})
+    log.info(
+        "forge %s handed to %s: %s",
+        args.get("operation"),
+        "codex",
+        "started" if result.ok else result.message[:200],
+    )
     if not result.ok:
         return result
     try:
         data = json.loads(result.message)
     except ValueError:
         return result
-    who = AGENT_LABELS.get(agent, agent)
     data["handoff"] = (
-        f"Not done by you: this {'design' if kind == 'design' else 'fit check'} went to {who} as task "
-        f"{data.get('task_id')}, which " + (
+        f"Not done by you: this {'design' if kind == 'design' else 'fit check'} went to Codex as task "
+        f"{data.get('task_id')}, which "
+        + (
             "designs the model, checks it and adds it to the Forge library."
-            if kind == "design" else "composes the parts in the playground, measures the fit and shows it.")
+            if kind == "design"
+            else "composes the parts in the playground, measures the fit and shows it."
+        )
         + " Tell the user in one sentence; the result comes back when the task ends."
     )
     result.message = json.dumps(data, ensure_ascii=False)
