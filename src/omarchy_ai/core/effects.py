@@ -1,18 +1,18 @@
 """The side-effect journal: every external or irreversible change goes through here.
 
-An email sent, a MyApi write, a file written, a scheduled action's step, a
+An email sent, a Composio write, a file written, a scheduled action's step, a
 Task Runtime command at ELEVATED or above: each is recorded *before* it is
 dispatched and updated after, so a crash can never leave us not knowing
 whether it may have happened, and a retry of the same logical action never
 does it twice.
 
-    result = effects.perform("myapi_execute", "GMAIL_SEND_EMAIL", arguments,
+    result = effects.perform("composio", "GMAIL_SEND_EMAIL", arguments,
                              lambda key: send(arguments, idempotency_key=key),
-                             target="gmail:GMAIL_SEND_EMAIL")
+                             target="GMAIL_SEND_EMAIL")
 
 The idempotency key is sha256(origin_id, tool, canonical args). origin_id
 names what caused the action -- the user turn (execution/verified_input.py's
-InputGuard), the pending action (execution/myapi_agent.decide), the agenda
+InputGuard), the pending action (execution/decisions.decide), the agenda
 run and step (core/agenda.py), the task, step and occurrence of a command
 (runtime/runtime.py) -- and is set with `with effects.origin(...)` or passed
 in. With no origin there is nothing to be a retry of: the call gets a fresh
@@ -180,7 +180,7 @@ def _owner_alive(entry: dict, key: str) -> bool:
 
 def _masked(value: Any) -> Any:
     """`value` with saved secrets masked (a password a command printed, a
-    vault token in a MyApi answer). Never fails: the record matters more."""
+    vault token in a service's answer). Never fails: the record matters more."""
     try:
         from ..execution.passwords import redact_value
 

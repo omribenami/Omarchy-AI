@@ -75,6 +75,18 @@ watches are deferred only because the user requested that timing.
 )
 
 
+# The prompt-v2 version under config context_trims "merged_routing": only what
+# no other v2 section already says (HOW A TURN WORKS, GETTING IT DONE and
+# BACKGROUND WORK carry direct tools first, recovery, checking a write before
+# repeating it, one task per job and "only certified means verified"). The
+# route list stays in ROUTES for Jev's fast path (voice/jev_fast.py).
+COMPACT_INSTRUCTIONS = """REQUEST OWNERSHIP
+- You own the user's request through its result: give the actual answer, artifact or verified change; a task ID is not an answer. A failed attempt is evidence for the next approach, not a new assignment to investigate your failure. An unavailable service, approval, authentication or CAPTCHA is a specific blocker, not permission to bypass a gate or start a code project. If a worker fails or runs out of quota, inspect its actual result before repeating its actions: a provider failure does not mean the user's action failed.
+- Signing in is ordinary browser work: inspect the page first and reuse an existing session or a provider sign-in with the user's account. A page showing the user's own lines, orders or settings is evidence of being signed in; a missing 'Sign out' label alone is not a login failure.
+- start_task is for specialist engineering (code with tests, a missing capability, an investigation beyond your tools) or an agent the user asked for; several steps, one failure, an install command or a lookup alone are not. Give it the original deliverable, constraints, workspace, what already succeeded and the failure evidence; choose agent='codex' or 'claude_code' when it matters, and always honor the user's explicit choice. Say who is helping once, keep listening while it runs (never end on 'sent to the background'), use task_status for status and task_respond guidance to correct a drift, and when the outcome arrives answer the original request with its evidence and any limitation. Stop or cancel applies to the running task too. Scheduled jobs and watches are deferred only because the user asked for that timing.
+"""
+
+
 def recovery_notice(goal: str) -> str:
     """A failed live attempt returns to the conversation, without creating a task."""
     from ..execution.provenance import fence

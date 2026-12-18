@@ -5,22 +5,21 @@ and runs its kind (a reminder, an action, a command...) when its event is
 seen. Code owns every check; no model decides whether an event happened.
 
     file_changed    a file or folder changed (stat polling, no inotify)
-    email           a new Gmail message matches a query (MyApi, read-only)
     process_exited  a process matching a name or pid is no longer running
     device_online   a host answers a ping, or a check command exits 0
-    calendar        a calendar event starts within `lead_minutes` (MyApi)
+
+The email and calendar events read Gmail and Google Calendar through MyApi;
+they went with it (2026-12-15). A job still waiting on one is reported as
+unavailable at each check instead of firing.
 
 Every trigger is:
 - deduped: what was already there when it was made never fires (a file's
-  first state, the messages already matching); an email or a calendar event
-  fires once, by its id, kept in triggers.json (core/statefile.py);
+  first state), kept in triggers.json (core/statefile.py);
 - debounced: events seen within `debounce_minutes` of each other come as one
   firing once the source has been quiet that long (a file being written
   fires once it settles, a flapping device once);
 - quiet-hours aware: during `quiet_hours` ('22:00-07:00') events are held and
-  fire when they end (`quiet` 'hold', the default) or are dropped ('drop');
-- rate-limited: MyApi polls are at least POLL_FLOOR_MYAPI minutes apart per
-  trigger and MYAPI_MIN_GAP seconds apart across all of them.
+  fire when they end (`quiet` 'hold', the default) or are dropped ('drop').
 
 A firing is at most once: the trigger's state is saved before the job runs.
 """
@@ -33,7 +32,6 @@ import os
 from pathlib import Path
 import re
 import subprocess
-import threading
 import time
 from typing import Any, Callable
 
@@ -42,40 +40,26 @@ from . import statefile
 
 STATE_PATH = STATE_DIR / "triggers.json"
 STATE_VERSION = 1
-EVENTS = ("file_changed", "email", "process_exited", "device_online", "calendar")
-# Minutes between checks, by event. MyApi ones never faster than the floor.
+EVENTS = ("file_changed", "process_exited", "device_online")
+RETIRED = frozenset({"email", "calendar"})  # MyApi's, gone with it (2026-12-15)
+# Minutes between checks, by event.
 POLL_MINUTES = {
     "file_changed": 1.0,
-    "email": 5.0,
     "process_exited": 1.0,
     "device_online": 2.0,
-    "calendar": 5.0,
 }
-POLL_FLOOR_MYAPI = 5.0
-MYAPI_MIN_GAP = 30.0  # seconds between any two trigger polls of MyApi, in this process
 DEBOUNCE_MINUTES = {
     "file_changed": 1.0,
-    "email": 0.0,
     "process_exited": 0.0,
     "device_online": 2.0,
-    "calendar": 0.0,
 }
 # Without `repeat`, these stop after their first firing ("tell me when the
 # build exits"); the others keep going until cancelled.
 ONCE_BY_DEFAULT = frozenset({"process_exited", "device_online"})
-CALENDAR_LEAD_MINUTES = 10.0
-CALENDAR_LATE_SECONDS = (
-    15 * 60
-)  # an event that started this long ago is no longer "starting"
-EMAIL_MAX = 10
 SEEN_MAX = 500
 PENDING_MAX = 20
 PROBE_TIMEOUT = 30
-MYAPI_EVENTS = frozenset({"email", "calendar"})
 _QUIET = re.compile(r"^\s*(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})\s*$")
-
-_myapi_lock = threading.Lock()
-_myapi_last = [0.0]  # monotonic time of the last MyApi poll
 
 
 class Unavailable(Exception):
@@ -120,7 +104,7 @@ def parse(raw: Any) -> dict:
             raw = json.loads(raw)
         except ValueError:
             raise ValueError(
-                'on must be an object like {"event": "email", "query": "from:x"}'
+                'on must be an object like {"event": "file_changed", "path": "~/x"}'
             ) from None
     if not isinstance(raw, dict):
         raise ValueError("on must be an object with `event`")
@@ -132,10 +116,6 @@ def parse(raw: Any) -> dict:
         spec["path"] = _clean(raw.get("path"), 1000)
         if not spec["path"]:
             raise ValueError("on.path is required for file_changed")
-    elif event == "email":
-        spec["query"] = _clean(raw.get("query"), 500)
-        if not spec["query"]:
-            raise ValueError("on.query (a Gmail search) is required for email")
     elif event == "process_exited":
         spec["process"] = _clean(raw.get("process"), 200)
         if not spec["process"]:
@@ -151,10 +131,6 @@ def parse(raw: Any) -> dict:
         if host and not re.fullmatch(r"[A-Za-z0-9._:-]+", host):
             raise ValueError("on.host must be a host name or address")
         spec["host" if host else "check"] = host or check
-    elif event == "calendar":
-        spec["lead_minutes"] = _minutes(
-            raw.get("lead_minutes", CALENDAR_LEAD_MINUTES), "lead_minutes", 0, 24 * 60
-        )
     if raw.get("debounce_minutes") not in (None, ""):
         spec["debounce_minutes"] = _minutes(
             raw["debounce_minutes"], "debounce_minutes", 0, 24 * 60
@@ -172,13 +148,10 @@ def parse(raw: Any) -> dict:
 
 
 def poll_minutes(spec: dict, asked: Any = None) -> float:
-    """Minutes between checks: the asked pace, never under a MyApi floor."""
-    minutes = (
+    """Minutes between checks: the asked pace, at least a minute."""
+    return (
         POLL_MINUTES[spec["event"]] if asked in (None, "") else max(float(asked), 1.0)
     )
-    if spec["event"] in MYAPI_EVENTS:
-        minutes = max(minutes, POLL_FLOOR_MYAPI)
-    return minutes
 
 
 def once_by_default(spec: dict) -> bool:
@@ -186,23 +159,26 @@ def once_by_default(spec: dict) -> bool:
 
 
 def untrusted(spec: dict) -> bool:
-    """Whether a firing's text came from someone else (an email, an event)."""
-    return spec["event"] in MYAPI_EVENTS
+    """Whether a firing's text came from someone else (a retired email or
+    calendar trigger's); none of today's events carries another's words."""
+    return spec["event"] in RETIRED
 
 
 def describe(spec: dict) -> str:
     event = spec["event"]
     what = {
         "file_changed": lambda: f"when {spec['path']} changes",
-        "email": lambda: f"when a new email matches {spec['query']!r}",
+        "email": lambda: (
+            f"when a new email matches {spec.get('query')!r} (retired with MyApi)"
+        ),
         "process_exited": lambda: f"when process {spec['process']!r} exits",
         "device_online": lambda: (
             f"when {spec.get('host') or 'the check command'} comes online"
         ),
         "calendar": lambda: (
-            f"{spec['lead_minutes']:g} min before each calendar event starts"
+            f"{spec.get('lead_minutes', 10):g} min before each calendar event starts (retired with MyApi)"
         ),
-    }[event]()
+    }.get(event, lambda: f"on {event}")()
     if spec.get("quiet_hours"):
         what += f"; quiet hours {spec['quiet_hours']} ({'held until they end' if spec['quiet'] == 'hold' else 'dropped'})"
     return what
@@ -334,134 +310,10 @@ def _observe_device(spec: dict, state: dict, now: float) -> list[str]:
     return [f"{name} came online"] if not before else []
 
 
-def _myapi_turn() -> None:
-    """Rate limit across every MyApi trigger in this process."""
-    from .. import myapi
-
-    if not myapi.is_connected():
-        raise Unavailable("MyApi is not connected")
-    with _myapi_lock:
-        now = time.monotonic()
-        if now - _myapi_last[0] < MYAPI_MIN_GAP:
-            raise Unavailable("rate-limited; next check soon")
-        _myapi_last[0] = now
-
-
-def _remember(state: dict, keys: list[str]) -> None:
-    seen = state.setdefault("seen", [])
-    seen.extend(k for k in keys if k not in seen)
-    del seen[:-SEEN_MAX]
-
-
-def _observe_email(spec: dict, state: dict, now: float) -> list[str]:
-    _myapi_turn()
-    from .. import myapi
-    from ..execution.actions.myapi_tools import (
-        _gmail_digest,
-        _gmail_execute,
-        _gmail_messages,
-    )
-
-    try:
-        # The exact query, never the broadened fallbacks myapi_gmail_search tries.
-        result = _gmail_execute(
-            "GMAIL_FETCH_EMAILS",
-            {
-                "query": spec["query"],
-                "max_results": EMAIL_MAX,
-                "include_payload": False,
-            },
-        )
-    except myapi.MyApiError as exc:
-        raise Unavailable(f"Gmail search failed: {exc}") from exc
-    messages = [
-        m for m in _gmail_digest(_gmail_messages(result)) if m.get("message_id")
-    ]
-    baseline = "seen" not in state
-    seen = set(state.get("seen") or [])
-    new = [m for m in messages if str(m["message_id"]) not in seen]
-    _remember(state, [str(m["message_id"]) for m in messages])
-    if baseline:
-        return []  # what already matched when the trigger was made is not new
-    return [
-        f"email from {m.get('from') or 'someone'}: {str(m.get('subject') or '(no subject)')[:150]}"
-        for m in reversed(new)
-    ]  # oldest first
-
-
-def _event_start(item: dict) -> float | None:
-    start = item.get("start")
-    text = start.get("dateTime") if isinstance(start, dict) else None
-    if not isinstance(text, str):
-        return None  # all-day events have no start time to be told about
-    from datetime import datetime
-
-    try:
-        return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
-    except ValueError:
-        return None
-
-
-def _observe_calendar(spec: dict, state: dict, now: float) -> list[str]:
-    _myapi_turn()
-    from datetime import datetime, timezone
-    from .. import myapi
-
-    def stamp(t: float) -> str:
-        return datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-    lead = 60 * float(spec["lead_minutes"])
-    try:
-        result = myapi.MyApiClient().call_service(
-            "googlecalendar",
-            "/calendar/v3/calendars/primary/events",
-            "GET",
-            query={
-                "timeMin": stamp(now - CALENDAR_LATE_SECONDS),
-                "timeMax": stamp(now + lead + 60),
-                "singleEvents": True,
-                "orderBy": "startTime",
-                "maxResults": 20,
-            },
-        )
-    except myapi.MyApiError as exc:
-        raise Unavailable(f"calendar read failed: {exc}") from exc
-    items = _calendar_items(result)
-    seen = set(state.get("seen") or [])
-    events, keys = [], []
-    for item in items:
-        start = _event_start(item)
-        if start is None or not now - CALENDAR_LATE_SECONDS <= start <= now + lead:
-            continue
-        key = f"{item.get('id')}@{start:.0f}"  # a moved event is a new one
-        if key in seen:
-            continue
-        keys.append(key)
-        events.append(
-            f"{str(item.get('summary') or 'an event')[:150]} starts at "
-            f"{time.strftime('%H:%M', time.localtime(start))}"
-        )
-    _remember(state, keys)
-    return events
-
-
-def _calendar_items(value: object) -> list[dict]:
-    if isinstance(value, dict):
-        if isinstance(value.get("items"), list):
-            return [i for i in value["items"] if isinstance(i, dict)]
-        for child in value.values():
-            found = _calendar_items(child)
-            if found:
-                return found
-    return []
-
-
 OBSERVERS: dict[str, Callable[[dict, dict, float], list[str]]] = {
     "file_changed": _observe_file,
-    "email": _observe_email,
     "process_exited": _observe_process,
     "device_online": _observe_device,
-    "calendar": _observe_calendar,
 }
 
 
@@ -504,7 +356,12 @@ def check(job: dict, now: float) -> tuple[list[str] | None, str]:
     spec = job["on"]
     state = _state(job["id"])
     try:
-        events = OBSERVERS[spec["event"]](spec, state, now)
+        observer = OBSERVERS.get(spec["event"])
+        if observer is None:
+            raise Unavailable(
+                f"the {spec['event']} trigger was retired with MyApi; schedule it again another way"
+            )
+        events = observer(spec, state, now)
         note = "checked"
     except Unavailable as exc:
         events, note = [], f"source unavailable: {str(exc)[:200]}"

@@ -25,16 +25,6 @@ def _isolated() -> bool:
     return all(Path(d).resolve().is_relative_to(root) for d in dirs)
 
 
-def _use_fake_myapi(url: str) -> None:
-    from fakes.myapi_server import fake_identity
-    from omarchy_ai.config import MYAPI_IDENTITY_PATH
-    from omarchy_ai.myapi import client
-
-    client.BASE_URL = url
-    if not MYAPI_IDENTITY_PATH.exists():
-        client._write_json_0600(MYAPI_IDENTITY_PATH, fake_identity())
-
-
 def main() -> None:
     if not _isolated():
         print(
@@ -45,8 +35,6 @@ def main() -> None:
     import no_live_desktop  # noqa: F401  (no desktop commands or keyring here either)
     from omarchy_ai.core.crashpoints import CRASH_EXIT_CODE, CrashpointHit
 
-    if url := os.environ.get("OMARCHY_CHAOS_MYAPI_URL"):
-        _use_fake_myapi(url)
     target, payload = sys.argv[1], json.loads(sys.argv[2])
     module, _, name = target.partition(":")
     func = getattr(importlib.import_module(module), name)

@@ -2,6 +2,7 @@
 state and its card, and the user's check / resend / drop. The kill-and-restart
 cases are in tests/chaos/test_recovery.py."""
 
+import json
 import tempfile
 import time
 import unittest
@@ -10,12 +11,14 @@ from unittest import mock
 
 import no_live_desktop  # noqa: F401 -- run alone too: no real notification, push or desktop command
 from omarchy_ai.core import conversations, effects, pending_actions
-from omarchy_ai.execution import myapi_agent
+from omarchy_ai.execution import actions, composio_agent, decisions, runner
 from omarchy_ai.execution.actions import ActionResult
 from omarchy_ai.runtime import service
 from test_effects import use_journal_in
 
 ARGS = {"recipient_email": "someone@example.com", "subject": "Hi", "body": "Hi."}
+# A prepared service change, as composio_agent._prepare holds it.
+CHANGE = {"tool_slug": "GMAIL_SEND_EMAIL", "arguments": ARGS}
 
 
 class RecoveryCase(unittest.TestCase):
@@ -40,8 +43,7 @@ class RecoveryCase(unittest.TestCase):
                 "_notify",
                 lambda t, b, c: self.notified.append((t, b, c)),
             ),
-            (myapi_agent, "_worked", lambda action, raw: True),
-            (myapi_agent, "_sent_check", lambda action: None),
+            (runner, "default_runner", lambda: runner.ToolRunner()),
             (conversations, "_task_lookup", lambda: lambda task_id: None),
             (conversations, "sync_installs", lambda: None),
         ):
@@ -50,17 +52,34 @@ class RecoveryCase(unittest.TestCase):
             self.addCleanup(patcher.stop)
         self.cid = conversations.create("phone-text")
 
-    def prepare(self, method="GMAIL_SEND_EMAIL"):
+    def prepare(self, legacy=False):
+        if legacy:  # prepared for MyApi before it was removed: no tool
+            return pending_actions.create(
+                {
+                    "service": "gmail",
+                    "method": "GMAIL_SEND_EMAIL",
+                    "title": "Send email",
+                    "fields": [],
+                    "arguments": ARGS,
+                    "conversation": self.cid,
+                }
+            )
         return pending_actions.create(
             {
-                "service": "gmail",
-                "method": method,
+                "service": "composio",
+                "method": "GMAIL_SEND_EMAIL",
+                "tool": "composio_execute",
                 "title": "Send email",
                 "fields": [],
-                "arguments": ARGS,
+                "arguments": CHANGE,
                 "conversation": self.cid,
+                "tap_only": True,
             }
         )
+
+    def service(self, run):
+        """composio_execute replaced by `run` (args -> ActionResult)."""
+        return mock.patch.dict(actions.ACTIONS, {"composio_execute": run})
 
     def edit(self, aid, **fields):
         with pending_actions._locked() as doc:
@@ -82,7 +101,7 @@ class RecoveryCase(unittest.TestCase):
         with effects._index() as doc:
             effects._entries(doc.data)[key] = {
                 "effect_id": "e1",
-                "kind": "myapi_execute",
+                "kind": "composio_execute",
                 "tool": "GMAIL_SEND_EMAIL",
                 "target": "gmail:GMAIL_SEND_EMAIL",
                 "args_hash": "",
@@ -97,15 +116,11 @@ class RecoveryCase(unittest.TestCase):
 
 class ExpiryTests(RecoveryCase):
     def test_new_actions_carry_their_expiry_and_cards_show_it(self):
-        with mock.patch.object(myapi_agent, "_fields", return_value=("Send email", [])):
-            myapi_agent._prepare(
-                "gmail",
-                {"name": "GMAIL_SEND_EMAIL"},
-                ARGS,
-                "send it",
-                [],
-                self.cid,
-            )
+        token = conversations.CURRENT.set(self.cid)
+        try:
+            composio_agent._prepare(CHANGE)
+        finally:
+            conversations.CURRENT.reset(token)
         (aid,) = pending_actions._load()
         action = pending_actions.get(aid)
         self.assertAlmostEqual(
@@ -113,7 +128,6 @@ class ExpiryTests(RecoveryCase):
         )
         (card,) = self.cards()
         self.assertEqual(card["expires_at"], action["expires_at"])
-        self.assertIn("waits for your OK until", card["text"])
 
     def test_an_old_file_without_expires_at_gets_the_old_rule(self):
         aid = self.prepare()
@@ -135,8 +149,8 @@ class ExpiryTests(RecoveryCase):
         self.assertEqual(self.cards()[-1]["status"], "waiting")
         self.edit(aid, expires_at=time.time() - 1)
         self.assertEqual(self.cards()[-1]["status"], "done")
-        with mock.patch.object(myapi_agent, "_call") as call:
-            ok, message = myapi_agent.decide(aid, True, "on the phone")
+        with mock.patch.object(decisions, "_run_tool") as call:
+            ok, message = decisions.decide(aid, True, "on the phone")
         self.assertFalse(ok)
         self.assertIn("expired", message)
         call.assert_not_called()
@@ -186,7 +200,7 @@ class RunningTests(RecoveryCase):
         self.assertEqual(pending_actions.get(aid)["status"], "running")
 
     def test_an_old_file_without_a_claimer_waits_two_minutes(self):
-        aid = self.prepare()
+        aid = self.prepare(legacy=True)
         self.edit(aid, status="running", created=time.time() - 60)
         self.assertEqual(pending_actions.recover(), [])
         self.edit(aid, created=time.time() - pending_actions.STALE_RUNNING_SECONDS - 1)
@@ -207,15 +221,24 @@ class RunningTests(RecoveryCase):
         self.edit(aid, status="running", owner={"pid": 1, "start": "gone"})
         with effects.origin(f"pending:{aid}"):
             effects.perform(
-                "myapi_execute",
+                "composio_execute",
                 "GMAIL_SEND_EMAIL",
-                {"service": "gmail", "arguments": ARGS},
+                CHANGE,
                 lambda key: ActionResult(True, '{"id": "m1"}'),
             )
         (changed,) = pending_actions.recover()
         self.assertEqual((changed["status"], changed["outcome"]), ("done", "done"))
         self.assertEqual(changed["result"], {"ok": True, "message": '{"id": "m1"}'})
         self.assertEqual(self.cards()[-1]["event"], "certified")
+
+
+class LegacyActionTests(RecoveryCase):
+    def test_a_send_prepared_for_myapi_fails_and_is_asked_for_again(self):
+        aid = self.prepare(legacy=True)
+        ok, message = decisions.decide(aid, True, "on the phone")
+        self.assertFalse(ok)
+        self.assertIn("no longer exists", message)
+        self.assertEqual(pending_actions.get(aid)["outcome"], "failed")
 
 
 class UncertainTests(RecoveryCase):
@@ -237,8 +260,8 @@ class UncertainTests(RecoveryCase):
     def test_a_plain_send_never_resends(self):
         aid = self.prepare()
         self.make_uncertain(aid)
-        with mock.patch.object(myapi_agent, "_call") as call:
-            ok, message = myapi_agent.decide(aid, True, "on the phone")
+        with mock.patch.object(decisions, "_run_tool") as call:
+            ok, message = decisions.decide(aid, True, "on the phone")
         self.assertFalse(ok)
         self.assertIn("Resend", message)
         call.assert_not_called()
@@ -247,52 +270,61 @@ class UncertainTests(RecoveryCase):
     def test_cancel_drops_it(self):
         aid = self.prepare()
         self.make_uncertain(aid)
-        self.assertTrue(myapi_agent.decide(aid, False, "on the phone")[0])
+        self.assertTrue(decisions.decide(aid, False, "on the phone")[0])
         self.assertEqual(pending_actions.get(aid)["outcome"], "dropped")
         self.assertEqual(self.cards()[-1]["status"], "done")
 
     def test_resend_uses_a_new_origin(self):
         aid = self.prepare()
         self.make_uncertain(aid)
-        with mock.patch.object(
-            myapi_agent, "_call", return_value=ActionResult(True, "{}")
-        ) as call:
-            ok, _ = myapi_agent.resolve(aid, "resend", "on the phone")
+        origins = []
+        with self.service(
+            lambda args: (
+                origins.append(effects.ORIGIN.get()) or ActionResult(True, "{}")
+            )
+        ):
+            ok, _ = decisions.resolve(aid, "resend", "on the phone")
         self.assertTrue(ok)
-        origin = call.call_args.kwargs["origin"]
+        (origin,) = origins
         self.assertTrue(origin.startswith(f"pending:{aid}:resend:1:"), origin)
         self.assertEqual(pending_actions.get(aid)["outcome"], "done")
 
-    def test_check_finds_it_in_sent(self):
+    def test_check_points_the_user_at_the_service_and_keeps_it_open(self):
         aid = self.prepare()
         self.make_uncertain(aid)
-        with mock.patch.object(myapi_agent, "_sent_check", return_value=None):
-            self.assertFalse(myapi_agent.resolve(aid, "check", "on the phone")[0])
+        ok, message = decisions.resolve(aid, "check", "on the phone")
+        self.assertFalse(ok)
+        self.assertIn("resend or drop", message)
         self.assertEqual(pending_actions.get(aid)["status"], "uncertain")
-        with mock.patch.object(
-            myapi_agent, "_sent_check", return_value="Sent ✓ to someone@example.com"
-        ):
-            self.assertTrue(myapi_agent.resolve(aid, "check", "on the phone")[0])
-        self.assertEqual(pending_actions.get(aid)["outcome"], "sent")
 
     def test_a_live_send_with_no_answer_becomes_uncertain(self):
         aid = self.prepare()
 
-        def no_answer(service_, method, args, origin=""):
-            with effects.origin(origin):
-                return effects.perform(
-                    "myapi_execute",
-                    method,
-                    {"service": service_, "arguments": args},
-                    lambda key: (_ for _ in ()).throw(
-                        effects.Uncertain(ActionResult(False, "timed out"))
-                    ),
-                )
+        def no_answer(args):
+            return effects.perform(
+                "composio_execute",
+                args["tool_slug"],
+                args,
+                lambda key: (_ for _ in ()).throw(
+                    effects.Uncertain(
+                        ActionResult(
+                            False,
+                            json.dumps(
+                                {
+                                    "effect_id": "e1",
+                                    "status": "uncertain",
+                                    "message": "timed out",
+                                }
+                            ),
+                        )
+                    )
+                ),
+            )
 
-        with mock.patch.object(myapi_agent, "_call", side_effect=no_answer):
-            ok, message = myapi_agent.decide(aid, True, "on the phone")
+        with self.service(no_answer):
+            ok, message = decisions.decide(aid, True, "on the phone")
         self.assertFalse(ok)
-        self.assertIn("may have sent", message)
+        self.assertIn("may have run", message)
         self.assertEqual(pending_actions.get(aid)["status"], "uncertain")
         self.assertEqual(self.cards()[-1]["kind"], "uncertain")
 

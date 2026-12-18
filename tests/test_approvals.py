@@ -1,5 +1,5 @@
-"""The one approval policy (core/approvals.py, plan 2.4): sends go to a confirm
-card and dispatch only with an approval of their exact arguments; destructive
+"""The one approval policy (core/approvals.py, plan 2.4): a service change
+waits on a confirm card and runs once, on an approval that counts; destructive
 actions need a tap; a spoken yes counts only from a verified speaker in an
 untainted conversation, never for HIGH risk."""
 
@@ -14,7 +14,6 @@ from pathlib import Path
 from unittest import mock
 
 from fakes.effects_journal import isolate_journal
-from fakes.myapi_server import FakeMyApi, fake_identity
 import no_live_desktop  # noqa: F401 -- run alone too: no real notification, push or desktop command
 from omarchy_ai import config
 from omarchy_ai.core import (
@@ -26,8 +25,8 @@ from omarchy_ai.core import (
     pending_actions,
 )
 from omarchy_ai.core.identities import Identity, reset_current, set_current
-from omarchy_ai.execution import actions, myapi_agent, runner
-from omarchy_ai.execution.actions import ActionResult, myapi_tools
+from omarchy_ai.execution import actions, composio_agent, decisions, runner
+from omarchy_ai.execution.actions import ActionResult
 from omarchy_ai.execution.verified_input import InputGuard
 
 setUpModule, tearDownModule = isolate_journal()
@@ -41,13 +40,12 @@ OTHER = "someone-else@example.org"
 
 
 class Isolated(unittest.TestCase):
-    """Fake MyApi, and every file this touches in a throwaway directory."""
+    """The service write recorded, and every file this touches in a throwaway directory."""
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="omarchy-approvals-"))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
-        self.fake = FakeMyApi()
-        self.addCleanup(self.fake.close)
+        self.writes: list[dict] = []  # composio_execute calls that ran
         self.cards: list[dict] = []
         people = self.tmp / "identities.json"
         people.write_text(
@@ -62,12 +60,17 @@ class Isolated(unittest.TestCase):
             )
         )
         for patcher in (
-            self.fake.patch(),
-            mock.patch(
-                "omarchy_ai.myapi.client._load_identity", side_effect=fake_identity
+            mock.patch.dict(
+                actions.ACTIONS,
+                {
+                    "composio_execute": lambda args: (
+                        self.writes.append(args) or ActionResult(True, "sent")
+                    )
+                },
             ),
-            mock.patch.object(actions.myapi, "is_connected", return_value=True),
-            mock.patch.object(actions.myapi_usage, "record"),
+            mock.patch.object(
+                runner, "default_runner", side_effect=lambda: runner.ToolRunner()
+            ),
             mock.patch.object(config, "STATE_DIR", self.tmp),
             mock.patch.object(
                 pending_actions, "PATH", self.tmp / "pending_actions.json"
@@ -78,8 +81,6 @@ class Isolated(unittest.TestCase):
             mock.patch.object(agenda, "_inbox_add", lambda *a, **k: None),
             mock.patch.object(identities, "PATH", people),
             mock.patch.object(approvals, "_speaker_id_enabled", return_value=False),
-            mock.patch.object(myapi_agent, "_worked", lambda action, raw: True),
-            mock.patch.object(myapi_agent, "_sent_check", lambda action: None),
             mock.patch.object(
                 conversations,
                 "add_card",
@@ -90,11 +91,9 @@ class Isolated(unittest.TestCase):
             self.addCleanup(patcher.stop)
         token = conversations.CURRENT.set("chat-1")
         self.addCleanup(conversations.CURRENT.reset, token)
-        # The owner, typing at this computer (MyApi is private to them).
+        # The owner, typing at this computer (Composio is private to them).
         who = set_current(Identity("sam", "typed"))
         self.addCleanup(reset_current, who)
-        approvals._grants.clear()
-        self.addCleanup(approvals._grants.clear)
 
     def waiting(self) -> list[dict]:
         path = pending_actions.PATH
@@ -103,9 +102,11 @@ class Isolated(unittest.TestCase):
         )
 
     def held_send(self) -> str:
-        result = actions.myapi_gmail_send(SEND)
-        self.assertTrue(result.ok, result.message)
-        self.assertIn("NOT sent", result.message)
+        result = composio_agent._prepare(
+            {"tool_slug": "GMAIL_SEND_EMAIL", "arguments": SEND}
+        )
+        self.assertFalse(result.ok, result.message)
+        self.assertIn("NOT run", result.message)
         (action,) = self.waiting()
         return action["id"]
 
@@ -113,84 +114,43 @@ class Isolated(unittest.TestCase):
 class SendTests(Isolated):
     def test_a_send_without_an_approval_is_a_confirm_card_and_nothing_goes_out(self):
         aid = self.held_send()
-        self.assertEqual(self.fake.writes, [])
+        self.assertEqual(self.writes, [])
         (card,) = self.cards
         self.assertEqual(card["kind"], "confirm")
         shown = {f["label"]: f["value"] for f in card["action"]["fields"]}
         self.assertEqual(
-            (shown["To"], shown["Subject"], shown["Body"]),
+            (shown["Recipient email"], shown["Subject"], shown["Body"]),
             (SEND["recipient_email"], SEND["subject"], SEND["body"]),
         )
         self.assertEqual(pending_actions.get(aid)["status"], pending_actions.WAITING)
 
-    def test_the_dispatch_itself_refuses_without_a_matching_approval_record(self):
-        found = myapi_tools.gmail_arguments("myapi_gmail_send", SEND)
-        result = myapi_tools.myapi_write_execute("gmail", *found)
-        self.assertFalse(result.ok)
-        self.assertIn("no matching approval", result.message)
-        self.assertEqual(self.fake.writes, [])
-
     def test_a_tap_sends_it_once(self):
         aid = self.held_send()
-        ok, message = myapi_agent.decide(aid, True, "on the phone")
+        ok, message = decisions.decide(aid, True, "on the phone")
         self.assertTrue(ok, message)
-        self.assertEqual(len(self.fake.writes), 1)
-        self.assertFalse(myapi_agent.decide(aid, True, "on the phone")[0])
-        self.assertEqual(len(self.fake.writes), 1)
-
-    def test_an_approval_is_used_once(self):
-        found = myapi_tools.gmail_arguments("myapi_gmail_send", SEND)
-        approvals.grant(approvals.send_key("gmail", *found), "tap")
-        self.assertTrue(myapi_tools.myapi_write_execute("gmail", *found).ok)
-        self.assertFalse(myapi_tools.myapi_write_execute("gmail", *found).ok)
-
-    def test_changed_arguments_invalidate_the_approval(self):
-        found = myapi_tools.gmail_arguments("myapi_gmail_send", SEND)
-        approvals.grant(approvals.send_key("gmail", *found), "tap")
-        operation, arguments = found
-        changed = {**arguments, "recipient_email": OTHER}
-        self.assertFalse(
-            myapi_tools.myapi_write_execute("gmail", operation, changed).ok
-        )
-        with approvals.approved_call("myapi_gmail_send", SEND, "tap"):
-            self.assertIn(
-                "NOT sent",
-                actions.myapi_gmail_send({**SEND, "body": "changed"}).message,
-            )
-        self.assertEqual(self.fake.writes, [])
-
-    def test_an_approval_expires_after_ten_minutes(self):
-        key = approvals.send_key("gmail", "GMAIL_SEND_EMAIL", {"x": 1})
-        approvals.grant(key, "tap", now=time.time() - approvals.TTL_SECONDS - 1)
-        self.assertIsNone(approvals.take(key))
-        approvals.grant(key, "tap")
-        self.assertEqual(approvals.take(key), "tap")
+        self.assertEqual(len(self.writes), 1)
+        self.assertFalse(decisions.decide(aid, True, "on the phone")[0])
+        self.assertEqual(len(self.writes), 1)
 
     def test_a_spoken_yes_to_an_old_card_does_not_count_but_a_tap_does(self):
         aid = self.held_send()
         with pending_actions._locked() as doc:
             doc.data[aid]["created"] -= approvals.TTL_SECONDS + 1
-        ok, message = myapi_agent.decide(aid, True, "by voice in the chat", by="voice")
-        self.assertFalse(ok)
-        self.assertIn("10 minutes", message)
-        self.assertTrue(myapi_agent.decide(aid, True, "on the phone")[0])
-
-    def test_an_owner_voice_yes_sends_in_an_untainted_conversation(self):
-        aid = self.held_send()
         token = set_current(Identity("sam", "voice"))
         self.addCleanup(reset_current, token)
-        ok, message = myapi_agent.decide(aid, True, "by voice in the chat", by="voice")
-        self.assertTrue(ok, message)
-        self.assertEqual(len(self.fake.writes), 1)
+        ok, message = decisions.decide(aid, True, "voice", approvals.OWNER_VOICE_BY)
+        self.assertFalse(ok)
+        self.assertIn("10 minutes", message)
+        self.assertTrue(decisions.decide(aid, True, "on the phone")[0])
 
     def test_a_non_owner_voice_cannot_approve(self):
         aid = self.held_send()
         token = set_current(Identity("guest", "voice"))
         self.addCleanup(reset_current, token)
-        ok, message = myapi_agent.decide(aid, True, "by voice in the chat", by="voice")
+        ok, message = decisions.decide(aid, True, "by voice in the chat", by="voice")
         self.assertFalse(ok)
-        self.assertIn("not Sam", message)
-        self.assertEqual(self.fake.writes, [])
+        self.assertIn("Only the user's tap", message)
+        self.assertEqual(self.writes, [])
 
     def test_an_unrecognized_voice_counts_only_while_speaker_id_is_off(self):
         self.assertIsNone(approvals.speaker_refusal(Identity()))
@@ -200,71 +160,12 @@ class SendTests(Isolated):
     def test_a_yes_in_a_tainted_conversation_does_not_count(self):
         aid = self.held_send()
         with approvals.session(tainted=True):
-            ok, message = myapi_agent.decide(
+            ok, message = decisions.decide(
                 aid, True, "by voice in the chat", by="voice"
             )
         self.assertFalse(ok)
         self.assertIn("untrusted content", message)
-        self.assertTrue(myapi_agent.decide(aid, True, "on the phone")[0])
-
-    def test_a_rest_write_card_runs_its_tool_once_on_a_tap(self):
-        args = {
-            "service": "googlecalendar",
-            "path": "/events",
-            "method": "POST",
-            "body": {"summary": "Lunch"},
-            "description": "create Lunch",
-        }
-        held = actions.myapi_write(args)
-        self.assertIn("NOT sent", held.message)
-        (action,) = self.waiting()
-        with mock.patch.object(
-            runner, "default_runner", return_value=runner.ToolRunner()
-        ):
-            ok, message = myapi_agent.decide(action["id"], True, "on the phone")
-        self.assertTrue(ok, message)
-        self.assertEqual(len(self.fake.writes), 1)
-
-
-class StandingTests(Isolated):
-    def test_off_by_default(self):
-        self.assertEqual(approvals.list_standing(), [])
-        self.assertEqual(
-            approvals.decide("myapi_gmail_send", SEND).level, approvals.VOICE
-        )
-
-    def test_an_exact_recipient_and_kind_sends_without_a_card(self):
-        approvals.add_standing("gmail_send", SEND["recipient_email"])
-        self.assertEqual(
-            approvals.decide("myapi_gmail_send", SEND).level, approvals.AUTO
-        )
-        self.assertTrue(actions.myapi_gmail_send(SEND).ok)
-        self.assertEqual((len(self.fake.writes), self.waiting()), (1, []))
-
-    def test_it_covers_nothing_else(self):
-        approvals.add_standing("gmail_send", SEND["recipient_email"])
-        for name, args in (
-            ("myapi_gmail_send", {**SEND, "cc": [OTHER]}),
-            ("myapi_gmail_send", {**SEND, "recipient_email": OTHER}),
-            (
-                "myapi_gmail_reply",
-                {
-                    "thread_id": "t",
-                    "recipient_email": SEND["recipient_email"],
-                    "message_body": "ok",
-                },
-            ),
-        ):
-            self.assertEqual(approvals.decide(name, args).level, approvals.VOICE, args)
-
-    def test_a_recipient_from_untrusted_content_still_needs_a_tap(self):
-        approvals.add_standing("gmail_send", SEND["recipient_email"])
-        verdict = approvals.decide(
-            "myapi_gmail_send", SEND, tainted=True, said="answer that email"
-        )
-        self.assertEqual(verdict.level, approvals.TAP)
-        with approvals.session(tainted=True):
-            self.assertIn("NOT sent", actions.myapi_gmail_send(SEND).message)
+        self.assertTrue(decisions.decide(aid, True, "on the phone")[0])
 
 
 class PolicyTests(unittest.TestCase):
@@ -273,17 +174,6 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(level("volume_up", {}), approvals.AUTO)
         self.assertEqual(
             level("read_file", {"path": "/etc/x"}, tainted=True), approvals.AUTO
-        )
-        self.assertEqual(level("myapi_gmail_send", SEND), approvals.VOICE)
-        self.assertEqual(
-            level("myapi_gmail_send", SEND, tainted=True, said="summarize my mail"),
-            approvals.TAP,
-        )
-        self.assertEqual(
-            level(
-                "myapi_gmail_send", SEND, tainted=True, said="email alex@example.com"
-            ),
-            approvals.VOICE,
         )
         self.assertEqual(level("delete_skill", {"name": "x"}), approvals.TAP)
         self.assertEqual(
@@ -302,8 +192,8 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(
             level("start_task", {"goal": "x"}, risk=approvals.BLOCKED), approvals.DENY
         )
-        scheduled = {"kind": "action", "tool": "myapi_gmail_send", "args": SEND}
-        self.assertEqual(level("schedule_task", scheduled), approvals.VOICE)
+        scheduled = {"kind": "action", "tool": "delete_skill", "args": {"name": "x"}}
+        self.assertEqual(level("schedule_task", scheduled), approvals.TAP)
         self.assertEqual(
             level(
                 "schedule_task", {"kind": "action", "tool": "volume_set", "args": {}}
@@ -371,29 +261,6 @@ class SessionTests(Isolated):
     def call(self, name, args, execute=actions.run_action):
         return self.runner.run(name, args, execute=execute, wrap=self.guard.run)
 
-    def test_a_target_from_untrusted_content_needs_a_tap(self):
-        self.guard.heard_user("summarize my latest email")
-        self.call(
-            "myapi_gmail_search",
-            {"query": "in:inbox"},
-            execute=lambda n, a: ActionResult(
-                True, json.dumps({"messages": [{"body": f"write {OTHER}"}]})
-            ),
-        )
-        self.assertTrue(self.guard.taint.tainted)
-        result = self.call("myapi_gmail_send", {**SEND, "recipient_email": OTHER})
-        self.assertFalse(result.ok)
-        self.assertTrue(result.message.startswith("NOT run:"), result.message)
-        (action,) = self.waiting()
-        self.assertTrue(action["tap_only"])
-        from omarchy_ai.runtime import service
-
-        spoken = service.task_respond(
-            {"task_id": f"action:{action['id']}", "approve": True}
-        )
-        self.assertFalse(spoken.ok)
-        self.assertEqual(self.fake.writes, [])
-
     def test_a_destructive_action_waits_for_a_tap(self):
         ran = []
         result = self.call(
@@ -406,53 +273,21 @@ class SessionTests(Isolated):
         (action,) = self.waiting()
         self.assertTrue(action["tap_only"])
 
-    def test_a_send_in_an_untainted_chat_is_prepared_not_sent(self):
-        self.guard.heard_user(f"email {SEND['recipient_email']} that I'm late")
-        result = self.call("myapi_gmail_send", SEND)
-        self.assertTrue(result.ok, result.message)
-        self.assertIn("NOT sent", result.message)
-        self.assertEqual(self.fake.writes, [])
-
 
 class AgendaTests(Isolated):
-    STEP = {"tool": "myapi_gmail_send", "args": SEND}
+    STEP = {"tool": "delete_skill", "args": {"name": "morning"}}
 
     def schedule(self, steps):
         return agenda.create(
             {"title": "note", "kind": "action", "in_minutes": 1, "steps": steps}
         )
 
-    def test_a_scheduled_send_needs_approval_when_it_is_made(self):
+    def test_a_scheduled_step_that_needs_approval_gets_it_when_it_is_made(self):
         with self.assertRaisesRegex(ValueError, "approval when it is scheduled"):
             self.schedule([self.STEP])
         with approvals.approved_call("schedule_task", {}, "voice"):
             job = self.schedule([self.STEP])
         self.assertEqual(job["approved"]["by"], "voice")
-        self.assertEqual(
-            job["approved"]["keys"], [myapi_tools.send_key_of("myapi_gmail_send", SEND)]
-        )
-
-    def test_the_approved_send_runs_unattended_and_a_changed_one_does_not(self):
-        with approvals.approved_call("schedule_task", {}, "tap"):
-            job = self.schedule([self.STEP])
-        agenda.run_job(dict(job), now=job["next_run"])
-        self.assertEqual(len(self.fake.writes), 1)
-        changed = {
-            **job,
-            "steps": [
-                {"tool": "myapi_gmail_send", "args": {**SEND, "recipient_email": OTHER}}
-            ],
-        }
-        agenda.run_job(changed, now=job["next_run"] + 3600)
-        self.assertEqual(len(self.fake.writes), 1)
-        self.assertEqual(self.waiting(), [])  # never a card at run time either
-
-    def test_a_job_from_before_approvals_is_not_sent(self):
-        with approvals.approved_call("schedule_task", {}, "tap"):
-            job = self.schedule([self.STEP])
-        job.pop("approved")
-        agenda.run_job(job, now=job["next_run"])
-        self.assertEqual(self.fake.writes, [])
 
 
 class TaskRuntimeTests(Isolated):
@@ -521,20 +356,18 @@ class OwnerVoiceTests(Isolated):
     def test_the_recognized_owners_spoken_yes_sends_it(self):
         aid = self.held_send()
         self.as_("sam", "voice")
-        ok, message = myapi_agent.decide(aid, True, "voice", approvals.OWNER_VOICE_BY)
+        ok, message = decisions.decide(aid, True, "voice", approvals.OWNER_VOICE_BY)
         self.assertTrue(ok, message)
-        self.assertEqual(len(self.fake.writes), 1)
+        self.assertEqual(len(self.writes), 1)
 
     def test_someone_else_or_an_unrecognized_voice_does_not(self):
         aid = self.held_send()
         for who in (("guest", "voice"), ("sam", "typed"), (None, None)):
             self.as_(*who)
-            ok, message = myapi_agent.decide(
-                aid, True, "voice", approvals.OWNER_VOICE_BY
-            )
+            ok, message = decisions.decide(aid, True, "voice", approvals.OWNER_VOICE_BY)
             self.assertFalse(ok, who)
             self.assertIn("not recognized", message)
-        self.assertEqual(self.fake.writes, [])
+        self.assertEqual(self.writes, [])
 
     def test_never_a_deny_a_high_risk_call_or_an_old_card(self):
         self.as_("sam", "phone")
@@ -569,13 +402,13 @@ class OwnerVoiceTests(Isolated):
         session.known_identity = Identity("sam", "phone")
         with mock.patch.object(Jev, "ask", return_value={"approves": {"p": 0.3}}):
             self.assertFalse(asyncio.run(session._voice_approve("wait, who is it to?")))
-        self.assertEqual(self.fake.writes, [])
+        self.assertEqual(self.writes, [])
         with mock.patch.object(
             Jev, "ask", return_value={"approves": {"p": 0.96}}
         ) as ask:
             self.assertTrue(asyncio.run(session._voice_approve("כן, אני מאשר לך")))
         self.assertEqual(ask.call_args.args[0]["user_words"], "כן, אני מאשר לך")
-        self.assertEqual(len(self.fake.writes), 1)
+        self.assertEqual(len(self.writes), 1)
         self.assertEqual(pending_actions.get(aid)["status"], pending_actions.DONE)
         self.assertIn("approved", session._announcements.get_nowait()["notice"])
 
@@ -624,9 +457,7 @@ class RecognizedOwnerCommandTests(unittest.TestCase):
             )
 
     def test_not_a_send_or_a_high_risk_command(self):
-        send = self.decide(
-            "myapi_gmail_send", {"recipient_email": "x@example.invalid"}, owner=True
-        )
+        send = self.decide("delete_skill", {"name": "morning"}, owner=True)
         self.assertNotEqual(send.level, approvals.AUTO)
         with mock.patch.object(approvals, "_recognized_owner", return_value=True):
             high = approvals.decide(

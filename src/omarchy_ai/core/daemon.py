@@ -239,8 +239,12 @@ class OmaDaemon:
             nonlocal heart
             background.append(asyncio.create_task(refresh_updates()))
             background.append(asyncio.create_task(handover()))
+            from ..execution import tidy
+            background.append(asyncio.create_task(tidy.run(self.config)))
             from . import proactive
             background.append(asyncio.create_task(proactive.run(self.config)))
+            from . import conversation_index
+            conversation_index.start(self.config)  # its own nice 10 thread, when conversation_memory is on
             if getattr(self.config, "spare_quota_enabled", False):
                 from . import spare_quota
                 background.append(asyncio.create_task(spare_quota.run(self.config)))
@@ -448,7 +452,7 @@ def main() -> None:
     # The journal line is unchanged; the IDs go to STATE_DIR/logs (core/logs.py).
     from ..config import STATE_DIR
     logs.setup(getattr(logging, cfg.log_level.upper(), logging.INFO), fmt=LOG_FORMAT, log_dir=STATE_DIR / "logs")
-    # MyApi/Gmail reads run in killable worker processes (execution/runner.py).
+    # Tools in tools.WORKER_TOOLS run in killable worker processes (execution/runner.py).
     from ..execution import runner
     runner.use_workers()
     # A page the assistant's browser already shows is not data leaving it

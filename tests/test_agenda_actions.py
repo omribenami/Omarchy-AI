@@ -10,7 +10,6 @@ from omarchy_ai.core import outbox
 from omarchy_ai.core import agenda, retry, schedule
 from omarchy_ai.execution import actions
 from omarchy_ai.execution.actions import ActionResult
-from omarchy_ai.execution.verified_input import writes_externally
 
 from fakes.effects_journal import isolate_journal  # noqa: E402
 
@@ -444,15 +443,6 @@ class UseToolShapeTests(unittest.TestCase):
         self.assertEqual((name, given["args"], given["tool"], given["kind"]), ("schedule_task", later, "device", "action"))
         nested = {"title": "fan", "kind": "action", "at": "18:30", "tool": "device", "args": later}
         self.assertEqual(catalog._normalize({"name": "schedule_task", "args": nested}, tools)[1], nested)
-
-
-class ScheduledWriteTests(unittest.TestCase):
-    def test_a_scheduled_external_write_needs_the_same_confirmation(self):
-        send = {"tool": "myapi_gmail_send", "args": {}}
-        self.assertTrue(writes_externally("schedule_task", {"kind": "action", **send}))
-        self.assertTrue(writes_externally("schedule_task", {"kind": "action", "steps": [{"tool": "volume_set"}, send]}))
-        self.assertFalse(writes_externally("schedule_task", {"kind": "action", "tool": "volume_set"}))
-        self.assertTrue(writes_externally("myapi_gmail_send", {}))
 
 
 if __name__ == "__main__":

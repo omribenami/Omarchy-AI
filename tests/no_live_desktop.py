@@ -178,13 +178,18 @@ subprocess.Popen.__init__ = _guarded_init  # type: ignore[method-assign]
 from omarchy_ai import config as _config  # noqa: E402
 from omarchy_ai.core import outbox as _outbox  # noqa: E402
 from omarchy_ai.core import identities as _identities  # noqa: E402
-from omarchy_ai.myapi import vault as _vault  # noqa: E402
+from omarchy_ai.core import vault as _vault  # noqa: E402
 from omarchy_ai.composio import client as _composio_client  # noqa: E402
 
 if _config.STATE_DIR == Path("~/.local/state/omarchy-ai").expanduser():
     _outbox.LEDGER_PATH = (
         Path(tempfile.mkdtemp(prefix="omarchy-outbox-")) / "outbox.json"
     )
+    # Nor the token usage ledger (core/usage.py): stubbed Jev replies carry usage.
+    from omarchy_ai.core import usage as _usage  # noqa: E402
+
+    _usage_file = Path(tempfile.mkdtemp(prefix="omarchy-usage-")) / _usage.FILE_NAME
+    _usage.path = lambda: _usage_file
 
 # Where the user is and the notification transports: no shell to ask (presence
 # unknown) and nothing shown, unless a test patches them. The real transports
@@ -210,7 +215,7 @@ _outbox.ack_phrase = lambda preferences=None: (
 # conversation title ran after its test had restored conversations.DIR,
 # called the Gateway with the user's key and saved a test talk into the
 # user's real conversations. Refused like an offline machine (OSError), so
-# code under test takes its offline path; loopback fakes (FakeMyApi) still work.
+# code under test takes its offline path; loopback fakes still work.
 class LiveNetworkCall(ConnectionRefusedError):
     pass
 
@@ -227,15 +232,23 @@ def _loopback(address) -> bool:
         return False  # a host name other than localhost
 
 
-# The user's household (who owns MyApi, whose voice and phone are whose)
+# The user's household (who owns the services, whose voice and phone are whose)
 # changes what a test is allowed to do; tests start from nobody set up.
 _identities.PATH = (
     Path(tempfile.mkdtemp(prefix="omarchy-test-identities-")) / "identities.json"
 )
-# Which vault values this machine handed out (masked in every log line).
-_revealed = Path(tempfile.mkdtemp(prefix="omarchy-test-vault-")) / "vault_revealed.json"
-_vault._revealed_path = lambda: _revealed
-# The user's Composio project: connected, it replaces the MyApi tools, and its
+# The token vault is the user's GNOME Keyring: never read or written by a
+# test (its tests replace _secret_tool with a fake store).
+
+
+def _no_keyring(args, value=None):
+    raise _vault.VaultError("the keyring is off in tests")
+
+
+# The real one, for the vault's own tests (under a patched subprocess.run).
+real_vault_secret_tool = _vault._secret_tool
+_vault._secret_tool = _no_keyring
+# The user's Composio project: its connection state and its
 # key is one of the secrets every log masks. Tests start from none.
 _composio_client.DIRECTORY = (
     Path(tempfile.mkdtemp(prefix="omarchy-test-composio-")) / "composio"

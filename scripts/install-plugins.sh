@@ -17,12 +17,10 @@ for source in "$PROJECT_DIR"/quickshell/plugins/*; do
 done
 # The shell watches plugin files, but rescan before enabling new IDs.
 omarchy-shell shell rescanPlugins
-for id in settings watchdog assistant-huds chat-hud window-labels myapi tv-discovery quota-alert; do
+for id in settings watchdog assistant-huds chat-hud window-labels tv-discovery quota-alert; do
   omarchy plugin enable "omarchy-ai.$id"
 done
-# The MyApi widget itself stays hidden until myapi_enabled is true.
 omarchy bar move omarchy-ai.settings --section right
-omarchy bar move omarchy-ai.myapi --section right --after omarchy-ai.settings
 # A rescan refreshes the registry, but an open panel can retain its previous
 # QML instance. Restart after all plugin and layout changes during upgrades.
 # Omarchy refuses a restart while the session is locked; the rescan above is

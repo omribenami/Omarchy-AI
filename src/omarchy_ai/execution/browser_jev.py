@@ -21,6 +21,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
+from . import tidy
 from .actions import ActionResult
 
 log = logging.getLogger("omarchy_ai.execution.browser_jev")
@@ -320,6 +321,8 @@ def _focus_dedicated_window() -> None:
         if not target or not target.get("address"):
             return
         address = target["address"]
+        if tidy.ledger and _task_lock.locked() and tidy.ledger.active != address:
+            tidy.ledger.expect_focus(address)
         if current is not None and (target.get("workspace") or {}).get("id") != current:
             _hyprctl_dispatch(f'hl.dsp.window.move({{ workspace = {int(current)}, window = "address:{address}", follow = false }})',
                               ["movetoworkspacesilent", f"{int(current)},address:{address}"])
@@ -500,6 +503,8 @@ def _adopt_existing_tab():
         # The tab used last time wins, even if it sits on about:blank:
         # creating a fresh tab per daemon restart is how tabs piled up.
         target = next((t for t in pages if t.get("targetId") == remembered), None)
+        if target is None and tidy.ledger:
+            return None  # a random surviving page can belong to the user
         if target is None:
             web = [t for t in pages if str(t.get("url") or "").startswith(("http://", "https://"))]
             if not web:
@@ -615,7 +620,7 @@ def _absorb_new_tabs(browser, known: set) -> bool:
     from browser_harness.helpers import cdp
     try:
         fresh = [t for t in _page_targets() if t["targetId"] not in known and t["targetId"] != browser.target
-                 and (t.get("openerId") in (None, browser.target))]
+                 and t.get("openerId") == browser.target]
     except Exception:
         return False
     if not fresh:
@@ -634,7 +639,12 @@ def _absorb_new_tabs(browser, known: set) -> bool:
         time.sleep(0.1)
     for target in fresh:
         try:
-            cdp("Target.closeTarget", targetId=target["targetId"])
+            if tidy.ledger:
+                # Close at task exit, under the same lock/focus checks as the main page.
+                parent = tidy.ledger.tabs.get(browser.target)
+                tidy.ledger.tab(target["targetId"], keep=bool(parent and parent.keep), reason="popup")
+            elif not tidy.managed:
+                cdp("Target.closeTarget", targetId=target["targetId"])
         except Exception:
             pass
         known.add(target["targetId"])
@@ -888,13 +898,19 @@ def _agent_with_reused_tab(Agent, url: str, goal: str, resume: bool = False):
     global _owned_browser
     if _owned_browser is None or not getattr(_owned_browser, "target", None):
         _owned_browser = _adopt_existing_tab()
-    if _owned_browser is None:
+
+    def fresh():
+        global _owned_browser
         agent = Agent(url, goal, screenshots=False)
         _owned_browser = agent.browser
+        if tidy.ledger:
+            tidy.ledger.tab(agent.browser.target)
         _remember_target(agent.browser.target)
         return agent
 
     browser = _owned_browser
+    if browser is None:
+        return fresh()
     page = browser.observe(screenshot=False)
     current_url = str(page.get("url") or "")
     # Only an explicit resume keeps same-site progress (a half-filled form,
@@ -907,6 +923,12 @@ def _agent_with_reused_tab(Agent, url: str, goal: str, resume: bool = False):
     # the conversation on the active ChatGPT tab" with url chatgpt.com/ left
     # that conversation for an empty new chat.
     keep = keep or (_same_site(current_url, url) and _front_page(url) and _means_open_page(goal, page))
+    if tidy.ledger:
+        existing = tidy.ledger.tabs.get(browser.target)
+        protected = not existing or existing.keep or existing.reason == "user"
+        if protected and not keep:
+            return fresh()  # never navigate away from a handed-over or pre-existing page
+        tidy.ledger.tab(browser.target, keep=protected)
     if not keep:
         browser.call("Page.navigate", url=url)
         deadline = time.monotonic() + 15
@@ -1042,7 +1064,10 @@ def run_browser_task(args: dict, config) -> ActionResult:
     old_browser_cdp = browser_module.cdp
 
     def patient_cdp(method, session_id=None, _response_timeout=_CDP_TIMEOUT, **params):
-        return old_cdp(method, session_id=session_id, _response_timeout=max(_response_timeout, _CDP_TIMEOUT), **params)
+        result = old_cdp(method, session_id=session_id, _response_timeout=max(_response_timeout, _CDP_TIMEOUT), **params)
+        if method == "Target.createTarget" and tidy.ledger:
+            tidy.ledger.tab(result["targetId"])
+        return result
 
     harness_helpers.cdp = browser_module.cdp = patient_cdp
     old_operation = browser_module.browser_operation
@@ -1071,7 +1096,10 @@ def run_browser_task(args: dict, config) -> ActionResult:
         Agent.command.__globals__["field_text"] = old_command_field
         return ActionResult(False, "another browser task is already running; wait for its result instead of opening another",
                             harness=True)
+    success = False
     try:
+        if tidy.ledger:
+            tidy.ledger.begin_browser()
         # A cached tab whose DevTools session died used to fail every
         # following task instantly; heal first, then retry once when a
         # connection error happens before any action ran.
@@ -1081,6 +1109,7 @@ def run_browser_task(args: dict, config) -> ActionResult:
             outcome, executed, error = _run_agent(Agent, url, args, progress, generation, started, config,
                                                   _Uploads(uploads))
             if error is None:
+                success = outcome.ok
                 return outcome
             if attempt == 0 and executed == 0 and _connection_error(error) and not _screen_is_locked():
                 log.warning("browser connection lost before any action; reconnecting once: %s", error)
@@ -1088,8 +1117,8 @@ def run_browser_task(args: dict, config) -> ActionResult:
                 continue
             return _stopped(executed, error)
     finally:
-        # Keep the owned tab visible for inspection after completion/failure.
-        # Upstream close() closes the tab, which looks like a browser crash.
+        if tidy.ledger:
+            tidy.ledger.finish_browser(args, success)
         harness_helpers.cdp, browser_module.cdp = old_cdp, old_browser_cdp
         browser_module.browser_operation = old_operation
         policy.post_json, policy.field_text = old_post, old_field

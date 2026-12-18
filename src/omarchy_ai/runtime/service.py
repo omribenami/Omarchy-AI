@@ -470,7 +470,7 @@ def _user_words(goal: str) -> str:
     return said[1] if said else goal
 
 
-def start_task(args: dict) -> ActionResult:
+def start_task(args: dict, *, forge_mission: bool = False) -> ActionResult:
     from ..config import load_config
 
     if not getattr(load_config(), "task_runtime_enabled", True):
@@ -520,20 +520,15 @@ def start_task(args: dict) -> ActionResult:
                     ensure_ascii=False,
                 ),
             )
-    named, named_unsandboxed = named_agent(_user_words(goal))
-    if not named and _myapi_job(goal):
-        from ..composio import status
+    # Only the internal Forge handoff sets this keyword. Earlier conversation
+    # lines and local templates can mention other agents or services.
+    named, named_unsandboxed = (
+        ("codex", False) if forge_mission else named_agent(_user_words(goal))
+    )
+    if not named and _services_job(goal):
+        from ..execution.composio_agent import run
 
-        if status()["connected"]:
-            from ..execution.composio_agent import run
-
-            return run({"request": goal})
-        return ActionResult(
-            False,
-            "Not started: this job is in the user's connected services, so it goes to the "
-            "myapi tool (Jev runs it) -- call myapi with the request. Coding agents never do "
-            "email, calendar or other MyApi work.",
-        )
+        return run({"request": goal})
     # Not by a named agent's mention: "watch the Claude Code terminal" names
     # what to watch, not who should do it.
     if not args.get("agent") and not _is_skill_goal(goal) and _standing_watch(goal):
@@ -552,7 +547,7 @@ def start_task(args: dict) -> ActionResult:
         return ActionResult(False, "agent must be codex or claude_code.")
     agent = _AGENTS.get(named or requested, "")
     unsandboxed = (unsandboxed and bool(named)) or named_unsandboxed
-    skill = _skill_for(goal)
+    skill = None if forge_mission else _skill_for(goal)
     if skill:
         goal = skill
     existing = _same_job(runtime, goal)
@@ -611,7 +606,9 @@ def start_task(args: dict) -> ActionResult:
         # The daemon's own cwd is this project's checkout; a voice task must not
         # silently work (and checkpoint/roll back) inside it (code review 2026-09-23).
         task = runtime.start(
-            _with_user_links(_with_origin(goal, cid), cid) + elsewhere,
+            goal
+            if forge_mission
+            else _with_user_links(_with_origin(goal, cid), cid) + elsewhere,
             workspace,
             source="voice",
             agent=agent,
@@ -872,15 +869,14 @@ def _with_next_step(summary: dict) -> dict:
     return summary
 
 
-def _myapi_job(goal: str) -> bool:
+def _services_job(goal: str) -> bool:
     """Whether a job lives only in the user's online accounts (Jev judges it).
     2026-09-30: emailing Chris went to a Codex task three times and was never
-    sent; MyApi work is Jev's (execution/myapi_agent.py)."""
+    sent; connected-service work is Jev's (execution/composio_agent.py)."""
     try:
-        from .. import myapi
         from ..composio import status
 
-        if not myapi.is_connected() and not status()["connected"]:
+        if not status()["connected"]:
             return False
         from ..core.jev import Jev, boolean
 
@@ -957,12 +953,12 @@ def task_respond(args: dict) -> ActionResult:
     if task_id and task_id.startswith(conversations_tool_install()):
         return _answer_install(task_id, approve)
     if task_id and task_id.startswith("action:"):
-        # A prepared MyApi action (execution/myapi_agent.py): the user's yes in its chat sends it.
-        from ..execution import myapi_agent
+        # A prepared action (execution/decisions.py): the user's yes in its chat sends it.
+        from ..execution import decisions
 
-        if args.get("answer") in myapi_agent.CHOICES:
+        if args.get("answer") in decisions.CHOICES:
             # One that may already have been sent (core/pending_actions.py): check, resend or drop.
-            ok, message = myapi_agent.resolve(
+            ok, message = decisions.resolve(
                 task_id[len("action:") :],
                 args["answer"],
                 "by voice in the chat",
@@ -975,8 +971,8 @@ def task_respond(args: dict) -> ActionResult:
                 "Answer the prepared action with approve=true (send it) or false (cancel).",
             )
         # A yes relayed by the model: core/approvals.py says whether it counts
-        # (never for a card held back by the taint check, execution/myapi_agent.ask_tap).
-        ok, message = myapi_agent.decide(
+        # (never for a card held back by the taint check, execution/decisions.ask_tap).
+        ok, message = decisions.decide(
             task_id[len("action:") :], approve, "by voice in the chat", by="voice"
         )
         return ActionResult(ok, message)

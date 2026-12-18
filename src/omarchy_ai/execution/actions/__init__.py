@@ -31,9 +31,7 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
-from ... import myapi
 from ...config import load_config
-from ...myapi import usage as myapi_usage
 from .. import files as local_files
 from .. import sudo_approval
 from ..desktop_env import desktop_env
@@ -69,6 +67,7 @@ from .files import (  # noqa: F401
     github_upload_attachment,
     list_files,
     read_file,
+    send_to_phone,
     write_file,
 )
 from .browser import (  # noqa: F401
@@ -208,36 +207,36 @@ from .casting import (  # noqa: F401
     start_casting,
     stop_casting,
 )
-from .myapi_tools import (  # noqa: F401
-    _GMAIL_DIGEST_CHARS,
-    _download_url,
-    _find_base64_payload,
-    _find_download_url,
-    _gmail_digest,
-    _gmail_execute,
-    _gmail_fallback_queries,
-    _gmail_messages,
-    _gmail_search_with_fallback,
-    _myapi_execute,
-    _safe_download_name,
-    _walk_gmail_attachments,
-    myapi_call,
-    myapi_execute,
-    myapi_gmail_download_attachment,
-    myapi_gmail_reply,
-    myapi_gmail_search,
-    myapi_gmail_search_attachments,
-    myapi_gmail_send,
-    myapi_list_services,
-    myapi_service_methods,
-    myapi_vault_list,
-    myapi_write,
-)
 
 log = logging.getLogger("omarchy_ai.execution.actions")
 
 
+def say_aloud(args: dict) -> ActionResult:
+    from ...voice import satellite
+
+    message = args.get("message")
+    if not isinstance(message, str) or not message.strip():
+        return ActionResult(False, "Give the message to say aloud.")
+    host = satellite.display_speaker()
+    if not host or not satellite.reachable(host):
+        return ActionResult(False, "Voice PE unavailable. No announcement queued.")
+    entry = {
+        "speaker": host,
+        "title": "Voice PE announcement",
+        "proactive": "announcement",
+        "detail": message.strip(),
+        "untrusted": "external:announcement",
+    }
+    # Target only this speaker, including when it already has an open call.
+    if not satellite.ask(entry):
+        return ActionResult(
+            False, "Voice PE unavailable or in quiet hours. Nothing queued."
+        )
+    return ActionResult(True, "Queued on Voice PE. Playback is unconfirmed.")
+
+
 ACTIONS = {
+    "say_aloud": say_aloud,
     "check_assistant_updates": check_assistant_updates,
     "update_assistant": update_assistant,
     "get_update_status": get_update_status,
@@ -275,6 +274,7 @@ ACTIONS = {
     "lock_screen": lock_screen,
     "unlock_screen": unlock_screen,
     "github_upload_attachment": github_upload_attachment,
+    "send_to_phone": send_to_phone,
     "open_terminal": open_terminal,
     "read_tile_log": read_tile_log,
     "open_browser": open_browser,
@@ -330,20 +330,6 @@ ACTIONS = {
     "set_reminder": set_reminder,
     "list_reminders": list_reminders,
     "clear_reminders": clear_reminders,
-    "myapi_list_services": myapi_list_services,
-    "myapi_vault_list": myapi_vault_list,
-    "myapi_service_methods": myapi_service_methods,
-    "myapi_call": myapi_call,
-    "myapi_write": myapi_write,
-    "myapi_execute": myapi_execute,
-    "myapi": lambda args: __import__(
-        "omarchy_ai.execution.myapi_agent", fromlist=["run"]
-    ).run(args),
-    "myapi_gmail_send": myapi_gmail_send,
-    "myapi_gmail_reply": myapi_gmail_reply,
-    "myapi_gmail_search": myapi_gmail_search,
-    "myapi_gmail_search_attachments": myapi_gmail_search_attachments,
-    "myapi_gmail_download_attachment": myapi_gmail_download_attachment,
 }
 
 
@@ -403,20 +389,6 @@ ACTIONS.update(
 )
 
 
-def myapi_refused(name: str) -> ActionResult | None:
-    """The refusal when the current identity may not use this MyApi tool."""
-    if name == "myapi" or name.startswith("myapi_"):
-        # The owner's account (core/identities.py), checked at each call: the
-        # voice speaking can change in the middle of a conversation.
-        from ...core import identities
-
-        refusal = identities.myapi_refusal()
-        if refusal:
-            log.info("refused %s for %s", name, identities.current())
-            return ActionResult(False, refusal, harness=True)
-    return None
-
-
 def run_action(name: str, args: dict) -> ActionResult:
     fn = ACTIONS.get(name)
     if fn is None:
@@ -426,11 +398,11 @@ def run_action(name: str, args: dict) -> ActionResult:
             return user_tools.run(name, args)
         log.error("no such action: %s", name)
         return ActionResult(False, f"unknown action '{name}'")
-    refused = myapi_refused(name)
-    if refused is not None:
-        return refused
     try:
-        return fn(args)
+        from .. import tidy
+
+        with tidy.using_desktop():
+            return fn(args)
     except Exception:  # noqa: BLE001
         log.exception("action %s raised", name)
         return ActionResult(False, f"{name} crashed")

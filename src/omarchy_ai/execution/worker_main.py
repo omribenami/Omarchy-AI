@@ -8,8 +8,7 @@ stdout. Anything a tool prints goes to stderr (the daemon's log) instead, so
 it cannot corrupt a reply. The runner starts it in its own process group and
 kills that group at a deadline or cancel; it holds no state the daemon needs.
 
-The caller has already checked who may use the tool (MyApi's owner check in
-actions.run_action). `--actions` names another {name: function} table, for
+The caller has already checked who may use the tool. `--actions` names another {name: function} table, for
 tests.
 """
 

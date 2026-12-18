@@ -2,7 +2,7 @@
 
     omarchy-ai-doctor                 every check: green, yellow or red, with a fix
     omarchy-ai-doctor --json          the same as JSON (SCHEMA_VERSION)
-    omarchy-ai-doctor --quick         no network checks (Gateway, MyApi, latest release)
+    omarchy-ai-doctor --quick         no network checks (Gateway, latest release)
     omarchy-ai-doctor --trace ID      one turn, task or tool call from the JSONL logs
     omarchy-ai-doctor --bundle [PATH] a redacted support tarball; prints its path
     omarchy-ai-doctor --leaked [SRC]  what to rotate when a secret may have leaked
@@ -339,15 +339,7 @@ def check_api_keys(ctx: Context) -> Result:
                 f"the {name} key file is readable by other users ({state['mode']})"
             )
             fixes.append(f"chmod 600 {path}")
-    identity = ctx.config_dir / "myapi" / "identity.json"
-    details["myapi"] = _key_state(identity)
-    if getattr(cfg, "myapi_enabled", False) and not details["myapi"]["present"]:
-        statuses.append(YELLOW)
-        problems.append("MyApi is on but not connected")
-        fixes.append("connect MyApi in its bar panel")
-    present = [
-        n for n in ("openai", "gemini", "gateway", "myapi") if details[n]["present"]
-    ]
+    present = [n for n in ("openai", "gemini", "gateway") if details[n]["present"]]
     status = _worst(statuses)
     reason = (
         "; ".join(problems)
@@ -489,83 +481,6 @@ def check_gateway(ctx: Context) -> Result:
         f"reachable, key accepted (balance ${balance:.2f})",
         details=details,
     )
-
-
-def check_myapi(ctx: Context) -> Result:
-    title = "MyApi"
-    enabled = bool(getattr(ctx.cfg(), "myapi_enabled", False))
-    identity_path = ctx.config_dir / "myapi" / "identity.json"
-    identity, error = _read_state(identity_path)
-    if identity is None and not error:
-        if enabled:
-            return Result(
-                "myapi",
-                title,
-                YELLOW,
-                "on, but not connected",
-                "connect MyApi in its bar panel (Quick Connect code from myapiai.com)",
-            )
-        return Result("myapi", title, GREEN, "not used", details={"skipped": True})
-    if error or not isinstance(identity, dict):
-        return Result(
-            "myapi",
-            title,
-            RED,
-            f"the MyApi identity file does not parse ({error or 'not an object'})",
-            "disconnect and connect MyApi again in its bar panel",
-        )
-    if ctx.quick:
-        return Result(
-            "myapi",
-            title,
-            GREEN,
-            "connected; reachability skipped (--quick)",
-            details={"skipped": True},
-        )
-    from ..myapi import client as myapi_client
-
-    try:
-        signer = myapi_client.MyApiClient.__new__(myapi_client.MyApiClient)
-        signer._identity = identity
-        headers = signer._sign_headers()
-    except Exception as exc:  # noqa: BLE001 -- a broken identity is the finding
-        return Result(
-            "myapi",
-            title,
-            RED,
-            f"the MyApi identity cannot sign requests ({type(exc).__name__})",
-            "disconnect and connect MyApi again in its bar panel",
-        )
-    headers.update(
-        {"Accept": "application/json", "User-Agent": myapi_client._USER_AGENT}
-    )
-    reply = ctx.http(myapi_client.BASE_URL + "/services", headers, HTTP_TIMEOUT)
-    if reply.status == 0:
-        return Result(
-            "myapi",
-            title,
-            RED,
-            f"myapiai.com unreachable: {reply.error[:160]}",
-            "check the network connection",
-        )
-    if reply.status in (401, 403):
-        return Result(
-            "myapi",
-            title,
-            RED,
-            f"MyApi refused this device (HTTP {reply.status})",
-            "reconnect MyApi in its bar panel; the device may have been removed on myapiai.com",
-        )
-    if reply.status != 200:
-        return Result(
-            "myapi",
-            title,
-            YELLOW,
-            f"reachable, but answered HTTP {reply.status}",
-            "try again later",
-        )
-    note = "" if enabled else " (connected, but turned off in settings)"
-    return Result("myapi", title, GREEN, "reachable, identity accepted" + note)
 
 
 def _provider_rows(ctx: Context) -> tuple[list[dict], str]:
@@ -1542,7 +1457,6 @@ CHECKS: list[tuple[str, Callable[[Context], Result]]] = [
     ("api_keys", check_api_keys),
     ("settings_applied", check_settings_applied),
     ("gateway", check_gateway),
-    ("myapi", check_myapi),
     ("quota", check_quota),
     ("provider_health", check_provider_health),
     ("safe_mode", check_safe_mode),
@@ -1787,8 +1701,9 @@ def render_trace(trace_id: str, rows: list[dict]) -> str:
 
 
 def _secret_values(ctx: Context) -> list[str]:
-    """Local secrets to mask in the bundle: the API key files and the MyApi
-    identity. Read only from disk (no keyring, no vault fetch)."""
+    """Local secrets to mask in the bundle: the API key files, and the retired
+    MyApi identity while one is still on disk. Read only from disk (no
+    keyring, no vault read)."""
     from ..execution import passwords
 
     values: list[str] = []

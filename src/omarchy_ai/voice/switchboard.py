@@ -41,16 +41,21 @@ from ..core.jev import Jev, JevError, boolean, choice
 
 log = logging.getLogger("omarchy_ai.voice.switchboard")
 
-MYAPI_WRITES = frozenset(
-    {"myapi_write", "myapi_execute", "myapi_gmail_send", "myapi_gmail_reply"}
-)
+
+def forge_approval(tool: str, args: dict | None) -> bool:
+    """Opening a question is safe. Consuming a stage or print approval needs review."""
+    if tool != "forge" or not args:
+        return False
+    return args.get("confirmed") is True and args.get("operation") in (
+        "projection",
+        "print",
+    )
 
 
 def _writes(tool: str, args: dict | None) -> bool:
-    """A MyApi write now, or schedule_task carrying one for later."""
-    from ..execution.verified_input import writes_externally
-
-    return tool in MYAPI_WRITES or writes_externally(tool, args or {})
+    """A call that consumes the user's approval of an outside change (a
+    Forge stage or print)."""
+    return forge_approval(tool, args)
 
 
 # No side effects: these may start while Jev is still deciding, and their
@@ -389,7 +394,18 @@ def questions(
             "Which one of these tools does that best? Judge from the request itself, not from how `call` worded it.",
             offered,
         )
-    if writes:
+    if forge_approval(tool, args):
+        result["confirmed"] = boolean(
+            "Did the latest user turn approve this exact single Forge action, either as a yes after the "
+            'assistant asked about it or by directly asking for this very step themselves ("slice it with '
+            'supports", "show only the mount on the plate")? Check assistant_said_before_request and the '
+            "step. Plate displays only the primary. "
+            "Sliced generates and displays toolpaths. Live only displays a matching running job. "
+            "For print require explicit permission to heat and print with a clear bed. Permission to "
+            "view or slice never authorizes printing. Reject an earlier approval, an unrelated yes, "
+            "a correction, a refusal or an unclear answer."
+        )
+    elif writes:
         result["confirmed"] = boolean(
             "Did the user explicitly instruct or approve this exact external change? A direct command such as "
             "'send this email to X' is approval; a later clear yes after a read-back is also approval. Merely "
@@ -469,15 +485,19 @@ def decide(answers: dict, tool: str, args: dict, ctx: Context) -> Verdict:
     if _writes(tool, args):
         confirmed = answers.get("confirmed", {}).get("p", 0)
         evidence["confirmed"] = round(confirmed, 2)
-        if confirmed < 0.8:
+        # A projection only changes what the projector shows: a clear "yes"
+        # scored 0.73 and was refused in a loop (phone, 2026-12-13 00:55).
+        # Printing heats the printer and keeps the strict bar.
+        bar = (
+            0.6
+            if forge_approval(tool, args) and args.get("operation") == "projection"
+            else 0.8
+        )
+        if confirmed < bar:
             return Verdict(
                 "reject",
                 evidence=evidence,
-                message=(
-                    "MyApi action not run: Jev did not find an explicit instruction or confirmation for this exact "
-                    "external change. Read back the exact target and content, ask one short confirmation question, "
-                    "and retry unchanged only after the user clearly says yes."
-                ),
+                message="Forge stayed at the current stage. Ask for approval of this step only.",
             )
     confident_hint = bool(ctx.hint and ctx.hint.get("p", 0) >= 0.8)
     bar = DESKTOP_REROUTE_P if route == "desktop_task" and confident_hint else REROUTE_P
@@ -631,7 +651,7 @@ def decide(answers: dict, tool: str, args: dict, ctx: Context) -> Verdict:
         other = better["choice"]
         from ..execution import catalog
 
-        direct = other in catalog.CORE or other in catalog.MYAPI_CORE
+        direct = other in catalog.CORE
         where = ""
         if ctx.origin and ctx.origin.get("at_this_computer") is False:
             where = f" The user is talking through {ctx.origin.get('talking_to') or ctx.origin.get('channel')}, not at this computer."
@@ -640,6 +660,9 @@ def decide(answers: dict, tool: str, args: dict, ctx: Context) -> Verdict:
             if direct
             else f"call {other} (through use_tool with name='{other}' if it is not declared to you)"
         )
+        # tool_routing "retrieval": the session may run `other` itself
+        # (voice/gemini_live.py _replace) instead of sending this back.
+        evidence["replace_with"] = other
         return Verdict(
             "reject",
             evidence=evidence,
@@ -758,7 +781,14 @@ class Switchboard:
 
     def review(self, tool: str, args: dict, ctx: Context) -> Verdict:
         key = json.dumps(
-            [tool, args, ctx.request, ctx.failed, ctx.origin],
+            [
+                tool,
+                args,
+                ctx.request,
+                ctx.failed,
+                ctx.origin,
+                ctx.assistant_said if forge_approval(tool, args) else None,
+            ],
             sort_keys=True,
             ensure_ascii=False,
             default=str,
@@ -775,7 +805,7 @@ class Switchboard:
                     "reject",
                     evidence={"confirmation": "no user request"},
                     message=(
-                        "MyApi action not run: there is no current user confirmation for this external change."
+                        f"{tool} action not run: there is no current user confirmation for this external change."
                     ),
                 )
             else:
@@ -833,7 +863,7 @@ class Switchboard:
                         "reject",
                         evidence={"unavailable": str(exc)[:120]},
                         message=(
-                            "MyApi action not run: confirmation could not be verified because Jev is unavailable."
+                            f"{tool} action not run: confirmation could not be verified because Jev is unavailable."
                         ),
                     )
                 else:

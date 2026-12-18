@@ -326,3 +326,113 @@ class FluxNotifyTests(unittest.TestCase):
         from omarchy_ai.phone import flux_notify
         with patch.dict(os.environ, {'FLUX_SOCKET': '/nonexistent/fluxd.sock'}):
             self.assertEqual(flux_notify.deliver('Omarchy task done', ''), 0)
+
+
+class SendToPhoneTests(unittest.TestCase):
+    """send_to_phone: files onto the phone through fluxd share.files, never into a chat.
+    fluxd is a fake here: nothing reaches the real socket or phone."""
+
+    PHONE = {'id': 'p1', 'name': 'Pixel', 'type': 'phone', 'paired': True, 'online': True}
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(dir='/tmp')
+        self.addCleanup(directory.cleanup)
+        self.dir = Path(directory.name)
+        self.file = self.dir / 'part.stl'
+        self.file.write_bytes(b'solid part\nendsolid part\n')
+        from omarchy_ai.config import Config
+        patcher = patch('omarchy_ai.execution.actions.files.load_config', return_value=Config())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def run_tool(self, args):
+        from omarchy_ai.execution.actions import run_action
+        return run_action('send_to_phone', args)
+
+    def test_pushes_the_file_through_fluxd_and_waits_for_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / 'fluxd.sock')
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            server.bind(path)
+            server.listen(1)
+            self.addCleanup(server.close)
+            calls = []
+            devices = [{'id': 'd1', 'name': 'Desk', 'type': 'desktop', 'paired': True, 'online': True},
+                       {'id': 'p0', 'name': 'Old', 'type': 'phone', 'paired': True, 'online': False}, self.PHONE]
+
+            def run():
+                conn, _ = server.accept()
+                with conn, conn.makefile('rb') as reader:
+                    for line in reader:
+                        req = json.loads(line)
+                        calls.append((req['method'], req['params']))
+                        if req['method'] == 'share.files':
+                            result = {'transfers': ['t1']}
+                        else:
+                            result = {'devices': devices, 'transfers': [
+                                {'id': 't1', 'name': 'part.stl', 'state': 'done', 'size': 24, 'done': 24}]}
+                        conn.sendall(json.dumps({'id': req['id'], 'result': result}).encode() + b'\n')
+            threading.Thread(target=run, daemon=True).start()
+            with patch.dict(os.environ, {'FLUX_SOCKET': path}):
+                result = self.run_tool({'paths': [str(self.file)]})
+        self.assertTrue(result.ok, result.message)
+        self.assertIn('Sent to Pixel', result.message)
+        self.assertIn(('share.files', {'device': 'p1', 'paths': [str(self.file.resolve())]}), calls)
+
+    def test_folders_and_missing_files_are_refused_before_fluxd(self):
+        with patch('omarchy_ai.execution.flux_approve.Fluxd') as fluxd:
+            folder = self.run_tool({'paths': [str(self.dir)]})
+            missing = self.run_tool({'paths': [str(self.dir / 'nope.stl')]})
+            empty = self.run_tool({'paths': []})
+        fluxd.assert_not_called()
+        self.assertFalse(folder.ok)
+        self.assertIn('is a folder', folder.message)
+        self.assertFalse(missing.ok)
+        self.assertIn('does not exist', missing.message)
+        self.assertFalse(empty.ok)
+
+    def test_no_connected_phone_is_not_sent(self):
+        with patch('omarchy_ai.execution.flux_approve.Fluxd') as fluxd:
+            fluxd.return_value.call.return_value = {'devices': [{**self.PHONE, 'online': False}]}
+            result = self.run_tool({'paths': [str(self.file)]})
+        self.assertFalse(result.ok)
+        self.assertIn('Not sent', result.message)
+        self.assertIn('not connected', result.message)
+        self.assertEqual([c.args[0] for c in fluxd.return_value.call.call_args_list], ['state'])
+
+    def test_without_fluxd_or_when_it_refuses(self):
+        with patch.dict(os.environ, {'FLUX_SOCKET': str(self.dir / 'none.sock')}):
+            absent = self.run_tool({'paths': [str(self.file)]})
+        self.assertFalse(absent.ok)
+        self.assertIn('not running', absent.message)
+        with patch('omarchy_ai.execution.flux_approve.Fluxd') as fluxd:
+            fluxd.return_value.call.side_effect = [{'devices': [self.PHONE]}, OSError('Pixel is offline')]
+            refused = self.run_tool({'paths': [str(self.file)]})
+        self.assertFalse(refused.ok)
+        self.assertIn('Pixel is offline', refused.message)
+
+    def test_a_failed_or_unfinished_transfer_is_said_as_such(self):
+        from omarchy_ai.phone import flux_notify
+        with patch('omarchy_ai.execution.flux_approve.Fluxd') as fluxd:
+            fluxd.return_value.call.side_effect = [
+                {'devices': [self.PHONE]}, {'transfers': ['t1']},
+                {'transfers': [{'id': 't1', 'name': 'part.stl', 'state': 'failed', 'error': 'disk full'}]}]
+            ok, failed = flux_notify.send_files([str(self.file)], wait=0)
+        self.assertFalse(ok)
+        self.assertIn('disk full', failed)
+        with patch('omarchy_ai.execution.flux_approve.Fluxd') as fluxd:
+            fluxd.return_value.call.side_effect = [
+                {'devices': [self.PHONE]}, {'transfers': ['t1']},
+                {'transfers': [{'id': 't1', 'name': 'part.stl', 'state': 'active', 'size': 100, 'done': 40}]}]
+            ok, pending = flux_notify.send_files([str(self.file)], wait=0)
+        self.assertTrue(ok)
+        self.assertIn('40%', pending)
+        self.assertIn('not arrived yet', pending)
+
+    def test_a_tool_on_every_surface_and_a_rule_in_the_prompt(self):
+        from omarchy_ai.execution import catalog, tools
+        from omarchy_ai.voice import prompt_v2
+        self.assertIn('send_to_phone', catalog.catalog())
+        self.assertEqual(tools.effect_class('send_to_phone'), tools.IRREVERSIBLE)
+        self.assertIn("'via Flux'", prompt_v2._CORE)
+        self.assertIn('send_to_phone', prompt_v2._CORE)

@@ -1,0 +1,60 @@
+--- a/jarvis-wall-panel.js
++++ b/jarvis-wall-panel.js
+@@ -295,11 +295,14 @@
+       .jwp-q-banner.jwp-q-on { transform:translate(-50%,0); opacity:1; pointer-events:auto; }
+       .jwp-q-head { font-family:'Orbitron',sans-serif; font-size:12px; letter-spacing:4px; color:#ffc440; text-shadow:0 0 10px rgba(255,196,64,.8); animation:jwp-blink 2.4s ease-in-out infinite; }
+       .jwp-q-text { margin-top:4px; font-family:'Rajdhani',sans-serif; font-size:19px; font-weight:600; line-height:1.25; max-height:3.8em; overflow:hidden; }
++      .jwp-q-dismiss { position:absolute; right:8px; top:8px; width:44px; height:44px; border:0; border-radius:8px; background:#302819; color:#ffd878; font-size:28px; cursor:pointer; }
++      .jwp-q-head, .jwp-q-text { padding-right:42px; }
+       .jwp-q-hint { margin-top:4px; font-family:'Share Tech Mono',monospace; font-size:11px; letter-spacing:1px; color:#c9a24a; }
+     </style>
+     <div class="jwp-root">
+       <div class="jwp-q-banner" role="button">
+         <div class="jwp-q-head">WAITING FOR YOU</div>
++        <button class="jwp-q-dismiss" type="button" aria-label="Dismiss request" title="Dismiss request">&times;</button>
+         <div class="jwp-q-text" dir="auto"></div>
+         <div class="jwp-q-hint"></div>
+       </div>
+@@ -488,6 +491,10 @@
+       qHint: this.querySelector(".jwp-q-hint"),
+     };
+     this._els.qBanner.addEventListener("click", () => this._qTap());
++    this.querySelector(".jwp-q-dismiss").addEventListener("click", (event) => {
++      event.stopPropagation();
++      this._qDismiss();
++    });
+     this._qRender();
+
+     this._initPlanCard();
+@@ -2174,8 +2181,30 @@
+     }
+   }
+
++  _qDismissedIds() {
++    if (!this._qDismissed) {
++      let ids = [];
++      try { ids = JSON.parse(localStorage.getItem("jwp-dismissed-questions") || "[]"); } catch (_) {}
++      this._qDismissed = new Set(Array.isArray(ids) ? ids.filter(id => typeof id === "string") : []);
++    }
++    return this._qDismissed;
++  }
++
++  _qDismiss() {
++    const { first } = this._qCurrent();
++    if (!first) return;
++    const ids = this._qDismissedIds();
++    ids.add(first.id);
++    // Bound local storage; each new question has its own id.
++    while (ids.size > 500) ids.delete(ids.values().next().value);
++    try { localStorage.setItem("jwp-dismissed-questions", JSON.stringify([...ids])); } catch (_) {}
++    this._questions.delete(first.id);
++    this._qHintUntil = 0;
++    this._qRender();
++  }
++
+   _qEvent(data) {
+-    if (!data.id) return;
++    if (!data.id || this._qDismissedIds().has(data.id)) return;
+     this._questions = this._questions || new Map();
+     if (data.question === "open" && data.text) {
+       const known = this._questions.get(data.id);

@@ -154,7 +154,7 @@ class OutageTests(unittest.TestCase):
         "error code: 522",
         "camera_snapshot failed: [Errno 111] Connection refused",
         "Remote end closed connection without response",
-        "couldn't read the MyApi vault: timed out",
+        "couldn't read the token vault: timed out",
         "Could not get a picture from the driveway camera: timeout",
     ]
 
@@ -233,13 +233,6 @@ class OutageTests(unittest.TestCase):
             2.0,
         )
         self.assertIsNone(e.due(3.0, ["type it"], "I can't do that."))
-        e.observe_call(
-            "myapi_send",
-            {},
-            False,
-            "MyApi action not run: Jev did not find an explicit instruction",
-            4.0,
-        )
         e.observe_call(
             "x", {}, False, "NOT sent: the email has no matching approval", 5.0
         )
@@ -384,7 +377,7 @@ class ServiceTests(RuntimeHarness):
         self.rt = self.runtime([], ScriptedJev())
         patch.object(service, "get_runtime", return_value=self.rt).start()
         patch("omarchy_ai.config.load_config").start()
-        patch.object(service, "_myapi_job", return_value=False).start()
+        patch.object(service, "_services_job", return_value=False).start()
         patch.object(service, "_scheduled_jobs", return_value=[]).start()
         patch.object(service, "_skill_for", return_value=None).start()
         asking.reset_for_tests()

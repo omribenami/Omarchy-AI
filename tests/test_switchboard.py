@@ -112,22 +112,22 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(v.action, "execute")
         self.assertIn("unavailable", v.evidence)
 
-    def test_myapi_write_requires_jev_verified_confirmation(self):
-        args = {"service": "gmail", "path": "/send", "method": "POST"}
-        denied = Switchboard(FakeJev(confirmed=0.1)).review("myapi_write", args, ctx("no"))
+    def test_an_approved_write_requires_jev_verified_confirmation(self):
+        args = {"operation": "print", "confirmed": True}
+        denied = Switchboard(FakeJev(confirmed=0.1)).review("forge", args, ctx("no"))
         self.assertEqual(denied.action, "reject")
-        approved = Switchboard(FakeJev(confirmed=0.99)).review("myapi_write", args, ctx("yes"))
+        approved = Switchboard(FakeJev(confirmed=0.99)).review("forge", args, ctx("yes"))
         self.assertEqual(approved.action, "execute")
 
-    def test_direct_send_command_counts_as_explicit_approval(self):
-        args = {"recipient_email": "chris@example.com", "subject": "Quote", "body": "Any update?"}
+    def test_direct_command_counts_as_explicit_approval(self):
+        args = {"operation": "print", "confirmed": True}
         verdict = Switchboard(FakeJev(confirmed=0.99)).review(
-            "myapi_gmail_send", args, ctx("Send this email to Chris at chris@example.com"))
+            "forge", args, ctx("Print the bracket now"))
         self.assertEqual(verdict.action, "execute")
 
-    def test_myapi_write_fails_closed_when_jev_is_down(self):
-        args = {"service": "gmail", "path": "/send", "method": "POST"}
-        verdict = Switchboard(FakeJev(fail=True)).review("myapi_write", args, ctx("yes"))
+    def test_an_approved_write_fails_closed_when_jev_is_down(self):
+        args = {"operation": "print", "confirmed": True}
+        verdict = Switchboard(FakeJev(fail=True)).review("forge", args, ctx("yes"))
         self.assertEqual(verdict.action, "reject")
 
     def test_repeated_identical_calls_reuse_the_decision(self):
@@ -425,7 +425,7 @@ class OriginAndAlternativesTests(unittest.TestCase):
 
     def test_a_write_keeps_its_confirmation_question_without_a_shortlist(self):
         jev = BetterJev(confirmed=0.99)
-        Switchboard(jev).review("myapi_write", {"service": "gmail", "path": "/send", "method": "POST"}, ctx("yes"))
+        Switchboard(jev).review("forge", {"operation": "print", "confirmed": True}, ctx("yes"))
         self.assertIn("confirmed", jev.calls[0][1])
         self.assertNotIn("better_tool", jev.calls[0][1])
 

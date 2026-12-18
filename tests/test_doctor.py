@@ -247,46 +247,6 @@ class NetworkTests(DoctorCase):
             self.check(fn, quick=True)
         self.assertEqual(self.http.calls, [])
 
-    def _identity(self):
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-        from cryptography.hazmat.primitives.serialization import (
-            Encoding,
-            NoEncryption,
-            PrivateFormat,
-            PublicFormat,
-        )
-        import base64
-
-        key = Ed25519PrivateKey.generate()
-        identity = {
-            "private_key": base64.b64encode(
-                key.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption())
-            ).decode(),
-            "public_key": base64.b64encode(
-                key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
-            ).decode(),
-            "key_fingerprint": "fp-test",
-        }
-        (self.conf / "myapi").mkdir()
-        (self.conf / "myapi" / "identity.json").write_text(json.dumps(identity))
-
-    def test_myapi(self):
-        self.assertEqual(self.check(doctor.check_myapi).status, GREEN)  # not used
-        self.write_config({"myapi_enabled": True})
-        self.assertEqual(
-            self.check(doctor.check_myapi).status, YELLOW
-        )  # on, not connected
-        self._identity()
-        from omarchy_ai.myapi import client
-
-        url = client.BASE_URL + "/services"
-        self.http.replies[url] = Response(200, b"{}")
-        self.assertEqual(self.check(doctor.check_myapi).status, GREEN)
-        url_, headers, _ = self.http.calls[-1]
-        self.assertIn("X-Agent-Signature", headers)
-        self.http.replies[url] = Response(403, b"{}")
-        self.assertEqual(self.check(doctor.check_myapi).status, RED)
-
     def test_version(self):
         url = doctor.LATEST_RELEASE_URL
         self.http.replies[url] = Response(200, b'{"tag_name": "v1.2.3"}')
@@ -532,8 +492,8 @@ class StateTests(DoctorCase):
         now = time.time()
         entry = {
             "effect_id": "eff1",
-            "kind": "myapi",
-            "tool": "myapi_execute",
+            "kind": "composio_execute",
+            "tool": "composio_execute",
             "target": "gmail:send",
             "state": "uncertain",
             "ts": now,
@@ -767,7 +727,7 @@ class TraceTests(DoctorCase):
             json.dumps(
                 {
                     "effect_id": "e1",
-                    "tool": "myapi_execute",
+                    "tool": "composio_execute",
                     "target": "gmail",
                     "state": "confirmed",
                     "ts": effect_ts,

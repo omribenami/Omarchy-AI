@@ -16,7 +16,7 @@ from unittest.mock import Mock, patch
 
 from omarchy_ai.composio import auth, client, connections
 from omarchy_ai.core import approvals, conversations, effects, pending_actions
-from omarchy_ai.execution import composio_agent, dispatch, catalog, myapi_agent
+from omarchy_ai.execution import composio_agent, dispatch, catalog, decisions
 
 
 class FakeComposio:
@@ -198,7 +198,7 @@ class ComposioTests(unittest.TestCase):
             (self.directory / "project.json").stat().st_mode & 0o777, 0o600
         )
         self.assertNotIn(self.api.key, (self.directory / "login.json").read_text())
-        with patch.object(myapi_agent, "_choose", return_value=(self.api.slug, 0.99)):
+        with patch.object(decisions, "_choose", return_value=(self.api.slug, 0.99)):
             missing = composio_agent.run({"request": "Find my Trip page in Notion"})
         payload = json.loads(missing.message)
         self.assertFalse(payload["connected"])
@@ -216,14 +216,14 @@ class ComposioTests(unittest.TestCase):
     def read_request(self):
         with (
             patch.object(
-                myapi_agent,
+                decisions,
                 "_choose",
                 side_effect=[(self.api.slug, 0.99), ("done", 0.99)],
             ),
-            patch.object(myapi_agent, "_yes", return_value=0.99),
-            patch.object(myapi_agent, "_writes", return_value=False),
+            patch.object(decisions, "_yes", return_value=0.99),
+            patch.object(decisions, "_writes", return_value=False),
             patch.object(
-                myapi_agent,
+                decisions,
                 "_observe",
                 side_effect=lambda s, m, q, raw: json.loads(raw),
             ),
@@ -309,11 +309,9 @@ class ComposioTests(unittest.TestCase):
         self.assertFalse(any(p.endswith("/execute") for _, p, _, _ in self.api.calls))
         args = action["arguments"]
         with patch.object(conversations, "add_card"):
-            ok, message = myapi_agent.decide(
-                action["id"], True, "on the phone", by="tap"
-            )
+            ok, message = decisions.decide(action["id"], True, "on the phone", by="tap")
             self.assertTrue(ok, message)
-            again, _ = myapi_agent.decide(action["id"], True, "on the phone", by="tap")
+            again, _ = decisions.decide(action["id"], True, "on the phone", by="tap")
             self.assertFalse(again)
         self.assertEqual(
             pending_actions.get(action["id"])["status"], pending_actions.DONE
@@ -443,21 +441,21 @@ class ComposioTests(unittest.TestCase):
             result = settings.cmd_composio(SimpleNamespace(command="connect-composio"))
         self.assertIn("url", result)
         begin.assert_called_once_with()
-        for tools in (dispatch.registry_tools(False), catalog.declared(False)):
+        for tools in (dispatch.registry_tools(), catalog.declared()):
             self.assertTrue(
                 {"composio", "connect_composio"} <= {t["name"] for t in tools}
             )
             self.assertNotIn("composio_execute", {t["name"] for t in tools})
 
-    def test_connected_project_replaces_legacy_tools_on_every_catalog_path(self):
+    def test_no_catalog_path_offers_the_retired_myapi_tools(self):
         self.configured()
         for declared in (
-            dispatch.registry_tools(True),
-            catalog.declared(True),
-            list(catalog.catalog(True).values()),
+            dispatch.registry_tools(),
+            catalog.declared(),
+            list(catalog.catalog().values()),
         ):
             self.assertFalse(any(t["name"].startswith("myapi") for t in declared))
-        self.assertNotIn("myapi(", catalog.signatures(True))
+        self.assertNotIn("myapi(", catalog.signatures())
 
     def test_settings_does_not_reauthorize_an_active_service(self):
         from omarchy_ai.cli import settings

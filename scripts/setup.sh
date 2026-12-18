@@ -32,7 +32,7 @@ echo "==> Verified Jev Ultrafast browser agent"
 echo "==> Installing command launchers in ~/.local/bin"
 USER_BIN_DIR="$HOME/.local/bin"
 mkdir -p "$USER_BIN_DIR"
-for command_name in omarchy-ai omarchy-ai-doctor omarchy-ai-dashboard omarchy-ai-task omarchy-ai-tool omarchy-ai-vault; do
+for command_name in omarchy-ai omarchy-ai-doctor omarchy-ai-task omarchy-ai-tool omarchy-ai-vault; do
   launcher="$USER_BIN_DIR/$command_name"
   target="$PROJECT_DIR/.venv/bin/$command_name"
   if [[ -e "$launcher" && ! -L "$launcher" ]]; then
@@ -90,7 +90,5 @@ echo
 echo "Say 'omachy' to talk. Additional bundled wake words can be enabled in Settings."
 echo "End a conversation by saying goodbye/stop/that's all."
 echo
-echo "Optional: connect Gmail/Calendar/Drive/Notion/Slack and more via MyApi"
-echo "(myapiai.com) from the Omarchy AI settings panel's \"Connect services"
-echo "to Omarchy AI\" section, then watch live usage with:"
-echo "  omarchy-ai-dashboard"
+echo "Optional: connect Gmail/Calendar/Drive/Notion/Slack and more through"
+echo "Composio from the Omarchy AI settings panel."

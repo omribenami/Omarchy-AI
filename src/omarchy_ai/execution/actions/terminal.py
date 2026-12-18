@@ -26,7 +26,7 @@ def open_terminal(args: dict) -> ActionResult:
         from .. import tile_logs
 
         _initial_log_path, argv_prefix, terminal_label = tile_logs.start_terminal_log()
-        result = _run_detached(["omarchy-launch-terminal", *argv_prefix])
+        result = _run_detached(["omarchy-launch-terminal", *argv_prefix], reason="open_terminal")
         if result.ok:
             result.message = (
                 f"opened {terminal_label}; use that exact title when focusing it "
@@ -35,7 +35,7 @@ def open_terminal(args: dict) -> ActionResult:
         return result
     except Exception:  # noqa: BLE001
         log.exception("tile_logs setup failed, opening terminal untracked")
-        return _run_detached(["omarchy-launch-terminal"])
+        return _run_detached(["omarchy-launch-terminal"], reason="open_terminal")
 
 
 def read_tile_log(args: dict) -> ActionResult:
@@ -54,7 +54,7 @@ def terminal_task(args: dict) -> ActionResult:
     """Run a command in the assistant's own terminal (tmux): visible on the
     user's screen when she is the only operator, in the background while the
     user is working. Nothing is typed through the user's keyboard."""
-    from .. import operator, workbench
+    from .. import operator, tidy, workbench
     command = str(args.get("command") or "").strip()
     if not command:
         return ActionResult(False, "command is required")
@@ -72,6 +72,8 @@ def terminal_task(args: dict) -> ActionResult:
     if not started.ok:
         return started
     show = args.get("show", "auto")
+    if tidy.explicit_show(args):
+        workbench.keep(name)
     on_screen = operator.visible(show)
     if on_screen:
         shown = workbench.show(name)
@@ -89,6 +91,8 @@ def terminal_task(args: dict) -> ActionResult:
     typed = workbench.send(name, passwords.ssh_terminal_command(command))
     if not typed.ok:
         return typed
+    if tidy.ledger and (item := tidy.ledger.sessions.get(workbench._session(name))):
+        item.close_on_exit = True
     where = ("on the user's screen" if on_screen else
              "in the background because the user is working (it moves to their screen when they stop "
              "touching it for ~30s, or say terminal_show)")
@@ -116,6 +120,7 @@ def terminal_show(args: dict) -> ActionResult:
     from .. import workbench
     name = str(args.get("name") or "")
     workbench.pending_handover.discard(name)
+    workbench.keep(name)
     return workbench.show(name)
 
 
@@ -156,7 +161,7 @@ def terminal_sudo(args: dict) -> ActionResult:
     if remote_session and "password" in prompt:
         # A sudo prompt produced inside ssh belongs to the remote account. The
         # password the user supplied for that login is kept in the local
-        # keyring; MyApi's network token vault is unrelated and may be offline.
+        # keyring; the token vault (core/vault.py) is for programs' API tokens.
         password = passwords.ssh_password()
         if password is None:
             return ActionResult(False, "no password is saved locally for the remote sudo prompt")

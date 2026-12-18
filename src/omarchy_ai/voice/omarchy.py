@@ -206,7 +206,7 @@ class GatewayClient:
         # shape; the Gateway's OpenAI compatible endpoint uses the
         # function-nested Chat Completions form.
         tools = [{"type": "function", "function": {k: v for k, v in tool.items() if k != "type"}}
-                 for tool in dispatch.registry_tools(dispatch.myapi_on(self.config))]
+                 for tool in dispatch.registry_tools()]
         model = self._text_model()
         # Jev is the typed decision/browser policy, not a text model. Keep a
         # capable Gateway text model for the visible sentence layer.
@@ -521,7 +521,7 @@ class OmarchySession:
     async def _execute(self, name: str, args: dict) -> dict:
         # Only normalize the observed provider namespace, never arbitrary suffixes.
         name = dispatch.tool_name(name)
-        if not dispatch.known(name, dispatch.myapi_on(self.config)) or not isinstance(args, dict):
+        if not dispatch.known(name) or not isinstance(args, dict):
             return {"ok": False, "message": "The model requested an unknown action or invalid arguments."}
         if name == dispatch.RECENT_ACTIONS:
             return {"ok": True, "message": dispatch.recent_actions(self._action_log, args.get("target"))}

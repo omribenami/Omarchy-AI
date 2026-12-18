@@ -99,7 +99,7 @@ ALLOWED = {
     # Only the Gemini sessions have these layers in front of a call.
     "gemini_layers": "Jev's switchboard reviews each call (it can send one back, never approve it); the Jev fast "
     "path, escalation and a skill's start run as the harness, unguarded, on the user's own words; results may "
-    "carry an escalation self-check note; MyApi results are refined",
+    "carry an escalation self-check note",
     # Ordering of concurrent calls.
     "ordering": {
         "gemini": "BLOCKING calls run one at a time and NON_BLOCKING ones in the background (Gemini's async "
@@ -608,10 +608,10 @@ class DispatchParity(ParityCase):
 class ToolSetParity(unittest.TestCase):
     """Every surface declares the one registry (execution/dispatch.py)."""
 
-    def reachable(self, declared: set[str], myapi_on: bool) -> set[str]:
+    def reachable(self, declared: set[str]) -> set[str]:
         # A Gemini session may declare the core tools and use_tool; the rest is the catalog.
         if "use_tool" in declared:
-            declared = (declared - {"use_tool"}) | set(catalog.catalog(myapi_on))
+            declared = (declared - {"use_tool"}) | set(catalog.catalog())
         return declared
 
     def openai(self, config) -> set[str]:
@@ -679,7 +679,7 @@ class ToolSetParity(unittest.TestCase):
                 client.chat([{"role": "user", "content": "hi"}])
         return {t["function"]["name"] for t in sent["tools"]}
 
-    def declared(self, config, myapi_on: bool) -> dict[str, set[str]]:
+    def declared(self, config) -> dict[str, set[str]]:
         sets = {
             "desktop-openai": self.openai(config),
             "phone-openai": self.phone_openai(config),
@@ -694,22 +694,14 @@ class ToolSetParity(unittest.TestCase):
             "satellite": self.gemini(config),
             "gateway-pipeline": self.pipeline_tools(config),
         }
-        return {name: self.reachable(tools, myapi_on) for name, tools in sets.items()}
+        return {name: self.reachable(tools) for name, tools in sets.items()}
 
-    def check(
-        self, config, myapi_on: bool, speaker_tools: set[str] = frozenset()
-    ) -> None:
-        registry = {t["name"] for t in dispatch.registry_tools(myapi_on)} | {
-            "end_conversation"
-        }
-        with (
-            patch.object(dispatch, "myapi_on", return_value=myapi_on),
-            patch("omarchy_ai.myapi.is_connected", return_value=myapi_on),
-        ):
-            sets = self.declared(config, myapi_on)
+    def check(self, config, speaker_tools: set[str] = frozenset()) -> None:
+        registry = {t["name"] for t in dispatch.registry_tools()} | {"end_conversation"}
+        sets = self.declared(config)
         self.assertEqual(set(sets), set(SURFACES))
         for name, tools in sets.items():
-            with self.subTest(surface=name, myapi=myapi_on):
+            with self.subTest(surface=name):
                 expected = set(registry)
                 for change in ALLOWED["tools"].get(name, {}):
                     (expected.add if change[0] == "+" else expected.discard)(change[1:])
@@ -718,11 +710,10 @@ class ToolSetParity(unittest.TestCase):
                 self.assertEqual(tools, expected)
 
     def test_the_same_tools_everywhere(self):
-        for myapi_on in (False, True):
-            for picker in (False, True):
-                config = Config()
-                config.myapi_enabled, config.tool_picker = myapi_on, picker
-                self.check(config, myapi_on)
+        for picker in (False, True):
+            config = Config()
+            config.tool_picker = picker
+            self.check(config)
 
     def test_a_tool_the_user_added_is_on_every_surface(self):
         added = {
@@ -735,13 +726,13 @@ class ToolSetParity(unittest.TestCase):
             for picker in (False, True):
                 config = Config()
                 config.tool_picker = picker
-                self.check(config, False)
-            self.assertTrue(dispatch.known("parity_user_tool", False))
+                self.check(config)
+            self.assertTrue(dispatch.known("parity_user_tool"))
 
     def test_with_speaker_id_the_gemini_sessions_add_remember_voice(self):
         config = Config()
         config.speaker_id_enabled = True
-        self.check(config, False, {"remember_voice"})
+        self.check(config, {"remember_voice"})
 
     def test_the_satellite_declares_the_desktops_tools(self):
         # It has no screen: its prompt says so (SATELLITE_NOTE), its tools stay the same.

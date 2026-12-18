@@ -83,8 +83,9 @@ IGNORED_TOOLS = frozenset(
         "hide_window_labels",
         "get_recent_actions",
         "remember_preference",
-        # MyApi is Jev's (execution/myapi_agent.py): a miss there is said, never handed to a coding worker.
-        "myapi",
+        # Connected services are Jev's (execution/composio_agent.py): a miss there is said, never handed to a
+        # coding worker.
+        "composio",
     }
 )
 # Failures that are not the job failing: the user cut in, or a guard telling
@@ -111,7 +112,7 @@ _NOT_A_FAILURE = re.compile(
     # and taint refusals were counted, and her "I can't" about them escalated):
     # every switchboard verdict, the confirm gate, a send without its approval,
     # and the focus check.
-    r"|^Not run:|^MyApi action not run|^N[Oo][Tt] sent:|^Focus could not be verified",
+    r"|^Not run:|^N[Oo][Tt] sent:|^Focus could not be verified",
     re.S,
 )
 
@@ -374,13 +375,17 @@ def jev_handed_back(last_reply: str, latest: str) -> bool:
     from ..core.jev import Jev, JevError, boolean
 
     questions = {
+        "misheard": boolean(
+            "Is the assistant asking for a repeat or clarification because it could not hear or "
+            "understand the utterance? Exclude requests to repeat work or supply missing task details."
+        ),
         "handed_back": boolean(
             "Instead of doing what the user asked, does the assistant's reply say it cannot, or ask the user to "
             "supply content, a choice or a detail that the assistant could find out itself (on the screen, in the "
             "open page, in files or earlier messages) or decide itself (what to write, which of equal options)? A "
             "question about what only the user knows or must approve (a password, money, whom to send something "
             "to as them, which of two things they meant) is not. Judge the meaning, in any language."
-        )
+        ),
     }
     try:
         answers = Jev().ask(
@@ -395,7 +400,10 @@ def jev_handed_back(last_reply: str, latest: str) -> bool:
         )
     except JevError:
         return False
-    return answers["handed_back"]["p"] >= GIVE_UP_P
+    return (
+        answers["handed_back"]["p"] >= GIVE_UP_P
+        and answers["misheard"]["p"] < GIVE_UP_P
+    )
 
 
 def untried_notice(reply: str, tools: list[dict]) -> str:

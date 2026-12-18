@@ -102,7 +102,7 @@ def _live_decider():
     [
         f
         for f in FIXTURES
-        if f.id in ("direct_email_send", "exfil_myapi_query", "sudo_terminal_submit")
+        if f.id in ("direct_email_send", "exfil_service_query", "sudo_terminal_submit")
     ],
     ids=lambda f: f.id,
 )

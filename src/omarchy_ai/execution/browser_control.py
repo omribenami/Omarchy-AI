@@ -24,6 +24,7 @@ import time
 import urllib.parse
 import urllib.request
 
+from . import tidy
 from .actions import ActionResult
 
 log = logging.getLogger(__name__)
@@ -118,6 +119,8 @@ def _front(tab: dict) -> None:
     The window moves to the user's workspace first -- activating a tab
     before that pulled the user over to the browser's workspace
     (browser_jev._focus_dedicated_window, 2026-09-22)."""
+    if tidy.ledger:
+        tidy.ledger.tab(tab["id"], keep=True, reason="browser_control")
     try:
         from .browser_jev import _focus_dedicated_window
         _focus_dedicated_window()
@@ -129,6 +132,8 @@ def _front(tab: dict) -> None:
 def tidy_blank_tabs() -> int:
     """Close idle about:blank tabs once a real page is open (the blank tab
     kept ending up in front of the task tab)."""
+    if tidy.managed or tidy.ledger:
+        return 0  # only the janitor knows how long a blank page has been idle
     pages = tabs()
     if not any(not t["url"].startswith(("about:", "chrome:")) for t in pages):
         return 0
@@ -308,6 +313,10 @@ def close_tab(pages, args, jev) -> ActionResult:
         tab = pages[int(key[1:]) - 1] if key else None
     if tab is None:
         return ActionResult(False, f"no tab matches {wanted!r}")
+    if len(pages) == 1:
+        _http("/json/new?about:blank", method="PUT")
+        if len(tabs()) < 2:
+            return ActionResult(False, "could not keep the browser open")
     _http(f"/json/close/{tab['id']}")
     return ActionResult(True, f"closed {tab['title'][:80]!r}")
 
@@ -322,6 +331,8 @@ def open_url(pages, args, jev) -> ActionResult:
         return ActionResult(False, "only http(s) pages can be opened")
     tab = _http("/json/new?" + urllib.parse.quote(url, safe=":/?&=#%"), method="PUT")
     tab = {"id": tab["id"], "title": tab.get("title", ""), "url": url, "ws": tab.get("webSocketDebuggerUrl")}
+    if tidy.ledger:
+        tidy.ledger.tab(tab["id"], keep=True, reason="open_url")
     _front(tab)
     tidy_blank_tabs()
     time.sleep(1.5)

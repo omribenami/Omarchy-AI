@@ -19,9 +19,10 @@ _TERMS = """PROJECT TERMS (never guess what a term means):
 - Jev: TypeSafe's typed decision model (an evaluation model that answers choice/boolean/score questions fast and
   accurately; it never writes text). Omarchy AI makes its decisions with it (src/omarchy_ai/core/jev.py, through the
   Vercel AI Gateway). "Jev-based"/"Jev-powered" means the decisions are made by Jev.
-- MyApi (myapiai.com): the user's API gateway: connected services, their machines, and a token vault. Vault tokens
-  (API keys) are for programs: `omarchy-ai-vault list` shows their names; `$(omarchy-ai-vault get 'NAME')` passes a
-  value to a command. Never print a value.
+- The vault: Omarchy AI's local token vault in GNOME Keyring. Its tokens (API keys) are for programs:
+  `omarchy-ai-vault list` shows their names; `$(omarchy-ai-vault get 'NAME')` passes a value to a command; the user
+  stores one with `omarchy-ai-vault set 'NAME'`. Never print a value.
+- Connected services (Gmail, Calendar, Drive, ...) go through Composio (the composio tool).
 - Omarchy AI / Omachy: this voice assistant; the user's own tools live in ~/.config/omarchy-ai/tools and are
   personal: never copy them, or anything about the user's own setup, into a repository."""
 

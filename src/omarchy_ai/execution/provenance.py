@@ -6,7 +6,7 @@ effect class:
     user         the user's own words
     system       the harness or the desktop itself (volume set, window focused)
     local_state  the assistant's own records (tasks, skills, schedules, memory)
-    external:<service>  a connected service (Gmail, MyApi, GitHub, a user tool)
+    external:<service>  a connected service (Gmail through Composio, GitHub, a user tool)
     web          a web page (the source becomes web:<host> from the call's url)
     file         a file's name or contents (file:<path>)
     terminal     terminal output and logs
@@ -107,8 +107,6 @@ def of(name: str, args: dict | None = None) -> str:
         return f"{FILE}:{str(args['path'])[:200]}"
     if declared == VISION and args.get("camera"):
         return f"{VISION}:camera:{str(args['camera'])[:60]}"
-    if declared == "external:myapi" and args.get("service"):
-        return f"{EXTERNAL}:{str(args['service'])[:60]}"
     return declared
 
 
@@ -932,21 +930,6 @@ def approval_needed(
     if unstated:
         reasons.append(f"{_shown(unstated)} wasn't stated by the user")
     return "; ".join(reasons) or None
-
-
-def read_query_needed(args: dict, *, said: str) -> str | None:
-    """Why a read whose arguments leave the machine (myapi_call's query)
-    needs the user's tap in a tainted conversation, or None. A query value
-    the user never said could carry data -- a canary, an id, an address --
-    out to the service as a URL parameter, so it falls to a tap."""
-    query = args.get("query") if isinstance(args, dict) else None
-    if not query:
-        return None
-    missing = _unsaid([text for _key, text in _leaves(query)], said)
-    if not missing:
-        return None
-    shown = ", ".join(repr(m[:80]) for m in missing[:3])
-    return f"a myapi_call query built from content ({shown}) would leave the machine"
 
 
 _CHOSEN_KEPT = 200  # targets of the assistant's own pre-taint calls a session keeps

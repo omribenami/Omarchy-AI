@@ -38,13 +38,13 @@ class BarTests(unittest.TestCase):
                 # With the tool picker on, the catalog (use_tool) reaches it.
                 self.assertIn(name, declared if not picker else catalog.catalog())
 
-    def test_connected_myapi_has_unique_tools_for_both_providers(self):
+    def test_tools_are_unique_for_both_providers(self):
         from omarchy_ai.config import Config
         from omarchy_ai.voice.live import build_session_config
         from omarchy_ai.voice.gemini_live import build_live_config
-        for enabled in (False, True):
-            with self.subTest(myapi_enabled=enabled), patch('omarchy_ai.voice.live.myapi.is_connected', return_value=True):
-                config = Config(myapi_enabled=enabled, tool_picker=False)
+        for connected in (False, True):
+            with self.subTest(composio=connected), patch('omarchy_ai.composio.status', return_value={'connected': connected}):
+                config = Config(tool_picker=False)
                 names = [t['name'] for t in build_session_config(config)['delegation']['responses']['tools']]
                 self.assertEqual(len(names), len(set(names)))
                 gemini_names = [t['name'] for t in build_live_config(config)['tools'][0]['function_declarations']]
@@ -52,7 +52,7 @@ class BarTests(unittest.TestCase):
                 for name in ('list_bar_icons', 'open_bar_panel', 'close_bar_panel'):
                     self.assertEqual(names.count(name), 1)
                     self.assertEqual(gemini_names.count(name), 1)
-                self.assertEqual('myapi_list_services' in names, enabled)
+                self.assertFalse(any(n.startswith('myapi') for n in names))
 
     def test_close_uses_hide_and_accepts_void_reply(self):
         with patch.object(bar, 'entries', return_value=[{'id': 'omarchy-ai.settings', 'name': 'AI Settings'}]), patch.object(bar, '_ipc', return_value='') as ipc:

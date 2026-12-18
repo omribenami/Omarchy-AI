@@ -29,6 +29,20 @@ def judge(gave_up=False, asks_why=False):
 
 
 class EscalatorTests(unittest.TestCase):
+    def test_request_to_repeat_misheard_audio_overrides_handoff(self):
+        answers = {"handed_back": {"p": 0.99}, "misheard": {"p": 0.99}}
+        with patch("omarchy_ai.core.jev.Jev") as jev:
+            jev.return_value.ask.return_value = answers
+            self.assertFalse(
+                escalation.jev_handed_back(
+                    "לא שמעתי היטב. תוכלי לחזור על דבריך?", "מה שאתה עכשיו"
+                )
+            )
+            answers["misheard"]["p"] = 0.01
+            self.assertTrue(
+                escalation.jev_handed_back("Look it up yourself", "Find the time")
+            )
+
     def test_proactive_goal_carries_prior_requirements_into_background_task(self):
         goal = escalation.proactive_goal(
             [

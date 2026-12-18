@@ -202,7 +202,7 @@ class DesktopLoopTests(unittest.TestCase):
         from omarchy_ai.config import Config
         from omarchy_ai.voice.live import build_session_config
         with patch("omarchy_ai.voice.live.load_recent_context", return_value=""), patch("omarchy_ai.voice.live.load_preferences", return_value=[]), patch("omarchy_ai.voice.live.updates.wake_notice", return_value=""):
-            session = build_session_config(Config(myapi_enabled=False))
+            session = build_session_config(Config())
         names = {t["name"] for t in session["delegation"]["responses"]["tools"]}
         self.assertTrue({"desktop_task", "browser_task", "search_os_knowledge", "describe_screen"} <= names)
         self.assertIn("remain the live conversational model", session["instructions"])

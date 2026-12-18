@@ -111,22 +111,27 @@ class InputGuardTests(unittest.TestCase):
         self.assertTrue(ends_session('press_key', {'key': 'd', 'modifiers': ['ctrl']}))
         self.assertFalse(ends_session('press_key', {'key': 'c', 'modifiers': ['ctrl']}))
 
-    SCHEDULED_SEND = {"kind": "action", "title": "note", "at": "18:00", "tool": "myapi_gmail_send",
-                      "args": {"recipient_email": "a@example.com", "subject": "Hi", "body": "Hello"}}
+    SCHEDULED_SEND = {"kind": "action", "title": "note", "at": "18:00", "tool": "composio_execute",
+                      "args": {"tool_slug": "GMAIL_SEND_EMAIL",
+                               "arguments": {"recipient_email": "a@example.com", "subject": "Hi"}}}
+
+    def voice_level(self):
+        """A call a counted spoken yes approves (core/approvals.py VOICE)."""
+        from omarchy_ai.core import approvals
+        return patch.object(approvals, "decide", return_value=approvals.Verdict(approvals.VOICE, "test"))
 
     def test_a_send_reaches_its_tool_which_prepares_the_confirm_card(self):
         # core/approvals.py: the card is the confirmation, so the guard does not block it.
-        args = {"service": "gmail", "path": "/messages/send", "method": "POST",
-                "body": {"to": "a@example.com"}, "description": "send mail to a@example.com"}
-        self.assertTrue(self.guard.run(self.execute, "myapi_write", args).ok)
-        self.execute.assert_called_with("myapi_write", args)
+        args = {"tool_slug": "GMAIL_SEND_EMAIL", "arguments": {"recipient_email": "a@example.com"}}
+        self.assertTrue(self.guard.run(self.execute, "composio_execute", args).ok)
+        self.execute.assert_called_with("composio_execute", args)
 
     def test_a_scheduled_send_needs_an_intervening_confirmation_turn(self):
         from omarchy_ai.core import approvals
         seen = []
         self.execute.side_effect = lambda name, args: (seen.append(approvals.approved_by(name, args)),
                                                        ActionResult(True, "scheduled"))[1]
-        with patch.object(approvals, "_speaker_id_enabled", return_value=False):
+        with patch.object(approvals, "_speaker_id_enabled", return_value=False), self.voice_level():
             self.assertFalse(self.guard.run(self.execute, "schedule_task", self.SCHEDULED_SEND).ok)
             self.assertFalse(self.guard.run(self.execute, "schedule_task", self.SCHEDULED_SEND).ok)
             self.guard.assistant_replied()
@@ -136,19 +141,12 @@ class InputGuardTests(unittest.TestCase):
 
     def test_a_changed_scheduled_send_needs_a_new_confirmation(self):
         from omarchy_ai.core import approvals
-        with patch.object(approvals, "_speaker_id_enabled", return_value=False):
+        with patch.object(approvals, "_speaker_id_enabled", return_value=False), self.voice_level():
             self.assertFalse(self.guard.run(self.execute, "schedule_task", self.SCHEDULED_SEND).ok)
             self.guard.assistant_replied()
             self.guard.heard_user("yes")
-            changed = {**self.SCHEDULED_SEND, "args": {**self.SCHEDULED_SEND["args"], "recipient_email": "b@x.io"}}
+            changed = {**self.SCHEDULED_SEND, "args": {**self.SCHEDULED_SEND["args"], "tool_slug": "GMAIL_REPLY"}}
             self.assertFalse(self.guard.run(self.execute, "schedule_task", changed).ok)
-
-    def test_the_switchboard_judgment_approves_nothing(self):
-        # A model judge may add a block, never stand in for the user's decision.
-        from omarchy_ai.core import approvals
-        with patch.object(approvals, "_speaker_id_enabled", return_value=False):
-            self.guard.approve_external_write("schedule_task", self.SCHEDULED_SEND)
-            self.assertFalse(self.guard.run(self.execute, "schedule_task", self.SCHEDULED_SEND).ok)
 
     def test_input_results_say_which_machine_runs_it(self):
         self.window = {'machine': 'REMOTE user@x230 (ssh): commands typed here run on that machine'}

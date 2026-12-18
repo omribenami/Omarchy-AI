@@ -49,7 +49,7 @@ class EndpointTests(unittest.IsolatedAsyncioTestCase):
 
 
 class StartEndpointTests(unittest.TestCase):
-    def run_cast(self, readiness):
+    def run_cast(self, readiness, update_error=None):
         with ExitStack() as stack:
 
             def mock(obj, name, **kwargs):
@@ -70,7 +70,8 @@ class StartEndpointTests(unittest.TestCase):
             mock(
                 casting,
                 "_install_or_update_receiver",
-                return_value=ActionResult(True, ""),
+                return_value=ActionResult(False, "installation failed"),
+                side_effect=update_error,
             )
             probe = mock(casting, "_signaling_ready", side_effect=readiness)
             run = mock(
@@ -103,3 +104,6 @@ class StartEndpointTests(unittest.TestCase):
         self.assertEqual(
             launch.call_args.args[0][-4:], ["--host", "192.0.2.10", "--port", "8765"]
         )
+
+    def test_update_exception_still_launches_receiver_and_connects(self):
+        self.run_cast([True], OSError("build unavailable")).assert_not_called()

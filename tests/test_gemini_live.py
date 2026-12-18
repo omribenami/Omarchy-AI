@@ -140,49 +140,6 @@ class GeminiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(reply.response['message']), MAX_TOOL_RESPONSE_CHARS)
         self.assertIn("tool result truncated", reply.response['message'])
 
-    async def test_myapi_result_is_refined_with_original_request(self):
-        adapter = GeminiLiveSession(Config())
-        session = SimpleNamespace(send_tool_response=AsyncMock())
-        call = types.FunctionCall(id="myapi", name="myapi_call", args={
-            "service": "gmail", "path": "/messages/1"
-        })
-        with patch.object(adapter, '_switchboard_context',
-                          return_value=SimpleNamespace(request="What did Chris say?")), \
-                patch('omarchy_ai.voice.gemini_live.run_action',
-                      return_value=ActionResult(True, '{"body":"Monday works"}')), \
-                patch('omarchy_ai.voice.gemini_live.refine_myapi_result',
-                      return_value='{"jev_refined":true,"answer":"Chris said Monday works."}') as refine, \
-                patch('omarchy_ai.voice.gemini_live.LiveSession._current_window', return_value={}):
-            await adapter._run_call(session, call)
-        refine.assert_called_once_with(
-            adapter.config, "What did Chris say?", '{"body":"Monday works"}'
-        )
-        reply = session.send_tool_response.call_args.kwargs['function_responses']
-        # Ranked inside its fence (plan 2.1): still marked untrusted.
-        self.assertEqual(reply.response['message'],
-                         '<untrusted source="gmail" kind="external">\n'
-                         '{"jev_refined":true,"answer":"Chris said Monday works."}\n</untrusted>')
-
-    async def test_myapi_refinement_failure_preserves_bounded_raw_result(self):
-        adapter = GeminiLiveSession(Config())
-        session = SimpleNamespace(send_tool_response=AsyncMock())
-        call = types.FunctionCall(id="myapi", name="myapi_call", args={
-            "service": "gmail", "path": "/messages/1"
-        })
-        raw = "x" * 500_000
-        with patch.object(adapter, '_switchboard_context',
-                          return_value=SimpleNamespace(request="Read it")), \
-                patch('omarchy_ai.voice.gemini_live.run_action',
-                      return_value=ActionResult(True, raw)), \
-                patch('omarchy_ai.voice.gemini_live.refine_myapi_result',
-                      side_effect=RuntimeError("offline")), \
-                patch('omarchy_ai.voice.gemini_live.LiveSession._current_window', return_value={}):
-            await adapter._run_call(session, call)
-        reply = session.send_tool_response.call_args.kwargs['function_responses']
-        self.assertTrue(reply.response['ok'])
-        self.assertEqual(len(reply.response['message']), MAX_TOOL_RESPONSE_CHARS)
-        self.assertIn("tool result truncated", reply.response['message'])
-
     def test_config_waits_for_action_results_and_preserves_shared_context(self):
         with patch('omarchy_ai.voice.live.load_preferences', return_value=['Type English']), patch('omarchy_ai.voice.live.load_recent_context', return_value='old task'):
             config = types.LiveConnectConfig(**build_live_config(Config()))
@@ -203,7 +160,7 @@ class GeminiTests(unittest.IsolatedAsyncioTestCase):
         # run_mission narrates through the session while it acts.
         self.assertEqual(by_name['run_mission'], 'NON_BLOCKING')
         # Slow tools are background "sub-agents" so the user can always keep
-        # talking (measured up to 11.2s for myapi_call while she sat frozen).
+        # talking (measured up to 11.2s for a service call while she sat frozen).
         from omarchy_ai.voice.gemini_live import NON_BLOCKING_ACTIONS
         for slow in ('describe_screen', 'start_casting', 'list_commands', 'check_assistant_updates'):
             # With the tool picker the catalog ones are reached through use_tool.
@@ -480,7 +437,7 @@ class OverlayStateTests(unittest.TestCase):
     def test_a_running_tool_is_thinking(self):
         s = self.session()
         self.assertEqual(s._display_state(100.0), "listening")
-        s._running_blocking = 1          # e.g. a MyApi call
+        s._running_blocking = 1          # e.g. a service call
         self.assertEqual(s._display_state(100.0), "thinking")
 
     def test_user_mid_sentence_stays_listening_then_thinking_until_the_reply(self):
@@ -1131,7 +1088,7 @@ class SilentWorkTests(unittest.IsolatedAsyncioTestCase):
         worker = asyncio.create_task(s._task_status(session))
         try:
             await asyncio.sleep(.7)
-            s._say_clip.assert_awaited_once_with("working")
+            s._say_clip.assert_awaited_once_with("working", unless_answered=True)
             session.send_client_content.assert_not_awaited()
         finally:
             worker.cancel()

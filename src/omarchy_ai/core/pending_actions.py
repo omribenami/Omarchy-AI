@@ -1,6 +1,7 @@
-"""Actions Omarchy prepared that wait for the user's OK (execution/myapi_agent.py).
+"""Actions Omarchy prepared that wait for the user's OK (execution/decisions.py).
 
-A MyApi call that sends, changes or deletes something is not run when it is
+A connected-service call (Composio) that sends, changes or deletes
+something, or a tool call held back for a tap, is not run when it is
 prepared: it waits here, and as a confirm card in its conversation, until the
 user taps Send or Cancel on the phone or says yes or no in that chat. Kept in
 the daemon's memory and on disk, so a restart does not lose one. Every change
@@ -9,7 +10,7 @@ cannot both claim one.
 
 States: waiting -> running -> done (outcome sent, done, failed, cancelled,
 dropped), or running -> uncertain when the process sending it died before
-MyApi answered. An uncertain one waits for the user: check, resend (a new,
+the service answered. An uncertain one waits for the user: check, resend (a new,
 deliberate send under a new origin) or drop.
 
 recover() (run at daemon startup and on each heartbeat) settles what a dead
@@ -47,7 +48,7 @@ STALE_CHAT_SECONDS = 3600
 STALE_RUNNING_SECONDS = 120
 
 WAITING, RUNNING, DONE, UNCERTAIN = "waiting", "running", "done", "uncertain"
-ACTION = "action:"  # the task_id prefix of an action's cards (execution/myapi_agent.py)
+ACTION = "action:"  # the task_id prefix of an action's cards (execution/decisions.py)
 
 
 def _load() -> dict:
@@ -98,13 +99,17 @@ def effect_key(action: dict) -> str:
         return effects.idem_key(
             origin_of(action), str(arguments.get("tool_slug") or ""), arguments
         )
-    from ..execution.actions.myapi_tools import myapi_write_key
+    from . import effects
 
-    return myapi_write_key(
+    # The key the retired MyApi writes used; a tapped tool call keeps no
+    # record under it, so an unknown one is reported as may-have-run.
+    return effects.idem_key(
         origin_of(action),
-        str(action.get("service") or ""),
         str(action.get("method") or ""),
-        action.get("arguments") or {},
+        {
+            "service": str(action.get("service") or ""),
+            "arguments": action.get("arguments") or {},
+        },
     )
 
 
@@ -261,7 +266,7 @@ def _reconcile(action: dict, now: float) -> dict | None:
     from . import effects
 
     title = str(action.get("title") or action.get("method") or "The action")
-    provider = "Composio" if action.get("tool") == "composio_execute" else "MyApi"
+    provider = "Composio" if action.get("tool") == "composio_execute" else "the service"
     key = effect_key(action)
     if effects.in_flight(key):
         return None
@@ -291,7 +296,7 @@ def _reconcile(action: dict, now: float) -> dict | None:
             "answered. Check whether it went out, then resend or drop it.",
         }
     if action.get("tool"):
-        # A tapped tool call (execution/myapi_agent.ask_tap) keeps no MyApi
+        # A tapped tool call (execution/decisions.ask_tap) keeps no
         # record of its own here: unknown means it may have run.
         return {
             "status": UNCERTAIN,

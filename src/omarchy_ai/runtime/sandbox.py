@@ -18,7 +18,7 @@ Policy by level (`for_command`):
   ~/.local/share/applications, shell rc files, the assistant's state
   directory and its installed tools. Hidden (empty): ~/.ssh, ~/.gnupg,
   ~/.password-store, keyring files, browser profiles and the assistant's
-  key files and MyApi identity. $XDG_RUNTIME_DIR is an empty tmpfs, so no
+  key files. $XDG_RUNTIME_DIR is an empty tmpfs, so no
   session socket (Wayland, Hyprland, PipeWire, D-Bus, keyring, gpg-agent,
   the assistant's control socket) is reachable unless granted below.
   Network: shared with the host unless the policy says otherwise.
@@ -28,11 +28,11 @@ Policy by level (`for_command`):
 
 Per-program grants (the plan's allowlist): a command that runs one of these
 programs gets only what that program needs. ssh/scp/rsync/sshpass/git see
-~/.ssh read-only; gpg/pass get ~/.gnupg and the agent socket; the MyApi
-vault gets its identity, the keyring over a filtered D-Bus and its runtime
-directory. Desktop programs get the specific sockets listed in SOCKETS.
+~/.ssh read-only; gpg/pass get ~/.gnupg and the agent socket; the token
+vault (core/vault.py: omarchy-ai-vault, secret-tool) gets the keyring over a
+filtered D-Bus (org.freedesktop.secrets only). Desktop programs get the specific sockets listed in SOCKETS.
 
-User tools (`for_tool`): read-only system and home, the MyApi vault (the
+User tools (`for_tool`): read-only system and home, the token vault (the
 documented way a tool gets its secrets), private writes to /tmp and
 ~/.cache, network. A tool.json "sandbox" field widens this: {"needs":
 ["assistant_keys", "desktop"]} or false (no sandbox).
@@ -288,7 +288,8 @@ def assistant_secrets() -> list[Path]:
         config.GEMINI_KEY_PATH,
         config.VERCEL_GATEWAY_KEY_PATH,
         config.LEGACY_KEY_PATH,
-        config.MYAPI_DIR,
+        # the retired MyApi identity, if one is still on disk
+        config.CONFIG_DIR / "myapi",
         config.CONFIG_DIR / "composio",
         config.CONFIG_DIR / "phone_bridge",
         config.CONFIG_DIR / "approval_pin.json",
@@ -306,7 +307,7 @@ def _assistant_keys() -> list[Path]:
         for p in assistant_secrets()
         if p
         not in (
-            config.MYAPI_DIR,
+            config.CONFIG_DIR / "myapi",
             config.CONFIG_DIR / "composio",
             config.CONFIG_DIR / "phone_bridge",
             config.CONFIG_DIR / "approval_pin.json",
@@ -528,15 +529,11 @@ def for_command(
 def _grant_vault(
     hidden: list[Path], expose: list[tuple[Path, bool]], sockets: set[str]
 ) -> list[Path]:
-    """The MyApi vault (myapi/vault.py): its identity, the keyring cache over
-    D-Bus (org.freedesktop.secrets) and its record of revealed values in the
-    runtime directory. Returns `hidden` without the identity."""
-    from .. import config
-
-    expose.append((config.MYAPI_DIR, False))
-    expose.append((config.RUNTIME_DIR, True))
+    """The token vault (core/vault.py): the keyring over D-Bus; the caller
+    filters the bus to org.freedesktop.secrets. Its values are only in the
+    keyring, so no file is exposed. Returns `hidden` unchanged."""
     sockets.add("dbus")
-    return [p for p in hidden if p != config.MYAPI_DIR]
+    return hidden
 
 
 def for_tool(folder: Path, spec: dict | None) -> Policy | None:

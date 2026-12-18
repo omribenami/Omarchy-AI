@@ -56,11 +56,11 @@ data and remain fenced by the tool runner.
 credential/session. It does not revoke grants at Google, Notion, or other
 providers; manage those in Composio or the provider's account settings.
 
-The MyApi settings section is replaced. Once Composio is connected, the
-legacy MyApi bar widget and conversational tools are hidden. Legacy MyApi
-code remains for existing saved routines and the separate token vault;
-its credentials and provider grants are not silently migrated or deleted.
-Authorize each desired service through Composio.
+MyApi shut down, and its code was removed on 2026-12-15: the bar widget,
+its tools, its email and calendar triggers and its token vault. Tokens for
+the user's own tools now live in the local vault (`omarchy-ai-vault set
+NAME`, GNOME Keyring); nothing was migrated from MyApi. Authorize each
+desired service through Composio.
 
 ## Validation
 

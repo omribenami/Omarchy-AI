@@ -278,15 +278,15 @@ class OwnAddressTests(unittest.TestCase):
 
 class OneCardTests(unittest.TestCase):
     def test_a_retry_while_its_card_waits_adds_no_card(self):
-        from omarchy_ai.execution import myapi_agent
+        from omarchy_ai.execution import decisions
 
-        waiting = [{"tool": "browser_task", "created": myapi_agent.time.time()}]
+        waiting = [{"tool": "browser_task", "created": decisions.time.time()}]
         with (
             patch.object(conversations, "CURRENT", SimpleNamespace(get=lambda: "c1")),
             patch("omarchy_ai.core.pending_actions.waiting_in", return_value=waiting),
             patch("omarchy_ai.core.pending_actions.create") as create,
         ):
-            result = myapi_agent.ask_tap(
+            result = decisions.ask_tap(
                 "browser_task",
                 {"url": "https://www.youtube.com"},
                 "came from content",

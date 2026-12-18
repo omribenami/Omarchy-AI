@@ -1,4 +1,5 @@
-"""Who a request comes from (core/identities.py) decides MyApi access and
+"""Who a request comes from (core/identities.py) decides access to the
+connected services (Composio) and
 where a reminder goes: an attached phone is certain, a voice is a match,
 typed at the computer is its owner, a background job acts as who asked."""
 import asyncio
@@ -13,7 +14,7 @@ import no_live_desktop  # noqa: F401 -- run alone too: no real notification, pus
 from omarchy_ai.config import Config
 from omarchy_ai.core import agenda, identities, outbox
 from omarchy_ai.core.identities import Identity
-from omarchy_ai.execution import actions, myapi_agent, provenance
+from omarchy_ai.execution import actions
 from omarchy_ai.execution.actions import ActionResult
 from omarchy_ai.phone import server
 from omarchy_ai.voice import speaker_id
@@ -21,7 +22,7 @@ from omarchy_ai.voice.gemini_live import GeminiLiveSession
 
 
 class Household(unittest.TestCase):
-    """person-a owns MyApi and has a phone; person-b has a phone; person-c has none."""
+    """person-a owns the services and has a phone; person-b has a phone; person-c has none."""
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -46,42 +47,37 @@ class Household(unittest.TestCase):
         self.addCleanup(identities.reset_current, token)
 
 
-class MyApiGateTests(Household):
+class ServicesGateTests(Household):
     def run_call(self):
-        ran = []
-        with patch.dict(actions.ACTIONS, {"myapi_call": lambda args: ran.append(args) or ActionResult(True, "ok")}):
-            result = actions.run_action("myapi_call", {"service": "x"})
-        return result, ran
+        # An empty request: past the owner check it stops before any service.
+        return actions.run_action("composio", {})
 
-    def test_only_the_owner_may_use_myapi(self):
+    def test_only_the_owner_may_use_the_services(self):
         for identity in (Identity(), Identity("person-b", "phone"), Identity("person-c", "voice")):
             with self.subTest(identity=identity):
                 token = identities.set_current(identity)
                 try:
-                    result, ran = self.run_call()
+                    result = self.run_call()
                 finally:
                     identities.reset_current(token)
                 self.assertFalse(result.ok)
-                self.assertIn("MyApi is private to Person A.", result.message)
-                self.assertEqual(ran, [])
+                self.assertIn("Composio is private to Person A.", result.message)
         self.as_(Identity("person-a", "voice"))
-        result, ran = self.run_call()
-        self.assertTrue(result.ok)
-        self.assertEqual(ran, [{"service": "x"}])
+        self.assertIn("Provide the service request", self.run_call().message)
 
-    def test_the_myapi_agent_refuses_too(self):
+    def test_the_low_level_write_refuses_too(self):
+        from omarchy_ai.execution import composio_agent
+
         self.as_(Identity("person-b", "phone"))
-        with patch("omarchy_ai.myapi.is_connected", return_value=True), patch.object(myapi_agent, "_run") as run:
-            result = myapi_agent.run({"request": "read my mail"})
+        with patch.object(composio_agent, "_prepare") as prepare:
+            result = composio_agent.execute({"tool_slug": "GMAIL_SEND_EMAIL", "arguments": {}})
         self.assertFalse(result.ok)
         self.assertIn("private to Person A", result.message)
-        run.assert_not_called()
+        prepare.assert_not_called()
 
     def test_without_an_owner_nothing_changes(self):
         identities.set_owner(None)
-        result, ran = self.run_call()  # nobody known
-        self.assertTrue(result.ok)
-        self.assertEqual(len(ran), 1)
+        self.assertIn("Provide the service request", self.run_call().message)  # nobody known
 
     def test_other_tools_are_not_gated(self):
         with patch.dict(actions.ACTIONS, {"get_time": lambda args: ActionResult(True, "noon")}):
@@ -109,21 +105,21 @@ class PhoneIdentityTests(Household):
 
     def test_a_phone_tool_call_runs_as_the_phones_person(self):
         seen = []
-        h = self.handler(self.pair(device="device-b"), {"name": "myapi_call", "arguments": {}})
+        h = self.handler(self.pair(device="device-b"), {"name": "get_time", "arguments": {}})
         with patch.object(server, "run_action", side_effect=lambda n, a: seen.append(identities.current())
                           or ActionResult(True, "ok")):
             h._handle_tool()
         self.assertEqual(seen, [Identity("person-b", "phone")])
         self.assertEqual(identities.current(), Identity(), "reset after the call")
 
-    def test_the_owners_phone_may_use_myapi_and_anothers_may_not(self):
-        with patch.dict(actions.ACTIONS, {"myapi_call": lambda args: ActionResult(True, "sent")}):
-            owner = self.handler(self.pair(device="device-a"), {"name": "myapi_call", "arguments": {}})
-            owner._handle_tool()
-            other = self.handler(self.pair(person="person-b"), {"name": "myapi_call", "arguments": {}})
-            other._handle_tool()
-        self.assertEqual(owner.sent, [{"ok": True, "message": provenance.fence("sent", "external:myapi")}])
+    def test_the_owners_phone_may_use_the_services_and_anothers_may_not(self):
+        owner = self.handler(self.pair(device="device-a"), {"name": "composio", "arguments": {}})
+        owner._handle_tool()
+        other = self.handler(self.pair(person="person-b"), {"name": "composio", "arguments": {}})
+        other._handle_tool()
+        self.assertIn("Provide the service request", owner.sent[0]["message"])
         self.assertFalse(other.sent[0]["ok"])
+        self.assertIn("private to Person A", other.sent[0]["message"])
 
     def test_the_openai_phone_prompt_names_a_known_person(self):
         config = SimpleNamespace(provider="openai")

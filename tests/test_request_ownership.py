@@ -114,7 +114,7 @@ class SpecialistTests(unittest.TestCase):
             )
             for name in ("_question_here", "_skill_for", "_same_job"):
                 stack.enter_context(patch.object(service, name, return_value=None))
-            for name in ("_myapi_job", "_standing_watch"):
+            for name in ("_services_job", "_standing_watch"):
                 stack.enter_context(patch.object(service, name, return_value=False))
             result = service.start_task({"goal": goal, "agent": agent})
         self.assertTrue(result.ok, result.message)
@@ -149,7 +149,7 @@ class SpecialistTests(unittest.TestCase):
                 for name in ("_question_here", "_skill_for"):
                     stack.enter_context(patch.object(service, name, return_value=None))
                 stack.enter_context(
-                    patch.object(service, "_myapi_job", return_value=False)
+                    patch.object(service, "_services_job", return_value=False)
                 )
                 goal = (
                     "Ask Codex to repair the parser"

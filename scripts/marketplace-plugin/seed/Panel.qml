@@ -1285,11 +1285,11 @@ Panel {
 
                 Toggle {
                   width: parent.width
-                  label: "MyApi owner"
-                  description: "Only one person owns the MyApi account."
+                  label: "Services owner"
+                  description: "Only one person owns the connected services (Composio)."
                   foreground: root.fg
                   checked: !!personCard.modelData.owner
-                  onClicked: root.identityCommand(["identity-owner", personCard.modelData.owner ? "none" : personCard.modelData.key], personCard.modelData.owner ? "No MyApi owner" : personCard.modelData.name + " owns MyApi")
+                  onClicked: root.identityCommand(["identity-owner", personCard.modelData.owner ? "none" : personCard.modelData.key], personCard.modelData.owner ? "No services owner" : personCard.modelData.name + " owns the services")
                 }
 
                 Button {

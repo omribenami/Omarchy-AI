@@ -262,4 +262,7 @@ class Jev:
                     BREAKER.failure()
                 raise JevError(str(exc)) from exc
         BREAKER.success()
+        from . import usage
+
+        usage.jev(response)
         return parse(response, questions)

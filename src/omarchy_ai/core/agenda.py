@@ -15,7 +15,7 @@ never generates text (docs.typesafe.ai), so:
   over lines that really exist, i.e. extraction without generation).
   Desktop goals run through the existing Jev observe/act/verify loop.
 - An 'action' job is a list of exact tool calls (any tool the assistant has:
-  smart-home, MyApi, desktop, terminal, user tools), fixed when the user asks
+  smart-home, Composio, desktop, terminal, user tools), fixed when the user asks
   for it and run unattended through the same run_action the conversation
   uses. Its result -- done, failed, or missed -- is told to the user at once
   (desktop + phone notification, and the assistant says it).
@@ -392,8 +392,8 @@ def _schedule_from(args: dict, kind: str, now: float) -> dict:
 
 def _registry() -> dict[str, dict]:
     """Every tool a scheduled action may call, by name, with its schema."""
-    from ..execution.tools import MYAPI_TOOLS, TOOLS
-    tools = {t["name"]: t for t in TOOLS + MYAPI_TOOLS}
+    from ..execution.tools import TOOLS
+    tools = {t["name"]: t for t in TOOLS}
     try:
         from ..execution import user_tools
         tools.update({t["name"]: t for t in user_tools.schemas()})
@@ -493,23 +493,19 @@ def steps_from(args: dict) -> list[dict]:
 
 
 def _approval_at_creation(steps: list[dict], now: float) -> dict | None:
-    """A scheduled action runs unattended, so a step that sends or destroys
-    is approved now, when the user makes it (core/approvals.py): the
-    schedule_task call itself was approved (a tap, or a counted yes), and the
-    job keeps each send's key so at run time exactly that send goes out."""
+    """A scheduled action runs unattended, so a step that needs approval is
+    approved now, when the user makes it (core/approvals.py): the
+    schedule_task call itself was approved (a tap, or a counted yes)."""
     from . import approvals
-    from ..execution.actions.myapi_tools import send_key_of
     needs = [s for s in steps if approvals.decide(s["tool"], s["args"]).level != approvals.AUTO]
-    keys = [k for k in (send_key_of(s["tool"], s["args"]) for s in steps) if k]
     if not needs:
-        # Nothing to approve, or sends a standing approval covers.
-        return {"by": approvals.STANDING_BY, "at": now, "keys": keys} if keys else None
+        return None
     by = approvals.approved_tool("schedule_task")
     if by is None:
         names = ", ".join(sorted({s["tool"] for s in needs}))
         raise ValueError(f"it runs {names} unattended, which needs the user's approval when it is scheduled: "
                          "read back exactly what it will do and when, wait for their yes, then call again")
-    return {"by": by, "at": now, "keys": keys}
+    return {"by": by, "at": now}
 
 
 def _trigger_from(job: dict, args: dict, now: float) -> None:
@@ -1001,21 +997,10 @@ def _run_action(job, now, jev):
     # At most once: the next run is committed before anything executes, so a
     # crash mid-run can never repeat a step (_report_interrupted reports it).
     _update(job["id"], started_at=now, next_run=schedule.next_run(job["schedule"], now))
-    from . import approvals
-    from ..execution.actions import ActionResult
-    from ..execution.actions.myapi_tools import send_key_of
     results, failed = [], None
-    approved = (job.get("approved") or {}).get("keys") or []
     for number, step in enumerate(job["steps"], 1):
-        key = send_key_of(step["tool"], step["args"])
-        if key is not None and key not in approved:
-            # Scheduled before approvals existed, or changed since: never sent unattended.
-            result, attempts = ActionResult(False, "NOT sent: this scheduled send was not approved when it was "
-                                                   "scheduled. Schedule it again to approve it."), 0
-            why: str | None = result.message
-        else:
-            with logs.bind(step_id=number), approvals.job_scope(job):
-                result, why, attempts = _call(step, f"agenda:{job['id']}:{now}:{number}", job["id"])
+        with logs.bind(step_id=number):
+            result, why, attempts = _call(step, f"agenda:{job['id']}:{now}:{number}", job["id"])
         line = {"tool": step["tool"], "ok": why is None, "result": result.message[:600], "attempts": attempts}
         results.append(line)
         log.info("agenda: %s step %d/%d %s -> %s%s", job["id"], number, len(job["steps"]), step["tool"],
@@ -1309,7 +1294,7 @@ def run_job(job: dict, jev: Jev | None = None, now: float | None = None) -> None
 
 def _run_job(job: dict, jev: Jev | None, now: float) -> None:
     from . import identities
-    # It runs as whoever asked for it (MyApi is the owner's: core/identities.py).
+    # It runs as whoever asked for it (connected services are the owner's: core/identities.py).
     token = identities.set_current(identities.Identity(job.get("requester"), job.get("requester_how")))
     try:
         if _missed(job, now):

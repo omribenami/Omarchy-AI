@@ -10,24 +10,6 @@ from . import provenance, tools
 from .actions import ActionResult
 
 
-EXTERNAL_WRITE_TOOLS = frozenset({
-    "myapi_write", "myapi_execute", "myapi_gmail_send", "myapi_gmail_reply",
-})
-
-
-def writes_externally(name: str, args: dict) -> bool:
-    """An external write now, or one scheduled to run unattended later
-    (schedule_task with such a step): both need the user's explicit yes."""
-    if name in EXTERNAL_WRITE_TOOLS:
-        return True
-    if name != "schedule_task" or not isinstance(args, dict):
-        return False
-    steps = args.get("steps")
-    steps = steps if isinstance(steps, list) else [steps] if isinstance(steps, dict) else []
-    names = [args.get("tool")] + [s.get("tool") or s.get("name") for s in steps if isinstance(s, dict)]
-    return any(n in EXTERNAL_WRITE_TOOLS for n in names)
-
-
 # Guards WHERE input lands (verified focus), never WHAT is typed. A former
 # "this looks like a conversational request" text heuristic was removed on
 # purpose: relaying the user's prompts into claude/codex terminals is the
@@ -193,19 +175,11 @@ class InputGuard:
             self._write_key, self._write_stage = None, ""
             return None
         self._write_key, self._write_at, self._write_stage = key, time.monotonic(), "blocked"
-        description = str(args.get("description") or args.get("title") or name.replace("myapi_", "").replace("_", " "))
+        description = str(args.get("description") or args.get("title") or name.replace("_", " "))
         return ActionResult(False, (
             f"NOT run yet: {description}. Ask the user to confirm this exact change and wait for "
             "their answer. Retry the identical call only after an explicit yes; if they change any detail, "
             "submit the changed call and confirm it separately."), harness=True)
-
-    def approve_external_write(self, name: str, args: dict) -> None:
-        """Kept for the sessions that call it after the Jev switchboard's
-        `confirmed` judgment; it approves nothing any more. A model judge may
-        add a block (its reject/ask verdicts) but never stands in for the
-        user's decision (core/approvals.py): a send becomes a confirm card,
-        and a schedule that sends waits for the user's own answer."""
-        return None
 
     def _session_end_allowed(self, name, args, window) -> ActionResult | None:
         """None to send it; otherwise the block, the first time around."""
@@ -305,15 +279,14 @@ class InputGuard:
         # Its words are the assistant's own where no content held them yet,
         # whether it runs or not.
         self.taint.wrote(args)
-        sends = name in approvals.SEND_TOOLS  # the tool itself prepares a confirm card
         if verdict.level == approvals.DENY:
             return ActionResult(False, f"NOT run: {verdict.reason}.", harness=True)
-        if verdict.level == approvals.VOICE and not sends:
+        if verdict.level == approvals.VOICE:
             refused = approvals.voice_refusal(tainted=self.taint.tainted)
             if refused is not None:
                 verdict = approvals.Verdict(approvals.TAP, f"a spoken yes does not count here: {refused}")
         if verdict.level == approvals.TAP:
-            from .myapi_agent import ask_tap
+            from .decisions import ask_tap
             return ask_tap(name, args, verdict.reason, self.taint.sources if self.taint.tainted else [])
         source = provenance.of(name, args)
 
@@ -329,8 +302,8 @@ class InputGuard:
                 self.taint.mark(source, str(result.message))
             return result
 
-        if verdict.level == approvals.VOICE and not sends:
-            # A schedule that sends: the identical call again after the user's yes.
+        if verdict.level == approvals.VOICE:
+            # The identical call again after the user's yes.
             blocked_write = self._external_write_allowed(name, args)
             if blocked_write is not None:
                 return blocked_write

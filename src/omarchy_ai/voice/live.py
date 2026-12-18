@@ -28,8 +28,7 @@ from aiortc import RTCConfiguration, RTCPeerConnection, RTCSessionDescription
 from aiortc.mediastreams import MediaStreamTrack
 from rapidfuzz import fuzz
 
-from .. import myapi
-from ..config import MYAPI_INSTRUCTIONS, Config
+from ..config import Config
 from .prompt_version import resolve_prompt_version
 from ..core.history import append_session, load_recent_context
 from ..core.summarize import archive_summaries, tail_chars
@@ -118,20 +117,9 @@ def build_session_config(config: Config, *, surface: str | None = None) -> dict:
         "A handoff may include already executed steps: read the trace and continue only "
         "remaining work. Never translate an unverified dispatch into a completion claim."
     )
-    from ..composio import status as composio_status
     from ..execution.composio_agent import INSTRUCTIONS as COMPOSIO_INSTRUCTIONS
 
     instructions += "\n\n" + COMPOSIO_INSTRUCTIONS
-    myapi_on = (
-        config.myapi_enabled
-        and myapi.is_connected()
-        and not composio_status()["connected"]
-    )
-    if myapi_on:
-        # Only mentioned/exposed at all once a connection actually exists
-        # — see execution/tools.py's MYAPI_TOOLS docstring for why this
-        # isn't just folded into the static TOOLS list.
-        instructions += "\n\n" + MYAPI_INSTRUCTIONS
     preferences = load_preferences()
     if preferences:
         # Standing corrections saved via remember_preference in past
@@ -181,7 +169,7 @@ def build_session_config(config: Config, *, surface: str | None = None) -> dict:
         "not ask for anything to be sent anywhere."
     )
     instructions += (
-        "\n\nBACKGROUND TOOLS: Slow tools (looking at the screen, casting, MyApi/email, the command "
+        "\n\nBACKGROUND TOOLS: Slow tools (looking at the screen, casting, connected services/email, the command "
         "search, update checks, desktop/browser tasks, missions) run in the background so the user can keep "
         "talking to you. When you call one, say a few words ('checking', 'on it') and keep listening; do not "
         "go silent waiting, and do not call it again. Its result arrives by itself; use it then. Never say it "
@@ -564,7 +552,7 @@ def build_session_config(config: Config, *, surface: str | None = None) -> dict:
                         },
                     },
                     # The one tool registry (execution/dispatch.py).
-                    *dispatch.registry_tools(myapi_on),
+                    *dispatch.registry_tools(),
                 ],
             },
         },

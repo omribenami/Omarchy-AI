@@ -13,12 +13,14 @@ from __future__ import annotations
 
 import json
 import re
+import secrets
 import shutil
 import socket
 import subprocess
 import time
 from pathlib import Path
 
+from . import tidy
 from .actions import ActionResult, _desktop_env, _run, _run_detached
 
 PREFIX = "oai-"
@@ -42,6 +44,13 @@ def slug(name: str) -> str:
 
 # Requested name -> the terminal it runs in (terminal_task reuses an idle one).
 aliases: dict[str, str] = {}
+# Completed commands are still readable after their tmux session is gone.
+completed: dict[str, str] = {}
+
+
+def keep(name):
+    if tidy.ledger and (item := tidy.ledger.sessions.get(_session(name))):
+        item.keep = True
 
 
 def resolve(name: str) -> str:
@@ -69,9 +78,16 @@ def start(name: str) -> ActionResult:
     session = _session(name)
     if exists(name):
         return ActionResult(True, f"terminal {slug(name)!r} already running")
-    made = _tmux("new-session", "-d", "-s", session, "-x", "200", "-y", "50", "-c", str(Path.home()))
+    made = _tmux("new-session", "-P", "-F", "#{pane_pid} @#{session_last_attached}",
+                 "-d", "-s", session, "-x", "200", "-y", "50", "-c", str(Path.home()))
     if made.returncode:
         return ActionResult(False, f"could not start terminal: {made.stderr.strip()}")
+    completed.pop(resolve(name), None)
+    if tidy.ledger:
+        # The pane PID distinguishes a new session reusing a previous name.
+        fields = made.stdout.split()
+        if len(fields) == 2 and fields[0].isdigit():
+            tidy.ledger.sessions[session] = tidy.Item("terminal_task", pane=int(fields[0]), attached=fields[1])
     _fixed_size(session)
     # A recognisable window title in the viewer: "Omarchy AI · <name>".
     _tmux("set-option", "-t", session, "set-titles", "on")
@@ -83,6 +99,8 @@ def send(name: str, text: str, enter: bool = True) -> ActionResult:
     if not exists(name):
         return ActionResult(False, f"no assistant terminal named {slug(name)!r}")
     session = _session(name)
+    if tidy.ledger and (item := tidy.ledger.sessions.get(session)):
+        item.last, item.close_on_exit = time.monotonic(), False
     # Literal keys (-l): no tmux key-name interpretation of the payload.
     for line_no, line in enumerate(str(text).split("\n")):
         if line_no:
@@ -143,6 +161,8 @@ def read(name: str, lines: int = 120, settle: bool = False) -> ActionResult:
     after terminal_task (0-1s in every journal read), before git, find or
     grep have printed anything."""
     if not exists(name):
+        if resolve(name) in completed:
+            return ActionResult(True, completed[resolve(name)] or "(no output)")
         return ActionResult(False, f"no assistant terminal named {slug(name)!r}")
     session = _session(name)
     _fixed_size(session)
@@ -217,6 +237,8 @@ def stop(name: str) -> ActionResult:
         return ActionResult(True, "already closed")
     actual = resolve(name)
     _tmux("kill-session", "-t", _session(name))
+    if tidy.ledger:
+        tidy.ledger.sessions.pop(_session(name), None)
     for alias in [a for a, target in aliases.items() if target == actual or a == actual]:
         del aliases[alias]
     return ActionResult(True, f"closed assistant terminal {actual!r}")
@@ -232,6 +254,8 @@ def idle_terminal() -> str | None:
         return None
     rows = sorted((line.split(" ", 1) for line in out.stdout.splitlines() if " " in line), reverse=True)
     for _, session in rows:
+        if tidy.ledger and (item := tidy.ledger.sessions.get(session)) and item.keep:
+            continue
         if session.startswith(PREFIX) and not _busy(session):
             return session[len(PREFIX):]
     return None
@@ -259,6 +283,7 @@ def viewer(name: str) -> dict | None:
     return next((c for c in _clients() if c.get("pid") in pids | parents), None)
 
 
+@tidy.using_desktop()
 def show(name: str) -> ActionResult:
     """Make her work visible on the user's current workspace."""
     if not exists(name):
@@ -276,9 +301,24 @@ def show(name: str) -> ActionResult:
         return ActionResult(True, f"assistant terminal {slug(name)!r} is on screen")
     if shutil.which("omarchy-launch-terminal") is None:
         return ActionResult(False, "omarchy-launch-terminal is unavailable")
-    _run_detached(["omarchy-launch-terminal", "tmux", "attach-session", "-t", _session(name)])
+    session = _session(name)
+    item = tidy.ledger.sessions.get(session) if tidy.ledger else None
+    if item and tidy.ledger:
+        # A user may already have attached and detached before handover.
+        try:
+            tidy.ledger.session(session)
+        except (OSError, subprocess.SubprocessError):
+            item.keep = True
+    token = "OMARCHY_AI_VIEWER=" + secrets.token_hex(12)
+    marker = ["env", token] if item else []
+    _run_detached(["omarchy-launch-terminal", *marker, "tmux", "attach-session", "-t", session])
     for _ in range(30):
-        if viewer(name) is not None:
+        if (window := viewer(name)) is not None:
+            if item and tidy.ledger:
+                try:
+                    tidy.ledger.session(session, window, token)
+                except (OSError, subprocess.SubprocessError):
+                    item.keep = True
             return ActionResult(True, f"assistant terminal {slug(name)!r} is on screen")
         time.sleep(0.1)
     return ActionResult(False, "viewer window did not appear")

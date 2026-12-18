@@ -31,7 +31,7 @@ flow and mistakes; a worker deliberately writing the ledger itself is not
 something a same-user check can stop.
 
 Every `run` and `test` runs in a bubblewrap sandbox (runtime/sandbox.py
-for_tool): the system and home read-only, the tool's folder, the MyApi vault
+for_tool): the system and home read-only, the tool's folder, the token vault
 (`omarchy-ai-vault get NAME`: the way a tool gets a secret), writes only to
 /tmp and ~/.cache, the network, and no ~/.ssh, ~/.gnupg, browser profiles or
 the assistant's key files. tool.json can widen that, and the widening is
@@ -73,15 +73,14 @@ OUTPUT_CHARS = 4000
 # start of every conversation, such as the devices a smart-home tool can
 # reach. Its output is kept this long, then fetched again in the background.
 CONTEXT_REFRESH_SECONDS = 600
-CONTEXT_MAX_CHARS = 3000
+CONTEXT_MAX_CHARS = 3400
 # What a tool.json "sandbox" field may add to the default tool sandbox.
 SANDBOX_NEEDS = frozenset({"assistant_keys", "desktop"})
 
 
 def _builtin_names() -> set[str]:
     from .actions import ACTIONS
-    from .tools import MYAPI_TOOLS
-    return set(ACTIONS) | {t["name"] for t in MYAPI_TOOLS} | {"use_tool", "end_conversation"}
+    return set(ACTIONS) | {"use_tool", "end_conversation"}
 
 
 def _hashes(folder: Path) -> dict[str, str]:
@@ -496,8 +495,12 @@ def _fetch_context(name: str, args: dict) -> None:
     try:
         result = run(name, args)
         if result.ok:
+            text = result.message
+            if name == "forge":
+                from .forge_references import guidance
+                text = guidance(text)
             with _context_lock:
-                _context[name] = (time.monotonic(), result.message[:CONTEXT_MAX_CHARS])
+                _context[name] = (time.monotonic(), text[:CONTEXT_MAX_CHARS])
         else:
             log.info("Tool %s context not refreshed: %s", name, result.message[:200])
     finally:
@@ -603,6 +606,9 @@ def run(name: str, args: dict):
     if moved:
         log.info("Tool %s arguments fitted to its schema: %s", name, ", ".join(moved))
     if name == "forge":
+        from .forge_references import conflict
+        if problem := conflict(args):
+            return ActionResult(False, problem)
         from .forge_missions import handoff
         if (handed := handoff(args)) is not None:
             return handed
@@ -627,6 +633,9 @@ def run(name: str, args: dict):
         if str(args.get("operation") or "") not in read_operations(name) and (context := kept_context(name)):
             message += _CONTEXT_ON_FAILURE.format(name=name, context=context)
         return ActionResult(False, message)
+    if name == "forge" and args.get("operation") == "playground":
+        from .forge_references import compare_pose
+        output = compare_pose(output)
     return ActionResult(True, output or "done")
 
 

@@ -112,7 +112,7 @@ Actions:
               SSH with a password (the user gave one, or said it is the same as root/sudo): `ssh-copy-id -i
               <key.pub> user@host` once, or `sshpass ssh user@host '<cmd>'`; the harness types the password.
               Remote sudo uses `sshpass ssh user@host 'sudo <cmd>'`; after HIGH approval, the harness supplies
-              that same locally-keyringed password to both SSH and remote sudo. Never use the MyApi token vault,
+              that same locally-keyringed password to both SSH and remote sudo. Never use the token vault,
               `secret-tool`, a shell substitution, or a platform password command for login/admin passwords.
               Never write a password into a command and never ask the user to do it by hand.
               Commands run in a sandbox: below ELEVATED, ~/.config is read-only and only the workspace, /tmp,
@@ -130,7 +130,7 @@ Actions:
               installed personal tools, their credential handling, desktop controls, browser, accounts and skills.
 - assistant_tool: {"name": "<discovered tool name>", "args": {...matching its schema}}
               Uses Omarchy's existing tool runner, credential broker and permission policy. Use browser_task
-              for web navigation and forms. Use MyApi only for account reads. A result with decision=ask pauses
+              for web navigation and forms. Use composio for connected-service accounts. A result with decision=ask pauses
               for approval; never try a different route around it. Tool success still needs an outcome check.
 - finish:     {"status": "done|failed|blocked|needs_code_change|needs_user",
                "summary": "<what you did and found, concrete>", "findings": ["<fact with the command that showed it>", ...],
@@ -330,6 +330,55 @@ def _fp(*parts) -> str:
     return hashlib.sha1("\x1f".join(str(p) for p in parts).encode()).hexdigest()[:12]
 
 
+# Churn: look-ups in a row that change nothing and finish nothing. The exact-
+# repeat guard below misses it, because every look-up is a different one
+# (another file, another --help), so code counts them: CHURN_NUDGE in a row
+# and the brief tells the worker to act or finish, again every CHURN_RENUDGE.
+# No stop of its own: MAX_ACTIONS bounds the run. Idea from Warden's
+# deterministic churn detector (github.com/domdoss/Warden).
+CHURN_NUDGE = 6
+CHURN_RENUDGE = 3
+LOOKUP_ACTIONS = frozenset({"find_tools", "tools", "help", "screen"})
+CHURN_NOTE = (
+    "You have taken {n} look-up actions in a row without changing anything or finishing. You have enough to go "
+    "on: take the action that does the job now, or finish with what you found (a diagnosis is a finish with "
+    "status done; something truly missing is blocked or needs_user). Do not look anything else up first."
+)
+
+
+def _looked_only(action: str, step: dict, result) -> bool | None:
+    """True when this action only looked (a read-only command, discovery,
+    a read-only assistant tool), False when it did or tried something,
+    None when nothing ran (a proposal that was not executed)."""
+    if action in LOOKUP_ACTIONS:
+        return True
+    if isinstance(result, dict) and set(result) == {"error"}:
+        return None  # an unknown tool or action: nothing ran
+    if action == "run":
+        ran = [
+            r
+            for r in (result if isinstance(result, list) else [])
+            if isinstance(r, dict) and r.get("decision") == "allow"
+        ]
+        if not ran or any(
+            r.get("decision") != "allow" for r in result if isinstance(r, dict)
+        ):
+            # Held for approval or refused: an attempt to change something.
+            return False if result else None
+        from ..permissions import classify
+
+        return all(
+            r.get("risk") == "LOW"
+            and not classify(str(r.get("command") or ""), step.get("cwd")).writes
+            for r in ran
+        )
+    if action == "assistant_tool":
+        from ...execution.tools import EFFECT_CLASSES, READ
+
+        return EFFECT_CLASSES.get(str(step.get("name") or "")) == READ
+    return False
+
+
 class SystemAgent(Executor):
     name = "SYSTEM_AGENT"
     kind = "internal"
@@ -366,6 +415,7 @@ class SystemAgent(Executor):
         history: list[dict] = list(saved.get("history") or [])[-20:]
         seen: dict[str, int] = {}
         errors: dict[str, int] = {}
+        lookups = 0  # consecutive look-up actions (CHURN_NUDGE)
         warnings: list[str] = []
         model_failures = 0
         started = time.monotonic()
@@ -665,6 +715,17 @@ class SystemAgent(Executor):
             history.append(entry)
             if checkpoint:
                 checkpoint([self._bounded(e) for e in history[-20:]], None)
+            looked = _looked_only(action, step, entry.get("result"))
+            if looked is not None:
+                lookups = lookups + 1 if looked else 0
+                if (
+                    lookups >= CHURN_NUDGE
+                    and (lookups - CHURN_NUDGE) % CHURN_RENUDGE == 0
+                ):
+                    warnings.append(CHURN_NOTE.format(n=lookups))
+                    log.info(
+                        "system agent churn: %d look-ups in a row; nudged", lookups
+                    )
             if action != "run":
                 # Browser and API loops need the same no-progress protection
                 # as shell commands. Only identical actions AND results count.
@@ -877,7 +938,7 @@ class WorkflowAgent(SystemAgent):
     kind = "internal"
     description = (
         "Omarchy's persistent workflow coordinator for multi-stage user jobs that combine connected "
-        "services (email, cloud accounts, receipts) and browser work. It uses MyApi for account reads "
+        "services (email, cloud accounts, receipts) and browser work. It uses Composio for account reads "
         "and the Jev browser for web steps, preserves state between stages, and waits only for a real "
         "approval or missing input. Not for source-code changes."
     )

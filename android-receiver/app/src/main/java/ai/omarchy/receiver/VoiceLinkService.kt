@@ -36,7 +36,9 @@ import kotlin.math.sqrt
  * The voice link outside a cast (Omarchy's voice/tv_voice.py): this TV's
  * microphone goes to the desktop, which listens for the wake word, and her
  * replies come back and play here. Whatever is on screen (Fully Kiosk with
- * Forge, another app) stays there.
+ * Forge, another app) stays there, unless Omarchy sends a page of its own
+ * (U frames: HologramActivity, which needs "display over other apps",
+ * granted by adb appops, to open from this background service).
  *
  * Settings come once from Omarchy over adb (VoiceLinkActivity extras) and
  * stay in preferences: host, port, key, and pin, the SHA-256 of the desktop's
@@ -280,6 +282,11 @@ class VoiceLinkService : Service() {
                         queuedUntil = 0L
                         playingUntil = SystemClock.elapsedRealtime() + ECHO_TAIL_MS
                     }
+                    'U' -> runCatching {
+                        // A page on this screen (HologramActivity), or {"close": true}.
+                        val page = org.json.JSONObject(String(payload, Charsets.UTF_8))
+                        HologramActivity.open(this, if (page.optBoolean("close")) null else page.getString("url"))
+                    }.onFailure { Log.w(TAG, "page frame not shown: ${it.message}") }
                 }
             }
         } finally {

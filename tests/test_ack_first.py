@@ -143,9 +143,7 @@ class AckFirstTests(Simulated):
         async def one(i):
             s, _ = self.session()
             started = time.monotonic()
-            self.call(
-                s, f"g{i}", "myapi_gmail_search", query="newer_than:7d", slow=True
-            )
+            self.call(s, f"g{i}", "composio", request="my mail this week", slow=True)
             self.assertTrue(await self.until(lambda: not s._audio.empty(), timeout=5))
             latencies.append(time.monotonic() - started)
 
@@ -173,7 +171,7 @@ class AckFirstTests(Simulated):
     async def test_one_ack_per_request_even_for_two_slow_calls(self):
         s, _ = self.session()
         self.call(s, "t1", "start_task", goal="write the report", slow=True)
-        self.call(s, "t2", "myapi_call", service="calendar", slow=True)
+        self.call(s, "t2", "composio", request="my calendar", slow=True)
         await asyncio.sleep(1.3)
         self.assertEqual(self.clips(s), [CLIP])
 
@@ -186,7 +184,7 @@ class AckFirstTests(Simulated):
     async def test_typed_requests_get_no_spoken_acknowledgement(self):
         s, _ = self.session()
         s._last_user_speech = 0.0  # the text chat: no words spoken aloud
-        self.call(s, "g1", "myapi_gmail_search", query="x", slow=True)
+        self.call(s, "g1", "composio", request="x", slow=True)
         await asyncio.sleep(1.0)
         self.assertEqual(self.clips(s), [])
 

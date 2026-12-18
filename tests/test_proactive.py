@@ -75,6 +75,14 @@ class EngineTests(unittest.TestCase):
             music_log_path=Path(self.dir.name) / "music.jsonl",
         )
 
+    def test_save_leaves_another_writers_temp_file_alone(self):
+        engine = self.engine(House(), {})
+        other = engine.state_path.with_suffix(".tmp")
+        other.write_text("pending")
+        engine._save(123)
+        self.assertEqual(json.loads(engine.state_path.read_text())["last_tick"], 123)
+        self.assertEqual(other.read_text(), "pending")
+
     def shabbat_rule(self):
         return {
             "rules": [
@@ -770,6 +778,48 @@ class AnnouncerTests(unittest.TestCase):
 
         asyncio.run(call())
         return sent
+
+    def test_phone_live_config_declares_voice_pe_even_with_tool_picker(self):
+        from omarchy_ai.phone.gemini import build_live_config
+
+        live = build_live_config(
+            Config(provider="gemini", satellite_display_speaker="pe", tool_picker=True)
+        )
+        names = {t["name"] for t in live["tools"][0]["function_declarations"]}
+        self.assertIn("say_aloud", names)
+        self.assertIn("default to Voice PE using say_aloud", live["system_instruction"])
+
+    def test_say_aloud_queues_only_on_voice_pe_as_quoted_speech(self):
+        from omarchy_ai.execution.actions import run_action
+
+        with (
+            patch("omarchy_ai.voice.satellite.display_speaker", return_value="pe"),
+            patch("omarchy_ai.voice.satellite.reachable", return_value=True),
+            patch("omarchy_ai.voice.satellite.ask", return_value=True) as ask,
+        ):
+            result = run_action("say_aloud", {"message": "ארוחת הערב מוכנה"})
+        self.assertTrue(result.ok)
+        self.assertIn("unconfirmed", result.message)
+        ask.assert_called_once()
+        entry = ask.call_args.args[0]
+        self.assertEqual(entry["speaker"], "pe")
+        [text] = self.say(entry)
+        self.assertIn("ארוחת הערב מוכנה", text)
+        self.assertIn("<untrusted", text)
+        self.assertIn("verbatim", text)
+
+    def test_no_rerouting_when_voice_pe_is_unavailable(self):
+        from omarchy_ai.execution.actions import run_action
+
+        with (
+            patch("omarchy_ai.voice.satellite.display_speaker", return_value="pe"),
+            patch("omarchy_ai.voice.satellite.reachable", return_value=False),
+            patch("omarchy_ai.voice.satellite.ask") as ask,
+            patch("omarchy_ai.voice.satellite.announce") as announce,
+        ):
+            self.assertFalse(run_action("say_aloud", {"message": "hello"}).ok)
+            ask.assert_not_called()
+            announce.assert_not_called()
 
     def test_an_offer_names_the_call_to_make_on_a_yes(self):
         [text] = self.say(

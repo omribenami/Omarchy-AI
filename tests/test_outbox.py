@@ -272,8 +272,7 @@ class AckTests(OutboxCase):
 
     def test_which_calls_are_acknowledged(self):
         for tool in (
-            "myapi_gmail_search",
-            "myapi_list_services",
+            "composio",
             "start_task",
             "browser_task",
             "desktop_task",

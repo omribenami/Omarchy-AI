@@ -12,7 +12,7 @@ Core Python code lives under `src/omarchy_ai/`. Keep features within the existin
 - Run the CI gates (`.github/workflows/ci.yml`) before a pull request: `uv lock --check`, `uv run --frozen ruff check`, `uv run --frozen ruff format --check`, `uv run --frozen mypy`, `CI=1 uv run --frozen pytest -q`. `CI=1` skips tests marked `live` or `hardware`; pytest also collects `evals/`.
 - `.venv/bin/python -m unittest discover -s tests` still runs the Python test suite (the XDG isolation in `tests/conftest.py` applies only under pytest).
 - `node --test tests/phone_text.test.cjs` runs the phone-page JavaScript tests.
-- `uv run --frozen pytest tests/chaos -m chaos` runs the fault-injection tests (`core/crashpoints.py`, `tests/chaos/harness.py`, `tests/fakes/myapi_server.py`). `OMARCHY_CHAOS_RUNS=<n>` lengthens the randomized crash loop (CI runs 9).
+- `uv run --frozen pytest tests/chaos -m chaos` runs the fault-injection tests (`core/crashpoints.py`, `tests/chaos/harness.py`). `OMARCHY_CHAOS_RUNS=<n>` lengthens the randomized crash loop (CI runs 9).
 - `uv run --frozen python -m evals compare` scores the behavior evals for the legacy prompt and prompt v2 against `evals/baselines/deterministic.json` (`--update` rewrites it). The injection suite is `evals/injection/`. See `evals/README.md`.
 - `uv build` creates Python distributions.
 - `cd android-receiver && mise exec -- ./gradlew :app:assembleDebug` builds the debug APK with the pinned JDK/SDK environment.

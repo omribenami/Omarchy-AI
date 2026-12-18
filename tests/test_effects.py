@@ -9,12 +9,10 @@ from pathlib import Path
 from unittest import mock
 
 import no_live_desktop
-from fakes.myapi_server import FakeMyApi, fake_identity
 from omarchy_ai.core import approvals, effects
 from omarchy_ai.execution import actions
 from omarchy_ai.execution.actions import ActionResult
 from omarchy_ai.execution.verified_input import InputGuard
-from omarchy_ai.myapi import MyApiClient
 from omarchy_ai.runtime.executors.base import DONE, Report
 from test_task_runtime import RuntimeHarness, ScriptedJev, ScriptExecutor, git_repo
 
@@ -252,119 +250,6 @@ class PerformTests(JournalCase):
         effects.prune(time.time() + effects.RETENTION_SECONDS + 60)
         self.assertEqual(effects.records(), [])
         self.assertIsNone(effects.lookup(effects.idem_key("old", "send", {})))
-
-
-class MyApiWriteTests(JournalCase):
-    def setUp(self):
-        super().setUp()
-        self.fake = FakeMyApi()
-        self.addCleanup(self.fake.close)
-        patcher = self.fake.patch()
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        identity = mock.patch(
-            "omarchy_ai.myapi.client._load_identity", side_effect=fake_identity
-        )
-        identity.start()
-        self.addCleanup(identity.stop)
-        connected = mock.patch.object(actions.myapi, "is_connected", return_value=True)
-        connected.start()
-        self.addCleanup(connected.stop)
-        usage = mock.patch.object(actions.myapi_usage, "record")
-        usage.start()
-        self.addCleanup(usage.stop)
-
-    def send(self, **extra):
-        args = {
-            "recipient_email": "a@example.com",
-            "subject": "Hi",
-            "body": "Hello",
-            **extra,
-        }
-        # The user's tap on its confirm card (core/approvals.py).
-        with approvals.approved_call("myapi_gmail_send", args, "tap"):
-            return actions.run_action("myapi_gmail_send", args)
-
-    def test_the_key_travels_as_the_idempotency_key_header(self):
-        with effects.origin("turn:s:1"):
-            self.assertTrue(self.send().ok)
-        (write,) = self.fake.writes
-        arguments = write.body["params"]["arguments"]
-        self.assertEqual(
-            write.idempotency_key,
-            effects.idem_key(
-                "turn:s:1",
-                "GMAIL_SEND_EMAIL",
-                {"service": "gmail", "arguments": arguments},
-            ),
-        )
-
-    def test_a_retry_in_the_same_turn_is_not_sent_twice(self):
-        with effects.origin("turn:s:1"):
-            first, second = self.send(), self.send()
-        self.assertEqual(first, second)
-        self.assertEqual(len(self.fake.writes), 1)
-        with effects.origin("turn:s:2"):
-            self.send()
-        self.assertEqual(len(self.fake.writes), 2)
-
-    def test_a_timeout_is_uncertain_and_the_retry_says_so_instead_of_sending(self):
-        self.fake.hang(match="/execute")
-        with (
-            effects.origin("turn:s:1"),
-            mock.patch("omarchy_ai.myapi.client._TIMEOUT", 0.3),
-        ):
-            first = self.send()
-            self.assertFalse(first.ok)
-            self.assertIn("MyApi action failed", first.message)
-            self.fake.release()
-            again = self.send()
-        self.assertEqual(len(self.fake.writes), 1)
-        self.assertTrue(effects.not_dispatched(again))
-
-    def test_an_answered_error_is_failed_and_may_be_retried(self):
-        self.fake.fail(500, match="/execute")
-        with effects.origin("turn:s:1"):
-            self.assertFalse(self.send().ok)
-            self.fake.reset()
-            self.assertTrue(self.send().ok)
-        self.assertEqual(
-            len(self.fake.writes), 1
-        )  # reset() cleared the first one's record
-        self.assertEqual(
-            [r["state"] for r in effects.records() if r["state"] in effects.FINAL],
-            ["failed", "confirmed"],
-        )
-
-    def test_refused_connections_were_never_sent(self):
-        from omarchy_ai.myapi.client import _never_sent
-        import socket
-
-        self.assertTrue(_never_sent(ConnectionRefusedError()))
-        self.assertTrue(_never_sent(socket.gaierror()))
-        self.assertFalse(_never_sent(TimeoutError()))
-
-    def test_myapi_write_journals_the_proxy_call(self):
-        args = {
-            "service": "gmail",
-            "path": "/x",
-            "method": "POST",
-            "body": {"a": 1},
-            "description": "first wording",
-        }
-        with (
-            effects.origin("turn:s:1"),
-            approvals.approved_call("myapi_write", args, "tap"),
-        ):
-            for _ in range(2):
-                actions.run_action("myapi_write", args)
-        (write,) = self.fake.writes
-        self.assertTrue(write.idempotency_key)
-
-    def test_reads_carry_no_key_and_are_not_journaled(self):
-        MyApiClient().call_service("gmail", "/gmail/v1/users/me/messages", "GET")
-        self.assertIsNone(self.fake.requests[-1].headers.get("Idempotency-Key"))
-        self.assertEqual(effects.records(), [])
 
 
 class FileTests(JournalCase):

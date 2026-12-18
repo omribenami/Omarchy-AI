@@ -46,21 +46,21 @@ class CatalogTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
         self.assertNotIn("look_camera", catalog.CORE)
         self.assertIn("look_camera", catalog.catalog())
-        self.assertNotIn("look_camera", {t["name"] for t in catalog.declared(myapi_on=True)})
+        self.assertNotIn("look_camera", {t["name"] for t in catalog.declared()})
         pick = catalog.resolve({"name": "look_camera", "args": {"camera": "Gate", "question": "who is there?"}})
         self.assertEqual((pick.run, pick.tool), (True, "look_camera"))
 
-    def test_myapi_is_declared_directly_when_connected(self):
-        # 2026-09-30: MyApi is Jev's single entry point (execution/myapi_agent.py).
-        names = {t["name"] for t in catalog.declared(myapi_on=True)}
-        self.assertIn("myapi", names)
-        self.assertNotIn("myapi", {t["name"] for t in catalog.declared()})
+    def test_no_retired_myapi_tool_is_declared(self):
+        # MyApi was removed 2026-12-15; Composio is the services entry point.
+        names = {t["name"] for t in catalog.declared()}
+        self.assertIn("composio", names)
+        self.assertFalse(any(n.startswith("myapi") for n in names))
 
     def test_a_call_nested_inside_args_is_unwrapped(self):
-        args = {"recipient_email": "a@example.com", "subject": "Hi", "body": "Hello"}
-        r = catalog.resolve({"request": "send it", "args": {"name": "myapi_gmail_send", "args": args}}, myapi_on=True)
+        args = {"percent": 40}
+        r = catalog.resolve({"request": "set it", "args": {"name": "volume_set", "args": args}})
         self.assertTrue(r.run)
-        self.assertEqual((r.tool, r.args), ("myapi_gmail_send", args))
+        self.assertEqual((r.tool, r.args), ("volume_set", args))
 
     def test_a_confident_pick_without_arguments_runs_at_once(self):
         r = catalog.resolve({"request": "turn on the night light"}, jev=PickJev("nightlight_toggle"))
@@ -106,6 +106,13 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(r.args, {"args": ["capture", "screenrecording", "--stop-recording"]})
         self.assertFalse(r.picked)  # the switchboard still reviews filled arguments
         self.assertEqual(asked, [("run_omarchy_command", "stop screen recording", "stop the recording")])
+
+    def test_an_approval_without_an_operation_is_never_filled(self):
+        # Phone 2026-12-13 01:00: forge {gcode_id, confirmed: true} was filled as "answer".
+        tool = {"name": "forge", "parameters": {"required": ["operation"], "properties": {
+            "operation": {"type": "string", "enum": ["answer", "print"]}}}}
+        self.assertIsNone(catalog._complete(tool, {"gcode_id": "g_1", "confirmed": True}, "", "yes go",
+                                            lambda *a: self.fail("an approval must not be filled")))
 
     def test_a_confident_pick_is_filled_too(self):
         r = catalog.resolve({"request": "close the disable-wifi terminal"}, jev=PickJev("terminal_close"),
@@ -155,18 +162,6 @@ class CatalogTests(unittest.TestCase):
 
     def test_signatures_mark_required_parameters(self):
         self.assertIn("set_reminder(minutes*, message)", catalog.signatures())
-
-    def test_documented_myapi_operation_keeps_exact_execute_shape(self):
-        r = catalog.resolve({
-            "name": "GMAIL_CREATE_EMAIL_DRAFT",
-            "parameters": {"recipient_email": "a@example.com", "body": "hello"},
-            "request": "Create a draft to a@example.com",
-        }, myapi_on=True)
-        self.assertTrue(r.run)
-        self.assertEqual(r.tool, "myapi_execute")
-        self.assertEqual(r.args["service"], "gmail")
-        self.assertEqual(r.args["operation"], "GMAIL_CREATE_EMAIL_DRAFT")
-        self.assertEqual(r.args["arguments"]["body"], "hello")
 
 
 class LiveConfigTests(unittest.TestCase):
@@ -337,6 +332,25 @@ class CatalogOriginTests(unittest.TestCase):
             session = SimpleNamespace(send_tool_response=AsyncMock())
             asyncio.run(s._run_call(session, SimpleNamespace(id="c1", name="use_tool", args={"request": "x"})))
         self.assertEqual(resolve.call_args.kwargs["origin"]["channel"], "desktop-text")
+
+    def test_fill_args_includes_origin_when_known(self):
+        seen = []
+
+        def complete(system, payload):
+            seen.append((system, payload))
+            return {"call_arguments": {"operation": "show", "target": "phone"}}
+
+        tool = {"name": "forge", "description": "Forge 3D", "parameters": {"type": "object", "properties": {}}}
+        with patch("omarchy_ai.execution.catalog._tool_context", return_value=""):
+            args = catalog.fill_args(tool, "show it", "show it", complete, origin=self.SPEAKER)
+        self.assertEqual(args, {"operation": "show", "target": "phone"})
+        self.assertEqual(seen[0][1]["origin"]["channel"], "satellite")
+        self.assertIn("`origin`", seen[0][0])
+
+        seen.clear()
+        with patch("omarchy_ai.execution.catalog._tool_context", return_value=""):
+            catalog.fill_args(tool, "show it", "show it", complete, origin={"channel": None})
+        self.assertNotIn("origin", seen[0][1])
 
 
 if __name__ == "__main__":

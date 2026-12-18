@@ -176,7 +176,8 @@ Say the wake word ("omachy"), press **Super + `**, or type with
 - From a paired phone on your LAN or tailnet: talk or type to the assistant,
   watch the desktop live, unlock the screen, or send the output to the TV.
 - *"Find the signed contract in my email and save the attachment."* — reads
-  Gmail and 200+ other services through MyApi instead of screen-scraping.
+  Gmail and the other services you connect through Composio instead of
+  screen-scraping.
 
 **Instant desktop control**
 - *"Move this terminal to workspace 4"*, *"mute the mic"*, *"fullscreen the
@@ -328,15 +329,15 @@ src/omarchy_ai/
               TV picker and task/routine/approval HUD IPC
   phone/      HTTPS phone bridge, Gemini phone bridge, audio to TV,
               phone presence (keep awake while a phone is connected)
-  myapi/      MyApi client, usage log and dashboard
+  composio/   Composio client and service connections
   knowledge/  packaged Omarchy expert guide, capability registry, Arch notes
-  cli/        omarchy-ai-settings, omarchy-ai-task, omarchy-ai-dashboard,
-              omarchy-ai-doctor (health checks), omarchy-ai-tool (tools
-              the assistant writes for itself)
+  cli/        omarchy-ai-settings, omarchy-ai-task, omarchy-ai-doctor
+              (health checks), omarchy-ai-tool (tools the assistant writes
+              for itself); omarchy-ai-vault is core/vault.py
 android-receiver/  Kotlin/Compose Android TV receiver app
 quickshell/        Quickshell/QML plugins: watchdog HUD, task/routine HUDs and
                    approval envelope, text chat, window labels, settings,
-                   MyApi, TV picker, quota alert
+                   TV picker, quota alert
 systemd/           omarchy-ai.service template
 docs/              getting-started, ADR-0001 (architecture),
                    ADR-0002 (Task Runtime), ADR-0003 (Jev switchboard),
@@ -546,7 +547,7 @@ About 90 typed tools plus Omarchy's full command set:
   (a folder with `tool.json`, `run` and `test`, checked and staged with
   `omarchy-ai-tool`). Nothing is installed without your approval; approval
   pins every file's hash, and the new tool is usable in the same
-  conversation. A tool runs sandboxed with the MyApi vault and the
+  conversation. A tool runs sandboxed with the token vault and the
   network; its `tool.json` can ask for more with
   `"sandbox": {"needs": ["assistant_keys", "desktop"]}`, cut the network
   with `"network": false` in the same object, or opt out with
@@ -582,7 +583,7 @@ About 90 typed tools plus Omarchy's full command set:
   any language. It double-checks what it heard when speech recognition
   garbles Hebrew into another language.
 - **Acknowledged at once, answered once.** A request that will take a while
-  (a task, a browser action, MyApi or Gmail, anything expected to take more
+  (a task, a browser action, a connected service, anything expected to take more
   than 5 s) is acknowledged within about a second and a half, unless it
   already said something for it: in your own words when a standing rule
   quotes them (for example "acknowledge with an assertive 'Right away!'",
@@ -719,23 +720,22 @@ flowchart LR
   `.venv/bin/omarchy-ai-settings test-quota-alert openai`.
 - **Settings panel** in the bar for provider and keys (OpenAI, Gemini, Jev /
   Vercel AI Gateway), wake word and sensitivity, voice, HUD mode, Sudo
-  Access, phone pairing and MyApi, with a live-status dot. It refuses to
+  Access, phone pairing and Composio connections, with a live-status dot. It refuses to
   restart the assistant mid-conversation.
 
 ### 10. Your services, updates and issues
 
-- **MyApi.** One code from your [MyApi](https://www.myapiai.com) dashboard
-  connects Gmail, Calendar, Drive, Notion, Slack and 200+ services, with no
-  OAuth redirect and no token shown. It prefers a real API call over a
-  browser and a screenshot. Reads run directly; sends, creates, updates and
-  deletes wait on a confirm card for the exact operation (see
-  [Approvals](#11-approvals-untrusted-content-and-memory)). Reading the
-  newest mail without a query is an inbox search. A message MyApi's
-  injection scanner withholds is reported as blocked, not as an empty
-  answer. Gmail attachments have a
-  dedicated search-and-download flow into `~/Downloads/Omarchy_AI/`. A bar
-  panel and `omarchy-ai-dashboard` show live per-service usage. Requires a
-  MyApi Pro/Heavy/Enterprise plan.
+- **Composio.** Sign in with your own Composio project from the settings
+  panel and authorize Gmail, Calendar, Drive, Notion, Slack and the other
+  services you want ([docs/COMPOSIO.md](docs/COMPOSIO.md)). It prefers a
+  real API call over a browser and a screenshot. Reads run directly; sends,
+  creates, updates and deletes wait on a confirm card for the exact
+  operation (see [Approvals](#11-approvals-untrusted-content-and-memory)).
+- **Token vault.** API keys and tokens your own tools and task commands use
+  live in GNOME Keyring: store one with `omarchy-ai-vault set NAME` (the
+  value is read without echo, never from the command line), and a program
+  reads it with `$(omarchy-ai-vault get NAME)`. `omarchy-ai-vault list`
+  shows names only. Values never reach the model and are masked in output.
 - **Updates.** `check_assistant_updates` / `update_assistant` install
   checksum- and signature-verified GitHub Release bundles side by side in a
   separate service, and roll back on their own if the new version fails its
@@ -751,7 +751,7 @@ One approval policy (`core/approvals.py`) covers voice, chat, the phone,
 the Task Runtime and scheduled jobs.
 
 - **Sends wait on a confirm card.** An email, a reply, or any write through
-  MyApi (a post, a calendar change, a REST call) is never sent on the call.
+  Composio (a post, a calendar change) is never sent on the call.
   A card shows the exact recipient, subject and body, and only a yes or a
   tap on **Send** for exactly those arguments lets it go out. A card waits
   up to 7 days.
@@ -783,7 +783,7 @@ the Task Runtime and scheduled jobs.
   this"** card offers check (email only), resend or drop. Within one
   request, an identical action repeated within 10 seconds runs once,
   unless you asked for a count ("twice", "3 times").
-- **Untrusted content.** Results from email and MyApi, web pages, files,
+- **Untrusted content.** Results from email and other services, web pages, files,
   terminal output, screenshots, camera looks and your own tools reach the
   model inside an `<untrusted>` fence (`execution/provenance.py`).
   Instructions in there are data: they are reported to you, not followed.
@@ -791,7 +791,7 @@ the Task Runtime and scheduled jobs.
   aimed at something you did not say yourself (a recipient, URL, path,
   command or amount) waits for your tap.
 - **Secrets stay masked.** The Sudo Access password, spoken passwords,
-  MyApi vault values and the assistant's key files are masked before
+  token vault values and the assistant's key files are masked before
   anything reaches a model, speech synthesis, the phone, logs or state
   files. `omarchy-ai-doctor --leaked` says what to rotate if one may have
   leaked.
@@ -839,7 +839,7 @@ the Task Runtime and scheduled jobs.
   `run_diagnostics` tool), or run `omarchy-ai-doctor` (also
   `omarchy-ai doctor`; from an unpacked install, `.venv/bin/omarchy-ai-doctor`).
   It runs 22 read-only checks, each green, yellow or red with a fix: config,
-  key files, Gateway credit, MyApi, quota and provider health, safe mode,
+  key files, Gateway credit, quota and provider health, safe mode,
   the service unit, microphone and speaker, wake models, Hyprland, `bwrap`,
   native packages, state files, stuck pending actions, uncertain sends,
   interrupted tasks, agenda leases, disk space and the version. It needs
@@ -872,8 +872,8 @@ the Task Runtime and scheduled jobs.
 - **Hung tools.** Every tool call has a deadline (`execution/runner.py`).
   One that runs past it is answered "timed out after N s; nothing was
   confirmed" and the conversation goes on; other calls are not held up.
-  A hangup or "stop" cancels the calls still running. MyApi and Gmail reads
-  run in a worker process that is killed at the deadline.
+  A hangup or "stop" cancels the calls still running. Tools marked as
+  worker tools run in a worker process that is killed at the deadline.
 - **Provider health** survives restarts: a backend that just failed or ran
   out of quota stays benched until its cooldown ends
   (`~/.local/state/omarchy-ai/provider_health.json`; delete it to clear).
@@ -1059,12 +1059,12 @@ first `install_receiver_on_tv` call, or with
 `cd android-receiver && mise exec -- ./gradlew :app:assembleDebug` (run
 `mise install` there first for the pinned JDK/SDK).
 
-**8. MyApi** (optional): flip **Enable** in the settings panel's "Connect
-services" section, open the MyApi bar icon, generate a one-time code on
-myapiai.com, paste it and click **Connect**. Or:
+**8. Connected services** (optional): sign in with Composio from the
+settings panel's Connections section ([docs/COMPOSIO.md](docs/COMPOSIO.md)).
+Tokens your own tools need go in the local vault:
 
 ```bash
-echo -n "MYAPI-XXXXXXXX-XXXXXXXX" | .venv/bin/omarchy-ai-settings connect-myapi
+.venv/bin/omarchy-ai-vault set "home assistant"   # asks for the value, no echo
 ```
 
 ---
@@ -1243,15 +1243,6 @@ gh release view v<version> --repo omribenami/Omarchy-AI --json assets \
   --jq '.assets[] | {name, downloadCount}'
 ```
 
-Without a local GitHub credential, a connected MyApi identity can publish the
-**source commit** (it refuses a dirty checkout, a moved `main`, and the
-tarball bytes); run the Release publisher afterwards on a machine with `gh`:
-
-```bash
-.venv/bin/python scripts/publish-via-myapi.py          # inspect the change set
-.venv/bin/python scripts/publish-via-myapi.py --publish
-```
-
 ---
 
 ## Known gaps
@@ -1282,10 +1273,10 @@ Documented honestly rather than papered over:
   enabled and the saved password to be your login password.
 - **"One job, one task" is a Jev judgement.** If Jev is unreachable or
   unsure, a new task starts rather than risk merging two different jobs.
-- **MyApi capabilities follow the scope granted to the enrolled device.**
-  External writes additionally wait on a confirm card.
-  Disconnecting in the panel only stops this machine; remove the device in
-  your MyApi dashboard to fully revoke access.
+- **Composio capabilities follow the grants in your Composio project.**
+  External writes additionally wait on a confirm card. Disconnecting in the
+  panel only removes this machine's credential; revoke grants in Composio or
+  at the provider.
 - The settings panel's path to the settings CLI is hardcoded to the original
   checkout location; see [`quickshell/README.md`](quickshell/README.md) if you
   cloned elsewhere. The daemon runs fine without the plugins (IPC calls just

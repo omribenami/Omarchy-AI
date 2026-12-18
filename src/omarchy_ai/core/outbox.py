@@ -29,7 +29,7 @@ next conversation.
 
 Acknowledge-first (DoD-7): a voice conversation asks ack() for each request
 whose call is expected to take more than SLOW_SECONDS (execution/tools.py
-expected()) or goes to a task, a browser action or MyApi. One ack per
+expected()) or goes to a task, a browser action or a connected service. One ack per
 request: none when the model already spoke for it. Progress is coalesced and
 rate-limited per origin (progress()). A background result the model has not
 spoken within a few seconds is delivered once through once().
@@ -93,7 +93,7 @@ PROGRESS_EVERY_SECONDS = 12.0
 KEEP_SECONDS = 30 * 86400  # a delivered key is remembered this long
 MAX_KEYS = 4000
 # Requests that always get an acknowledgement when the model is silent: a
-# task, a browser action, MyApi (the user's list, 2026-10-18).
+# task, a browser action, a connected service (the user's list, 2026-10-18).
 ACK_TOOLS = frozenset(
     {
         "start_task",
@@ -103,6 +103,7 @@ ACK_TOOLS = frozenset(
         "run_skill",
         "run_mission",
         "desktop_task",
+        "composio",
     }
 )
 
@@ -738,11 +739,7 @@ def needs_ack(tool: str) -> bool:
     """Whether a call starting now should be acknowledged at once."""
     from ..execution import tools
 
-    return (
-        tool in ACK_TOOLS
-        or tool.startswith("myapi")
-        or tools.expected(tool) > SLOW_SECONDS
-    )
+    return tool in ACK_TOOLS or tools.expected(tool) > SLOW_SECONDS
 
 
 def acked(origin_id: str) -> bool:

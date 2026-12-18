@@ -18,7 +18,7 @@ not use it (no sshpass; the saved Sudo Access password only fed `sudo -S`).
   model tool argument, or a file.
 
 What is masked (`known_secrets`): the saved Sudo Access password, the spoken
-password, every MyApi vault value handed to a program on this machine, and
+password, every value in the local token vault (core/vault.py), and
 the assistant's own API key files (`key_files`). Where (`redact`, and
 `redact_value` for JSON-shaped data): every log sink, the effect journal,
 each tool result before a model sees it (execution/runner.py), every Gateway
@@ -279,10 +279,10 @@ def _read_secrets() -> None:
             values += [v for v in saved_passwords() if len(v) >= _MIN_SECRET]
         except Exception:  # noqa: BLE001
             pass
-        try:  # MyApi vault values a program was given (myapi/vault.py)
-            from ..myapi import vault
+        try:  # the local token vault's values (core/vault.py), from the keyring
+            from ..core import vault
 
-            values += [v for v in vault.revealed_values() if len(v) >= _MIN_SECRET]
+            values += [v for v in vault.values() if len(v) >= _MIN_SECRET]
         except Exception:  # noqa: BLE001
             pass
         with _lock:
@@ -296,8 +296,8 @@ def known_secrets() -> list[str]:
     """The saved passwords, cached briefly (redaction runs on every log line).
 
     Only the first read waits. After that an expired list is still returned
-    at once and re-read in the background: reading it takes 1-3 s (the vault
-    values are fetched over the network), and it used to run inside whichever
+    at once and re-read in the background: reading it took 1-3 s (when the
+    vault values came over the network, before 2026-12-15), and it used to run inside whichever
     log call came first each minute -- on the conversation's event loop, so a
     phone call took 3.6-4.3 s to set up instead of 0.3 s (2026-10-11)."""
     global _refreshing
@@ -384,8 +384,8 @@ _ROTATE = {
     "Sudo Access (or turn Sudo Access off).",
     "spoken": "A password you said or typed for a login: change it on that machine or account, then forget the "
     "old one here: `secret-tool clear application omarchy-ai purpose spoken-password`.",
-    "vault": "A MyApi vault token: revoke it at its service and store the new value in the MyApi vault "
-    "(myapiai.com); then refresh the cached copy: `omarchy-ai-vault get --fresh NAME`.",
+    "vault": "A token in the local vault: revoke it at its service, then store the new value with "
+    "`omarchy-ai-vault set NAME` (it asks for the value without showing it).",
     "api_key": "An API key (OpenAI, Gemini, Vercel AI Gateway): revoke it in the provider's dashboard, create a "
     "new one and save it in Assistant Settings, which restarts the assistant with it.",
 }

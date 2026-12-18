@@ -1,4 +1,4 @@
-"""Self-tests of the fault-injection kit: crashpoints, the restart harness, the fake MyApi."""
+"""Self-tests of the fault-injection kit: crashpoints and the restart harness."""
 
 import json
 import tempfile
@@ -10,9 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 from chaos.harness import ChaosHarness
-from fakes.myapi_server import FakeMyApi, fake_identity
 from omarchy_ai.core import crashpoints
-from omarchy_ai.myapi import MyApiClient, MyApiError
 
 
 class CrashpointTest(unittest.TestCase):
@@ -114,103 +112,6 @@ class HarnessTest(unittest.TestCase):
         )
         self.assertEqual(crashed.crashed_at, "chaos.after_agenda_create")
         self.assertEqual([j["title"] for j in after.result], ["stretch"])
-
-    def test_child_reaches_the_fake_myapi_and_its_write_survives_the_crash(self):
-        with FakeMyApi() as fake:
-            crashed = self.h.run(
-                "chaos.targets:myapi_send",
-                "hello",
-                crashpoints="chaos.after_dispatch",
-                myapi_url=fake.url,
-            )
-            self.assertEqual(crashed.crashed_at, "chaos.after_dispatch", crashed.stderr)
-            (write,) = fake.writes
-            self.assertEqual(write.service, "gmail")
-            self.assertEqual(write.body["body"], {"subject": "hello"})
-        self.assertTrue((self.h.config_dir / "myapi" / "identity.json").exists())
-
-
-class FakeMyApiTest(unittest.TestCase):
-    def setUp(self):
-        self.fake = FakeMyApi()
-        self.addCleanup(self.fake.close)
-        patcher = self.fake.patch()
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        self.client = MyApiClient()
-        self.client._identity = fake_identity()
-
-    def test_listens_on_loopback_only(self):
-        self.assertTrue(self.fake.url.startswith("http://127.0.0.1:"))
-
-    def test_records_writes_with_their_idempotency_key(self):
-        key = uuid.uuid4().hex
-        request = urllib.request.Request(
-            self.fake.url + "/services/gmail/execute",
-            method="POST",
-            data=json.dumps(
-                {"method": "GMAIL_SEND_EMAIL", "params": {"arguments": {}}}
-            ).encode(),
-            headers={"Content-Type": "application/json", "Idempotency-Key": key},
-        )
-        with urllib.request.urlopen(request, timeout=5) as response:
-            self.assertEqual(response.status, 200)
-        (write,) = self.fake.writes
-        self.assertEqual(
-            (write.idempotency_key, write.service, write.path),
-            (key, "gmail", "/services/gmail/execute"),
-        )
-
-    def test_reads_are_recorded_but_are_not_writes(self):
-        self.client.call_service(
-            "gmail", "/gmail/v1/users/me/messages", "GET", query={"q": "x"}
-        )
-        self.client.call_service(
-            "gmail", "/gmail/v1/users/me/messages/send", "POST", body={"raw": "y"}
-        )
-        self.assertEqual(len(self.fake.requests), 2)
-        (write,) = self.fake.writes
-        self.assertEqual(write.body["method"], "POST")
-        self.assertIsNone(write.idempotency_key)
-
-    def test_fail(self):
-        self.fake.fail(503, match="/proxy")
-        with self.assertRaises(MyApiError):
-            self.client.call_service("gmail", "/x", "POST", body={})
-        self.fake.fail(401)
-        with self.assertRaises(MyApiError) as caught:
-            self.client.list_services()
-        self.assertTrue(caught.exception.reconnect_needed)
-
-    def test_hang_until_released(self):
-        self.fake.hang(match="/execute")
-        with (
-            mock.patch("omarchy_ai.myapi.client._TIMEOUT", 0.5),
-            self.assertRaises(MyApiError),
-        ):
-            self.client.request(
-                "POST", "/services/gmail/execute", body={"method": "GMAIL_SEND_EMAIL"}
-            )
-        self.assertEqual(len(self.fake.writes), 1)  # received, though never answered
-        self.fake.release()
-        self.assertEqual(
-            self.client.request("POST", "/services/gmail/execute", body={}),
-            {"ok": True, "data": {}},
-        )
-
-    def test_succeed_with_a_canned_answer(self):
-        self.fake.succeed(
-            {"data": [{"id": "notion", "status": "connected"}]}, match="/services"
-        )
-        self.assertEqual(
-            self.client.request("GET", "/services")["data"][0]["id"], "notion"
-        )
-
-    def test_closes_without_waiting_out_a_poll_interval(self):
-        fake = FakeMyApi()
-        started = time.monotonic()
-        fake.close()
-        self.assertLess(time.monotonic() - started, 0.25)
 
 
 if __name__ == "__main__":

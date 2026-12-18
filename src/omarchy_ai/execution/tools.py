@@ -4,7 +4,7 @@ Kept separate from actions.py: this is what the model sees and reasons
 about (names, descriptions, typed parameters), actions.py is what actually
 runs. Most entries are Level 1 (read-only) or Level 2 (reversible) per
 ADR-0001's policy table. Sensitive actions are exposed only when code owns a
-real confirmation gate (currently MyApi external writes); dangerous local
+real confirmation gate (currently Composio external writes); dangerous local
 actions such as logout, reboot, shutdown, and package changes remain absent.
 """
 
@@ -145,8 +145,17 @@ TOOLS: list[dict] = [
         },
     ),
     _tool(
+        "say_aloud",
+        "Say a message aloud now on the configured Voice PE speaker. Preserve the user's wording and language.",
+        {
+            "type": "object",
+            "properties": {"message": {"type": "string"}},
+            "required": ["message"],
+        },
+    ),
+    _tool(
         "schedule_task",
-        "Schedule background work that runs even after this conversation ends; the user is told the result. Kinds: 'action' (DEFAULT for doing something at a time or on a routine: the exact tool call(s) to make then -- any of your or catalog tools (a smart-home device, volume, MyApi). Give `tool` + `args` exactly as you would call it now, or `steps` [{tool, args}, ...] for several; without the call, give `request` and it is resolved now. It runs unattended; the user hears done/failed), 'remind' (show the title as a reminder, one-off or recurring), 'watch' (keep checking a terminal window, a file, a command's output, a home camera or the screen until Jev judges the condition true, e.g. 'the build finished', 'Claude Code is waiting for my input or approval', 'tests failed', or for a camera 'a package is at the door'; default every 2 minutes for 24 hours; every_minutes 1 is the fastest. A camera or the screen has no default: give for_minutes, the time frame the user said (ask when they said none), and no timing), 'desktop' (a native desktop goal, as for desktop_task), 'command' (run a shell command in the background then; optional condition decides whether to alert), 'assistant' (ONLY for what needs a conversation with the user then; anything a tool can do is an 'action'). Give one timing: at (local 'YYYY-MM-DDTHH:MM', 'HH:MM', 'tomorrow 9:00'), in_minutes, every_minutes (with at or in_minutes: when the repeat starts), cron (5-field, local, e.g. '0 9 * * 1-5'), or `on` for an event. To CHANGE a task's time or day, pass replace_id with its id (one step; never cancel, then schedule). Only the result of this call says whether something is scheduled or whether a time has passed: never claim either without it. Repeat back the returned `when`. A reminder for later today asked on the speaker: ask whether to also say it there; announce_on_speaker only on a yes.",
+        "Schedule background work that runs even after this conversation ends; the user is told the result. Kinds: 'action' (DEFAULT for doing something at a time or on a routine: the exact tool call(s) to make then -- any of your or catalog tools (a smart-home device, volume, a connected service). Give `tool` + `args` exactly as you would call it now, or `steps` [{tool, args}, ...] for several; without the call, give `request` and it is resolved now. It runs unattended; the user hears done/failed), 'remind' (show the title as a reminder, one-off or recurring), 'watch' (keep checking a terminal window, a file, a command's output, a home camera or the screen until Jev judges the condition true, e.g. 'the build finished', 'Claude Code is waiting for my input or approval', 'tests failed', or for a camera 'a package is at the door'; default every 2 minutes for 24 hours; every_minutes 1 is the fastest. A camera or the screen has no default: give for_minutes, the time frame the user said (ask when they said none), and no timing), 'desktop' (a native desktop goal, as for desktop_task), 'command' (run a shell command in the background then; optional condition decides whether to alert), 'assistant' (ONLY for what needs a conversation with the user then; anything a tool can do is an 'action'). Give one timing: at (local 'YYYY-MM-DDTHH:MM', 'HH:MM', 'tomorrow 9:00'), in_minutes, every_minutes (with at or in_minutes: when the repeat starts), cron (5-field, local, e.g. '0 9 * * 1-5'), or `on` for an event. To CHANGE a task's time or day, pass replace_id with its id (one step; never cancel, then schedule). Only the result of this call says whether something is scheduled or whether a time has passed: never claim either without it. Repeat back the returned `when`. A reminder for later today asked on the speaker: ask whether to also say it there; announce_on_speaker only on a yes.",
         {
             "type": "object",
             "properties": {
@@ -252,7 +261,7 @@ TOOLS: list[dict] = [
                 },
                 "on": {
                     "type": "object",
-                    "description": "Run on an event, not a time: {event: file_changed+path | email+query (Gmail) | process_exited+process | device_online+host or check (command) | calendar (lead_minutes); optional debounce_minutes, quiet_hours 'HH:MM-HH:MM', quiet hold|drop}. process_exited and device_online fire once unless repeat.",
+                    "description": "Run on an event, not a time: {event: file_changed+path | process_exited+process | device_online+host or check (command); optional debounce_minutes, quiet_hours 'HH:MM-HH:MM', quiet hold|drop}. process_exited and device_online fire once unless repeat.",
                 },
             },
             "required": ["title", "kind"],
@@ -470,7 +479,7 @@ TOOLS: list[dict] = [
     ),
     _tool(
         "list_bar_icons",
-        "Discover the current top-bar icons with exact IDs, names, section, position, and numbers. Use FIRST for any toolbar, top-bar icon, settings panel, Omarchy AI settings, MyApi, network, Bluetooth, audio, display, power, clock or weather panel request. If ambiguous, read the numbered names to the user and ask which one. These numbers are a spoken/text list, not on-screen labels. Tray entries and non-panel widgets may not expose a panel.",
+        "Discover the current top-bar icons with exact IDs, names, section, position, and numbers. Use FIRST for any toolbar, top-bar icon, settings panel, Omarchy AI settings, network, Bluetooth, audio, display, power, clock or weather panel request. If ambiguous, read the numbered names to the user and ask which one. These numbers are a spoken/text list, not on-screen labels. Tray entries and non-panel widgets may not expose a panel.",
     ),
     _tool(
         "open_bar_panel",
@@ -488,7 +497,7 @@ TOOLS: list[dict] = [
     ),
     _tool(
         "close_bar_panel",
-        "Close or dismiss a top-bar settings popup (AI settings, MyApi, audio, network, Bluetooth, etc.). Use list_bar_icons to resolve the exact ID. These are shell panels, not application windows: never use close_window, keyboard shortcuts, or kill the shell to dismiss them. This is safe to repeat and will not reopen the panel. A successful result confirms the dismiss request, not visual closure.",
+        "Close or dismiss a top-bar settings popup (AI settings, audio, network, Bluetooth, etc.). Use list_bar_icons to resolve the exact ID. These are shell panels, not application windows: never use close_window, keyboard shortcuts, or kill the shell to dismiss them. This is safe to repeat and will not reopen the panel. A successful result confirms the dismiss request, not visual closure.",
         {
             "type": "object",
             "properties": {
@@ -564,6 +573,30 @@ TOOLS: list[dict] = [
                 },
             },
             "required": ["path", "repo"],
+        },
+    ),
+    _tool(
+        "send_to_phone",
+        "Send one or more files from this computer straight to the user's phone through Flux: they land in the "
+        "phone's Downloads, outside any chat. Use it when the user says to send a file to their phone or device, "
+        "via Flux, to their downloads, or that they cannot download it from the chat; from any conversation "
+        "(voice, typed, phone, speaker). Not for putting a file into this chat (share_file). Exact absolute paths "
+        "of existing files, not folders. Only this result says whether it arrived: never claim it was received "
+        "unless it says so.",
+        {
+            "type": "object",
+            "properties": {
+                "paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Absolute path of each file, e.g. ['/home/user/models/part.stl']",
+                },
+                "device": {
+                    "type": "string",
+                    "description": "Optional Flux device name; omit for the user's paired phone.",
+                },
+            },
+            "required": ["paths"],
         },
     ),
     _tool(
@@ -1254,12 +1287,16 @@ TOOLS: list[dict] = [
     ),
     _tool(
         "recall",
-        "Look up saved notes: facts and procedures the user asked you to "
-        "remember in past conversations.",
+        "Look up saved notes (facts and procedures the user asked you to "
+        "remember) and, when conversation memory is on, past conversations "
+        "from weeks or months ago: what was asked, decided or done.",
         {
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "A few keywords."},
+                "query": {
+                    "type": "string",
+                    "description": "What to find, with its names and subject (any language).",
+                },
             },
             "required": ["query"],
         },
@@ -1281,7 +1318,8 @@ TOOLS: list[dict] = [
         "Start mirroring this desktop's screen and audio to an Android "
         "TV/projector over the local network. Connects to the TV, launches "
         "the receiver app on it if needed, and starts streaming — takes a "
-        "few seconds. Safe to call again if already casting (no-op). If "
+        "few seconds. Receiver updates are best effort; try start_casting even "
+        "if a separate receiver installation failed. Safe to call again if already casting (no-op). If "
         "the user named a specific TV, pass it as target. If no target is "
         "given and more than one TV is currently discoverable on the "
         "network, this returns ok=false with the list of candidates in "
@@ -1466,270 +1504,6 @@ TOOLS: list[dict] = [
     ),
 ]
 
-# --- MyApi (myapiai.com) tools --------------------------------------------
-# Kept out of TOOLS deliberately: these are only meaningful once a MyApi
-# connection actually exists, so voice/live.py's build_session_config
-# spreads this list in conditionally (myapi.is_connected()) instead of
-# unconditionally like everything above — an unconnected user should never
-# see the model attempt (and fail) a MyApi call it has no way to make
-# succeed. Reads and external writes are distinct tools so the switchboard
-# can speculate only on reads and InputGuard can confirm the exact mutation.
-MYAPI_TOOLS: list[dict] = [
-    _tool(
-        "myapi",
-        "Everything in the user's connected services (Gmail, Calendar, Drive, GitHub, Notion, Slack, ...): Jev picks "
-        "the service and each step, reads what it needs and returns the results. An action that sends, changes or "
-        "deletes comes back prepared and waits for the user's OK. One call per request.",
-        {
-            "type": "object",
-            "properties": {
-                "request": {
-                    "type": "string",
-                    "description": "The user's request resolved into one clear sentence: who, "
-                    "what, which thread or item, what to say and in which language.",
-                },
-            },
-            "required": ["request"],
-        },
-    ),
-    _tool(
-        "myapi_vault_list",
-        "Names of the API keys/tokens in the user's MyApi token vault (e.g. 'github') and which "
-        "workspace each is in. Values are never shown to you: a task or user tool uses one with "
-        "`omarchy-ai-vault get 'NAME'`. Use this when the user refers to a token or key in their vault.",
-    ),
-    _tool(
-        "myapi_list_services",
-        "Lists the services connected to the user's MyApi account (Gmail, "
-        "Calendar, Drive, Notion, Slack, and whatever else they've "
-        "connected at myapiai.com). Call this first if you're not sure "
-        "what's available before assuming a request can or can't be "
-        "answered through MyApi.",
-    ),
-    _tool(
-        "myapi_service_methods",
-        "Looks up what operations are actually callable on one connected "
-        "MyApi service — call this before a service's first use in a "
-        "conversation so you know the right path/shape to pass to "
-        "myapi_call, rather than guessing at a REST path.",
-        {
-            "type": "object",
-            "properties": {
-                "service": {
-                    "type": "string",
-                    "description": (
-                        "The service's id as returned by myapi_list_services, "
-                        "e.g. 'gmail', 'googlecalendar', 'notion'."
-                    ),
-                }
-            },
-            "required": ["service"],
-        },
-    ),
-    _tool(
-        "myapi_call",
-        "Reads data from a connected MyApi service — e.g. checking email, "
-        "looking up a calendar, searching Drive/Notion. Prefer this over "
-        "opening a browser and using describe_screen whenever the request "
-        "is covered by a connected service: it's structured data, no "
-        "vision call needed, and much faster. Only GET requests work here "
-        "— this cannot send, create, update, or delete anything yet (no "
-        "email sending, no calendar-event creation); say so plainly if "
-        "asked for that rather than attempting it.",
-        {
-            "type": "object",
-            "properties": {
-                "service": {
-                    "type": "string",
-                    "description": "The service id, e.g. 'gmail', 'googlecalendar', 'notion' — see myapi_list_services.",
-                },
-                "path": {
-                    "type": "string",
-                    "description": (
-                        "The service's own REST path to read, e.g. "
-                        "'/gmail/v1/users/me/messages' for gmail — see myapi_service_methods "
-                        "for what's available on this service."
-                    ),
-                },
-                "query": {
-                    "type": "object",
-                    "description": "Optional query-string parameters for the request, as key/value pairs.",
-                },
-            },
-            "required": ["service", "path"],
-        },
-    ),
-    _tool(
-        "myapi_write",
-        "Create, update, send, or delete data in any connected MyApi service. Use the service's "
-        "documented REST path from myapi_service_methods. This is a real external side effect, so the "
-        "call prepares it for the user's confirmation: a card shows the exact change, and nothing runs "
-        "until they approve it. Never treat an earlier general request as that approval. MyApi still "
-        "enforces the access scope granted to this assistant.",
-        {
-            "type": "object",
-            "properties": {
-                "service": {"type": "string", "description": "Connected service id."},
-                "path": {"type": "string", "description": "Provider REST path."},
-                "method": {
-                    "type": "string",
-                    "enum": ["POST", "PUT", "PATCH", "DELETE"],
-                    "description": "The mutating HTTP method documented for this operation.",
-                },
-                "query": {
-                    "type": "object",
-                    "description": "Optional query parameters.",
-                },
-                "body": {
-                    "type": "object",
-                    "description": "Optional JSON request body.",
-                },
-                "description": {
-                    "type": "string",
-                    "description": "A short, concrete account of what will change, including the target.",
-                },
-            },
-            "required": ["service", "path", "method", "description"],
-        },
-    ),
-    _tool(
-        "myapi_execute",
-        "Execute one documented state-changing MyApi service operation by its exact method name. Use the "
-        "operation and argument names returned by myapi_service_methods; do not translate an /execute method "
-        "into a provider REST path. Prefer dedicated tools such as myapi_gmail_send and myapi_gmail_reply when "
-        "available. It prepares the change for the user's confirmation; nothing runs until they approve its "
-        "card. MyApi enforces the device's scope.",
-        {
-            "type": "object",
-            "properties": {
-                "service": {
-                    "type": "string",
-                    "description": "Connected service id, e.g. gmail.",
-                },
-                "operation": {
-                    "type": "string",
-                    "description": "Exact documented method, e.g. GMAIL_CREATE_EMAIL_DRAFT.",
-                },
-                "arguments": {
-                    "type": "object",
-                    "description": "Exact operation arguments from its method schema.",
-                },
-                "description": {
-                    "type": "string",
-                    "description": "Concrete description of the external change.",
-                },
-            },
-            "required": ["service", "operation", "arguments", "description"],
-        },
-    ),
-    _tool(
-        "myapi_gmail_send",
-        "Prepares a send of a new Gmail message for the user's confirmation: it goes out only after they approve "
-        "the card showing its exact recipient, subject and body. Use only when the user explicitly says to send—not "
-        "when they ask to write, compose, prepare, or draft. Calls GMAIL_SEND_EMAIL; no method discovery.",
-        {
-            "type": "object",
-            "properties": {
-                "recipient_email": {
-                    "type": "string",
-                    "description": "Exact To address.",
-                },
-                "subject": {"type": "string", "description": "Exact subject."},
-                "body": {"type": "string", "description": "Complete message body."},
-                "cc": {"type": "array", "items": {"type": "string"}},
-                "bcc": {"type": "array", "items": {"type": "string"}},
-            },
-            "required": ["recipient_email", "subject", "body"],
-        },
-    ),
-    _tool(
-        "myapi_gmail_reply",
-        "Prepares a send of a reply in an existing Gmail thread for the user's confirmation: it goes out only after "
-        "they approve the card showing its exact recipient and body. Use the thread_id from myapi_gmail_search and "
-        "the sender's exact email address. Calls GMAIL_REPLY_TO_THREAD; no method discovery.",
-        {
-            "type": "object",
-            "properties": {
-                "thread_id": {
-                    "type": "string",
-                    "description": "Existing Gmail thread ID.",
-                },
-                "recipient_email": {
-                    "type": "string",
-                    "description": "Exact reply recipient.",
-                },
-                "message_body": {
-                    "type": "string",
-                    "description": "Complete reply body.",
-                },
-                "cc": {"type": "array", "items": {"type": "string"}},
-                "bcc": {"type": "array", "items": {"type": "string"}},
-            },
-            "required": ["thread_id", "recipient_email", "message_body"],
-        },
-    ),
-    _tool(
-        "myapi_gmail_search",
-        "Search connected Gmail and return each message's sender, recipients, date, subject, thread_id (for myapi_gmail_reply), attachment names and text, for answering any question about email. Use this directly instead of discovering Gmail methods or calling generic myapi_call. If an exact query misses, it preserves hard Gmail constraints (dates, mailbox, labels, attachments, filenames and state), relaxes only human-text fields, tries punctuation/spacing variants, and finally returns a bounded union of candidates. This only reads mail.",
-        {
-            "type": "object",
-            "properties": {
-                "query": {
-                    "type": "string",
-                    "description": "Any Gmail search query, including names, addresses, subjects, phrases, dates, labels, attachment filters, or combinations of them.",
-                },
-                "max_results": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 20,
-                    "description": "Maximum messages to return; omit for 10.",
-                },
-            },
-            "required": ["query"],
-        },
-    ),
-    _tool(
-        "myapi_gmail_search_attachments",
-        "Search connected Gmail for messages with attachments and return the message ID, attachment ID, and filename needed to download one. Use a Gmail query such as 'from:alex has:attachment' or 'filename:invoice.pdf'. This only reads mail.",
-        {
-            "type": "object",
-            "properties": {
-                "query": {"type": "string", "description": "Gmail search query."},
-                "max_results": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 50,
-                    "description": "Maximum messages to inspect; omit for 10.",
-                },
-            },
-            "required": ["query"],
-        },
-    ),
-    _tool(
-        "myapi_gmail_download_attachment",
-        "Download one Gmail attachment found by myapi_gmail_search_attachments. Saves it under ~/Downloads/Omarchy_AI and never overwrites an existing download. This only reads mail and writes the downloaded copy locally.",
-        {
-            "type": "object",
-            "properties": {
-                "message_id": {
-                    "type": "string",
-                    "description": "Message ID returned by the Gmail attachment search.",
-                },
-                "attachment_id": {
-                    "type": "string",
-                    "description": "Attachment ID returned by the Gmail attachment search.",
-                },
-                "filename": {
-                    "type": "string",
-                    "description": "Attachment filename returned by the Gmail attachment search.",
-                },
-            },
-            "required": ["message_id", "attachment_id", "filename"],
-        },
-    ),
-]
-
-
 # --- what calling a tool does to the world ----------------------------------
 # Every tool the live and text sessions can call has an effect class. It is
 # kept here, beside the schemas, rather than in them: these dicts go to the
@@ -1752,6 +1526,8 @@ EFFECT_CLASSES = {
     "hide_tasks_hud": REVERSIBLE,
     "search_os_knowledge": READ,
     "get_release_notes": READ,
+    "say_aloud": IRREVERSIBLE,
+    "send_to_phone": IRREVERSIBLE,
     "schedule_task": IRREVERSIBLE,
     "watch_camera": IRREVERSIBLE,
     "look_camera": READ,
@@ -1846,19 +1622,6 @@ EFFECT_CLASSES = {
     "set_reminder": IRREVERSIBLE,
     "list_reminders": READ,
     "clear_reminders": IRREVERSIBLE,
-    # MyApi
-    "myapi": IRREVERSIBLE,
-    "myapi_vault_list": READ,
-    "myapi_list_services": READ,
-    "myapi_service_methods": READ,
-    "myapi_call": READ,
-    "myapi_write": IRREVERSIBLE,
-    "myapi_execute": IRREVERSIBLE,
-    "myapi_gmail_send": IRREVERSIBLE,
-    "myapi_gmail_reply": IRREVERSIBLE,
-    "myapi_gmail_search": READ,
-    "myapi_gmail_search_attachments": READ,
-    "myapi_gmail_download_attachment": REVERSIBLE,
     # declared by the sessions themselves (execution/catalog.py, voice/, phone/)
     "use_tool": IRREVERSIBLE,
     "end_conversation": IRREVERSIBLE,
@@ -1884,6 +1647,8 @@ PROVENANCE = {
     "hide_tasks_hud": _SYS,
     "search_os_knowledge": _LOCAL,
     "get_release_notes": "external:github",
+    "say_aloud": _LOCAL,
+    "send_to_phone": _SYS,
     "schedule_task": _LOCAL,
     "watch_camera": _LOCAL,
     "look_camera": "vision",
@@ -1978,19 +1743,6 @@ PROVENANCE = {
     "set_reminder": _LOCAL,
     "list_reminders": _LOCAL,
     "clear_reminders": _LOCAL,
-    # MyApi
-    "myapi": "external:myapi",
-    "myapi_vault_list": "external:myapi",
-    "myapi_list_services": "external:myapi",
-    "myapi_service_methods": "external:myapi",
-    "myapi_call": "external:myapi",
-    "myapi_write": "external:myapi",
-    "myapi_execute": "external:myapi",
-    "myapi_gmail_send": _SYS,
-    "myapi_gmail_reply": _SYS,
-    "myapi_gmail_search": "external:gmail",
-    "myapi_gmail_search_attachments": "external:gmail",
-    "myapi_gmail_download_attachment": _SYS,
     # declared by the sessions themselves (execution/catalog.py, voice/, phone/)
     "use_tool": _SYS,
     "end_conversation": _SYS,
@@ -2012,6 +1764,8 @@ KEY_ARGS: dict[str, tuple[str, ...]] = {
     "start_task": ("workspace",),
     "delegate": ("url", "brief~"),
     "task_respond": (),
+    "say_aloud": ("message",),
+    "send_to_phone": ("paths", "device"),
     "schedule_task": ("path", "command~", "args", "steps"),
     "watch_camera": (),
     "run_scheduled_task_now": (),
@@ -2047,12 +1801,6 @@ KEY_ARGS: dict[str, tuple[str, ...]] = {
     "media_prev": (),
     "set_reminder": (),
     "clear_reminders": (),
-    # myapi prepares every send, change or delete as a confirm card the user taps.
-    "myapi": (),
-    "myapi_write": ("path", "body~", "query~"),
-    "myapi_execute": ("arguments",),
-    "myapi_gmail_send": ("recipient_email", "cc", "bcc"),
-    "myapi_gmail_reply": ("recipient_email", "cc", "bcc"),
     # use_tool's pick is checked when it runs, under the picked tool's name.
     "use_tool": (),
     "end_conversation": (),
@@ -2179,9 +1927,6 @@ DEADLINES = {
             "find_skill",
             "list_cast_targets",
             "stop_casting",
-            "myapi_list_services",
-            "myapi_service_methods",
-            "myapi_vault_list",
             "run_diagnostics",
         ),
         60.0,
@@ -2190,13 +1935,8 @@ DEADLINES = {
     "describe_screen": 90.0,
     # the camera program's list and snapshot (30 s each), then describe_screen's planning and judgments
     "look_camera": 150.0,
-    # MyApi: 30 s per request; a Gmail search retries broader queries
-    **dict.fromkeys(
-        ("myapi_write", "myapi_execute", "myapi_gmail_send", "myapi_gmail_reply"), 90.0
-    ),
     **dict.fromkeys(
         (
-            "myapi_gmail_download_attachment",
             "check_assistant_updates",
             "get_release_notes",
             "update_assistant",
@@ -2205,9 +1945,6 @@ DEADLINES = {
             "run_scheduled_task_now",
         ),
         120.0,
-    ),
-    **dict.fromkeys(
-        ("myapi_call", "myapi_gmail_search", "myapi_gmail_search_attachments"), 180.0
     ),
     "list_files": 150.0,
     "read_file": 150.0,
@@ -2219,12 +1956,12 @@ DEADLINES = {
     "browser_control": 150.0,
     # up to 130 s for the phone's fingerprint, then the login pages
     "sign_in": 240.0,
-    # Jev picks and fills, the call, then up to four Sent-folder checks
-    "myapi": 300.0,
     # a sudo write waits up to 130 s for each of two phone approvals
     "write_file": 300.0,
     "edit_file": 300.0,
     "github_upload_attachment": 360.0,  # a 300 s upload
+    # fluxd's state and share.files (5 + 10 s), then up to 20 s watching the transfer
+    "send_to_phone": 60.0,
     # casting can build (300 s) and install (120 s) the receiver app first
     "start_casting": 600.0,
     "run_mission": 600.0,
@@ -2239,7 +1976,7 @@ DEADLINES = {
 # apps, the assistant's browser and terminals, files, audio and display all
 # interact (open_browser then type_text, write_file then open_editor), so
 # anything not clearly independent of the screen is on it.
-DESKTOP, MYAPI, ASSISTANT, CAMERA = "desktop", "myapi", "assistant", "camera"
+DESKTOP, ASSISTANT, CAMERA = "desktop", "assistant", "camera"
 RESOURCES = {
     **dict.fromkeys(
         (
@@ -2317,7 +2054,6 @@ RESOURCES = {
             "set_reminder",
             "list_reminders",
             "clear_reminders",
-            "myapi_gmail_download_attachment",
             "use_tool",
             "end_conversation",
             "remember_voice",
@@ -2325,23 +2061,6 @@ RESOURCES = {
             "show_on_screen",
         ),
         DESKTOP,
-    ),
-    # remote only: MyApi, and Gmail through it
-    **dict.fromkeys(
-        (
-            "myapi",
-            "myapi_vault_list",
-            "myapi_list_services",
-            "myapi_service_methods",
-            "myapi_call",
-            "myapi_write",
-            "myapi_execute",
-            "myapi_gmail_send",
-            "myapi_gmail_reply",
-            "myapi_gmail_search",
-            "myapi_gmail_search_attachments",
-        ),
-        MYAPI,
     ),
     # the assistant's own records: tasks, schedules, skills, memory, updates
     **dict.fromkeys(
@@ -2352,6 +2071,8 @@ RESOURCES = {
             "task_respond",
             "search_os_knowledge",
             "get_release_notes",
+            "say_aloud",
+            "send_to_phone",
             "schedule_task",
             "watch_camera",
             "list_scheduled_tasks",
@@ -2382,16 +2103,7 @@ RESOURCES = {
 # where its state lives (the browser session, the assistant's terminals,
 # focus tracking, Jev's circuit breaker and quota alerts, calls in flight in
 # the effect journal); at its deadline the call is abandoned and answered.
-WORKER_TOOLS = frozenset(
-    {
-        "myapi_vault_list",
-        "myapi_list_services",
-        "myapi_service_methods",
-        "myapi_call",
-        "myapi_gmail_search",
-        "myapi_gmail_search_attachments",
-    }
-)
+WORKER_TOOLS: frozenset[str] = frozenset()
 
 
 def deadline(name: str) -> float:
@@ -2422,18 +2134,6 @@ EXPECTED = {
     "run_mission": 60.0,
     "start_task": 6.0,
     "run_skill": 20.0,
-    "myapi": 15.0,
-    "myapi_call": 8.0,
-    "myapi_write": 8.0,
-    "myapi_execute": 8.0,
-    "myapi_gmail_send": 8.0,
-    "myapi_gmail_reply": 8.0,
-    "myapi_gmail_search": 12.0,
-    "myapi_gmail_search_attachments": 12.0,
-    "myapi_gmail_download_attachment": 10.0,
-    "myapi_service_methods": 3.2,
-    "myapi_list_services": 3.0,
-    "myapi_vault_list": 3.0,
     "describe_screen": 2.8,
     "look_camera": 10.0,
     "start_casting": 8.0,
@@ -2443,6 +2143,7 @@ EXPECTED = {
     "report_issue": 6.0,
     "run_scheduled_task_now": 10.0,
     "github_upload_attachment": 20.0,
+    "send_to_phone": 5.0,
     "terminal_task": 6.0,
     "open_browser": 2.6,
     "list_commands": 1.7,
@@ -2461,8 +2162,7 @@ def resource(name: str) -> str:
     return RESOURCES.get(name, DESKTOP)
 
 
-# Composio replaces the settings connection surface; legacy MyApi tools remain
-# for previously saved routines until users reconnect their services.
+# Connected services (Gmail, Calendar, ...) go through Composio.
 from ..composio.schemas import TOOLS as COMPOSIO_TOOLS  # noqa: E402
 
 TOOLS.extend(COMPOSIO_TOOLS)

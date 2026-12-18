@@ -13,7 +13,6 @@ from unittest import mock
 import no_live_desktop  # noqa: F401 -- run alone too: no real notification, push or desktop command
 from omarchy_ai.core import cancel, retry
 from omarchy_ai.execution import tools
-from omarchy_ai.myapi.client import MyApiError
 
 KINDS = (
     retry.NOT_SENT,
@@ -107,28 +106,6 @@ class ClassifyTests(unittest.TestCase):
         )
         self.assertEqual(retry.classify(TimeoutError()).kind, retry.TIMEOUT)
 
-    def test_myapi_errors(self):
-        self.assertEqual(
-            retry.classify(MyApiError("busy", status=429, retry_after=3)).retry_after, 3
-        )
-        self.assertEqual(retry.classify(MyApiError("x", status=502)).kind, retry.SERVER)
-        self.assertEqual(
-            retry.classify(MyApiError("x", status=403, reconnect_needed=True)).kind,
-            retry.PERMANENT,
-        )
-        self.assertEqual(
-            retry.classify(MyApiError("could not reach", transport=True)).kind,
-            retry.NOT_SENT,
-        )
-        self.assertEqual(
-            retry.classify(
-                MyApiError("did not answer within 30s", transport=True, maybe_sent=True)
-            ).kind,
-            retry.TIMEOUT,
-        )
-        # The provider answered "ok": false -- the service said no.
-        self.assertEqual(retry.classify(MyApiError("no such label")).kind, retry.FAILED)
-
     def test_messages(self):
         for text, kind in (
             (
@@ -142,7 +119,6 @@ class ClassifyTests(unittest.TestCase):
                 "Gateway request failed (HTTP 400): Invalid discriminator value",
                 retry.PERMANENT,
             ),
-            ("could not reach myapiai.com: timed out", retry.TIMEOUT),
             ("Sorry, I am not aware of any device called fan", retry.FAILED),
         ):
             with self.subTest(text=text):
@@ -393,50 +369,6 @@ class SiteTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         sleep.assert_not_called()
         self.assertIn("timed out", str(caught.exception))
-
-    def test_a_myapi_read_is_retried_and_honors_retry_after(self):
-        from omarchy_ai.execution import myapi_agent
-        from omarchy_ai.execution.actions import myapi_tools
-
-        replies = [
-            MyApiError("slow down", status=429, retry_after=4.0),
-            {"messages": []},
-        ]
-
-        def request(service, method, args):
-            reply = replies.pop(0)
-            if isinstance(reply, Exception):
-                raise reply
-            return reply
-
-        with (
-            mock.patch.object(
-                myapi_tools, "myapi_execute_request", side_effect=request
-            ),
-            mock.patch.object(retry.time, "sleep") as sleep,
-        ):
-            result = myapi_agent._read("gmail", "GMAIL_LIST_LABELS", {})
-        self.assertTrue(result.ok)
-        self.assertEqual(json.loads(result.message), {"messages": []})
-        self.assertEqual(sleep.call_args.args[0], 4.0)
-
-    def test_a_myapi_read_client_error_is_not_retried(self):
-        from omarchy_ai.execution import myapi_agent
-        from omarchy_ai.execution.actions import myapi_tools
-
-        with (
-            mock.patch.object(
-                myapi_tools,
-                "myapi_execute_request",
-                side_effect=MyApiError("bad argument", status=400),
-            ) as request,
-            mock.patch.object(retry.time, "sleep") as sleep,
-        ):
-            result = myapi_agent._read("gmail", "GMAIL_LIST_LABELS", {})
-        self.assertFalse(result.ok)
-        self.assertIn("bad argument", result.message)
-        self.assertEqual(request.call_count, 1)
-        sleep.assert_not_called()
 
 
 if __name__ == "__main__":

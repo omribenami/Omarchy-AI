@@ -275,7 +275,7 @@ class KnownSecretsCacheTests(unittest.TestCase):
             p = patch.object(target, value[0], value[1])
             p.start()
             self.addCleanup(p.stop)
-        p = patch("omarchy_ai.myapi.vault.revealed_values", return_value=[])
+        p = patch("omarchy_ai.core.vault.values", return_value=[])
         p.start()
         self.addCleanup(p.stop)
 

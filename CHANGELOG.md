@@ -23,6 +23,10 @@ Rules for every release:
 
 ### Highlights
 
+- MyApi has shut down, so everything that used it is gone: its bar icon,
+  its tools, and the email and calendar triggers. Your connected services
+  go through Composio. Tokens your own tools need now live in a local vault
+  in your keyring: store one once with `omarchy-ai-vault set NAME`.
 - Besides standing rules, I can now remember facts and how-tos you tell me,
   like where the spare key is or how you back up the laptop. I ask before
   saving, and I look them up only when they're needed, so they don't slow

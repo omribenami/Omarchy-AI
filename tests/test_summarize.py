@@ -460,7 +460,7 @@ class AssemblyTests(_Store):
             "omarchy_ai.core.updates.wake_notice": "",
             "omarchy_ai.core.agenda.briefing": [],
             "omarchy_ai.core.skills.index_text": "",
-            "omarchy_ai.myapi.is_connected": False,
+            "omarchy_ai.composio.status": {"connected": False},
             "omarchy_ai.voice.speaker_id.people": {},
             "omarchy_ai.voice.speaker_id.house_style": "",
             "omarchy_ai.core.identities.owner": None,

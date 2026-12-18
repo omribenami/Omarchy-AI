@@ -918,7 +918,7 @@ class TaskRuntime(PlanningMixin, DirectingMixin, CertifyMixin, RecoveryMixin):
             return
         from ..core import identities
 
-        # It acts as the person who started it (MyApi is the owner's).
+        # It acts as the person who started it (connected services are the owner's).
         token = identities.set_current(
             identities.Identity(task.person or None, task.person_how or None)
         )

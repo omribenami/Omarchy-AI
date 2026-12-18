@@ -110,8 +110,16 @@ def parse(data) -> dict:
     key = str(data.get("key") or "")
     if key and not KEY.match(key):
         raise ValueError("key must be 1-120 characters of A-Z, a-z, 0-9, _ . : @ / -")
-    urgent, wake, speaker = data.get("urgent", False), data.get("wake", False), data.get("speaker", False)
-    if not isinstance(urgent, bool) or not isinstance(wake, bool) or not isinstance(speaker, bool):
+    urgent, wake, speaker = (
+        data.get("urgent", False),
+        data.get("wake", False),
+        data.get("speaker", False),
+    )
+    if (
+        not isinstance(urgent, bool)
+        or not isinstance(wake, bool)
+        or not isinstance(speaker, bool)
+    ):
         raise ValueError("urgent, wake and speaker must be true or false")
     channels = data.get("channels")
     if channels is not None and (
@@ -245,10 +253,21 @@ def _deliver(notice: dict, key: str) -> tuple[str, ...]:
         "urgent": notice["urgent"],
         "untrusted": origin,
     }
-    if notice.get("speaker") and _say_on_speaker(entry) and wanted and "voice" in wanted:
-        wanted = [c for c in wanted if c != "voice"]  # said aloud already: not again in a conversation
+    if (
+        notice.get("speaker")
+        and _say_on_speaker(entry)
+        and wanted
+        and "voice" in wanted
+    ):
+        wanted = [
+            c for c in wanted if c != "voice"
+        ]  # said aloud already: not again in a conversation
         if not wanted:
-            log.info("inbound: %s notice %r -> speaker", notice["source"], notice["title"][:80])
+            log.info(
+                "inbound: %s notice %r -> speaker",
+                notice["source"],
+                notice["title"][:80],
+            )
             return (outbox.SPEAKER,)
     names = {
         "voice": outbox.VOICE,
@@ -290,7 +309,11 @@ def _say_on_speaker(entry: dict) -> bool:
     except Exception:  # noqa: BLE001 -- the other channels still carry it
         log.warning("inbound: speaker announce failed", exc_info=True)
         return False
-    log.info("inbound: %r %s on the speaker", entry["title"][:80], "said" if spoken else "not said (quiet or off)")
+    log.info(
+        "inbound: %r %s on the speaker",
+        entry["title"][:80],
+        "said" if spoken else "not said (quiet or off)",
+    )
     return spoken
 
 
@@ -301,13 +324,21 @@ def display_command(argument: str) -> dict:
         display {"url": "http://forge.lan:8484/?display=phone&kiosk=1", "title": "Phone stand"}
         display {"title": "Pikachu models", "images": [{"src": "https://...", "caption": "Low-Poly Pikachu"}]}
         display {"close": true}
+        display {"where": "tv", "url": "http://forge.lan:8484/?display=projector&kiosk=1"}
 
-    phone/display.py checks it (http(s) links, this user's picture files). Answers how many phone
+    `where: tv` shows the page in the TV app (voice/tv_voice.py), full screen, while the
+    TV's microphone keeps talking to her. phone/display.py checks it (http(s) links, this user's picture files). Answers how many phone
     calls got it (0 = no call open)."""
     from ..phone import display
 
     try:
-        events = display.events(json.loads(argument or ""))
+        request = json.loads(argument or "")
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    if isinstance(request, dict) and request.get("where") == "tv":
+        return _tv_display(request)
+    try:
+        events = display.events(request)
     except ValueError as exc:  # json errors and display.DisplayError
         return {"ok": False, "error": str(exc)}
     from ..phone import gemini
@@ -315,3 +346,25 @@ def display_command(argument: str) -> dict:
     sent = gemini.display(events)
     log.info("inbound: display %s -> %d phone call(s)", events[0]["type"], sent)
     return {"ok": True, "phone_calls": sent}
+
+
+def _tv_display(request: dict) -> dict:
+    """display {"where": "tv", "url"|"close"}: the page on the TV app's own screen."""
+    from urllib.parse import urlparse
+
+    from ..voice import tv_voice
+
+    if request.get("close"):
+        page: dict = {"close": True}
+    else:
+        url = str(request.get("url") or "")
+        if urlparse(url).scheme not in ("http", "https") or not urlparse(url).netloc:
+            return {"ok": False, "error": "url must be an http(s) link"}
+        page = {"url": url}
+    sent = tv_voice.link.show(page)
+    log.info(
+        "inbound: display %s -> TV %s",
+        "close" if "close" in page else "page",
+        tv_voice.link.device or "not connected",
+    )
+    return {"ok": True, "tv": sent, "device": tv_voice.link.device}

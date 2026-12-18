@@ -251,9 +251,7 @@ def _start_casting(args: dict) -> ActionResult:
     if previous:
         session.stop()
         registry.mark_disconnected(previous)
-    r = _install_or_update_receiver(tv_addr)
-    if not r.ok:
-        return failed(r.message)
+    _ensure_receiver_current(tv_addr)
 
     signaling_host = session.local_address(host)
     signaling_url = f"ws://{signaling_host}:{_SIGNALING_PORT}"
@@ -479,10 +477,55 @@ def _install_or_update_receiver(adb_addr: str) -> ActionResult:
         return apk
     local_version = _local_apk_version()
     installed_version = _installed_receiver_version(adb_addr)
-    if local_version and installed_version and local_version == installed_version:
+    if not local_version:
+        return ActionResult(
+            False, "receiver APK version is unknown; skipping installation"
+        )
+    if installed_version is None:
+        # A failed/unparseable dumpsys is not proof the app is missing.
+        package = _run(
+            ["adb", "-s", adb_addr, "shell", "pm", "path", "ai.omarchy.receiver"],
+            timeout=10,
+        )
+        if not package.ok or package.message.strip():
+            return ActionResult(
+                False, "installed receiver version is unknown; skipping installation"
+            )
+    if local_version == installed_version:
         return ActionResult(
             True, f"receiver on {adb_addr} is already up to date (v{installed_version})"
         )
+    if installed_version:
+        aapt = _aapt_path()
+        if not aapt:
+            return ActionResult(
+                False, "cannot compare receiver versions; skipping installation"
+            )
+        local = _run([aapt, "dump", "badging", str(_APK_PATH)], timeout=15)
+        remote = _run(
+            [
+                "adb",
+                "-s",
+                adb_addr,
+                "shell",
+                "dumpsys",
+                "package",
+                "ai.omarchy.receiver",
+            ],
+            timeout=10,
+        )
+        local_code = re.search(r"versionCode='(\d+)'", local.message)
+        remote_code = re.search(r"versionCode=(\d+)", remote.message)
+        if not local.ok or not remote.ok or not local_code or not remote_code:
+            return ActionResult(
+                False, "cannot compare receiver versions; skipping installation"
+            )
+        if int(local_code.group(1)) < int(remote_code.group(1)):
+            return ActionResult(
+                True, "installed receiver is newer; skipping installation"
+            )
+        # Local development builds may share a versionCode. Their source
+        # digest in versionName identifies a changed receiver build.
     r = _run(["adb", "-s", adb_addr, "install", "-r", str(_APK_PATH)], timeout=120)
     if not r.ok:
         return ActionResult(

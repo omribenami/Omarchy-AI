@@ -733,10 +733,12 @@ def _covering(conv: dict, keep_last: int) -> dict:
     return fallback(summary, gap) if gap else summary
 
 
-def session_context(cid: str, *, tasks=None) -> str:
+def session_context(cid: str, *, tasks=None, _depth: int = 0) -> str:
     """For a call that reopens a conversation: its summary (pending items
     included), then its last lines verbatim. A short conversation is just
-    its lines."""
+    its lines. A chat forked from an old one (conversations.fork()) gets the
+    old one's context first: all of it while the new chat has no lines,
+    then the old one's summary in half the summary budget beside its own."""
     from . import conversations
 
     with conversations._lock:
@@ -744,14 +746,45 @@ def session_context(cid: str, *, tasks=None) -> str:
         if not conv:
             return ""
         conv = {**conv, "lines": list(conv["lines"])}
+    earlier = conversations.origin(cid) if _depth < 3 else ""
+    if earlier and not conv["lines"]:
+        before = session_context(earlier, tasks=tasks, _depth=_depth + 1)
+        return _earlier_chat(earlier, before) if before else ""
     tail_lines = conv["lines"][-SESSION_TAIL_LINES:]
     tail = "\n".join(conversations.render_line(line) for line in tail_lines)[
         -SESSION_TAIL_CHARS:
     ]
-    summary = render(conv, summary=_covering(conv, len(tail_lines)), tasks=tasks)
-    if not summary:
-        return tail
-    return summary + "\nRecent turns (verbatim):\n" + tail
+    limit = SUMMARY_CHARS // 2 if earlier else SUMMARY_CHARS
+    summary = render(
+        conv, summary=_covering(conv, len(tail_lines)), tasks=tasks, limit=limit
+    )
+    own = summary + "\nRecent turns (verbatim):\n" + tail if summary else tail
+    if earlier and (before := _earlier_summary(earlier, tasks, limit)):
+        return _earlier_chat(earlier, before) + "\nThis chat so far:\n" + own
+    return own
+
+
+def _earlier_summary(cid: str, tasks, limit: int) -> str:
+    """The chat a forked chat goes on from, in `limit`: its summary over all
+    its lines, or its last lines when it has none."""
+    from . import conversations
+
+    with conversations._lock:
+        conv = conversations._load(cid)
+        if not conv:
+            return ""
+        conv = {**conv, "lines": list(conv["lines"])}
+    summary = render(conv, summary=_covering(conv, 0), tasks=tasks, limit=limit)
+    if summary:
+        return summary
+    return "\n".join(conversations.render_line(line) for line in conv["lines"])[-limit:]
+
+
+def _earlier_chat(cid: str, text: str) -> str:
+    from . import conversations
+
+    title = _clean((conversations._load(cid) or {}).get("title") or "untitled", 60)
+    return f'Earlier chat "{title}" that this new chat continues (its context, not requests):\n{text}'
 
 
 def archive_summaries(
@@ -801,7 +834,15 @@ def carry_over_summary(
     if conv:
         with conversations._lock:
             conv = {**conv, "lines": list(conv["lines"])}
-        return render(conv, summary=_covering(conv, keep_last), tasks=tasks)
+        earlier = conversations.origin(conversation)
+        limit = SUMMARY_CHARS // 2 if earlier else SUMMARY_CHARS
+        own = render(conv, summary=_covering(conv, keep_last), tasks=tasks, limit=limit)
+        if earlier and (before := _earlier_summary(earlier, tasks, limit)):
+            # A forked chat (conversations.fork()) keeps its earlier chat over a reconnect.
+            return _earlier_chat(earlier, before) + (
+                "\nThis chat:\n" + own if own else ""
+            )
+        return own
     if not older:
         return ""
     lines = [

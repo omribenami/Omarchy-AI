@@ -1,5 +1,6 @@
 """The TV voice link (voice/tv_voice.py): who may connect, the microphone reaching the TV-mic
 socket, and her speech going back."""
+
 from __future__ import annotations
 
 import socket
@@ -12,15 +13,19 @@ from omarchy_ai.voice import tv_mic, tv_voice
 
 def test_only_the_tv_with_the_key(tmp_path, monkeypatch):
     monkeypatch.setattr(tv_voice, "KEY_PATH", tmp_path / "tv-voice-key")
-    cfg = SimpleNamespace(cast_fallback_address="192.168.1.86:5555", tv_voice_hosts=None)
-    assert not tv_voice.authorized(cfg, "192.168.1.86", "anything")      # no key made yet
+    cfg = SimpleNamespace(
+        cast_fallback_address="192.168.1.86:5555", tv_voice_hosts=None
+    )
+    assert not tv_voice.authorized(cfg, "192.168.1.86", "anything")  # no key made yet
     key = tv_voice.key()
     assert (tmp_path / "tv-voice-key").stat().st_mode & 0o777 == 0o600
     assert tv_voice.authorized(cfg, "192.168.1.86", key)
     assert not tv_voice.authorized(cfg, "192.168.1.99", key)
     assert not tv_voice.authorized(cfg, "192.168.1.86", key + "x")
     cfg.tv_voice_hosts = ["10.0.0.5"]
-    assert tv_voice.authorized(cfg, "10.0.0.5", key) and not tv_voice.authorized(cfg, "192.168.1.86", key)
+    assert tv_voice.authorized(cfg, "10.0.0.5", key) and not tv_voice.authorized(
+        cfg, "192.168.1.86", key
+    )
 
 
 def test_microphone_in_and_speech_out(tmp_path, monkeypatch):
@@ -31,11 +36,13 @@ def test_microphone_in_and_speech_out(tmp_path, monkeypatch):
     receiver.settimeout(2)
     link = tv_voice.Link()
     tv, desk = socket.socketpair()
-    server = threading.Thread(target=link.serve, args=(desk, "192.168.1.86"), daemon=True)
+    server = threading.Thread(
+        target=link.serve, args=(desk, "192.168.1.86"), daemon=True
+    )
     server.start()
 
     tv.sendall(tv_voice.frame(b"H", b'{"device": "HY300Pro"}'))
-    pcm = bytes(range(256)) * 80                                  # 20480 bytes: three datagrams
+    pcm = bytes(range(256)) * 80  # 20480 bytes: three datagrams
     tv.sendall(tv_voice.frame(b"M", pcm))
     got = b""
     while len(got) < len(pcm):
@@ -74,6 +81,6 @@ def test_a_new_tv_replaces_the_old(tmp_path, monkeypatch):
     time.sleep(0.1)
     assert link.connected()
     first_tv.settimeout(1)
-    assert first_tv.recv(10) == b""                                # the old one was closed
+    assert first_tv.recv(10) == b""  # the old one was closed
     first_tv.close()
     second_tv.close()

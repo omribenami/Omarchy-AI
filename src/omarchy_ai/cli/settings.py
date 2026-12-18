@@ -26,11 +26,6 @@ Commands:
   identity-owner <key|none>  -> the household (core/identities.py); each prints
                                  the snapshot, whose "identities" block is
                                  identities.status()
-  connect-myapi               -> exchange an ASC Quick Connect code (env
-                                 var OMARCHY_AI_MYAPI_CODE) for a MyApi
-                                 identity (see ../myapi/)
-  disconnect-myapi           -> delete the local MyApi identity
-  myapi-usage                -> per-service call counts (omarchy-ai.myapi panel)
   configure-sudo             -> save persistent Sudo Access in GNOME Keyring
                                  (password read from stdin)
   forget-sudo                -> delete saved Sudo Access from GNOME Keyring
@@ -75,9 +70,7 @@ import time
 
 import yaml
 
-from .. import myapi
 from ..core import issues
-from ..myapi import usage as myapi_usage
 from ..voice import control
 from ..config import (
     CONFIG_DIR,
@@ -133,7 +126,6 @@ SETTABLE = (
     "text_chat_mode",
     "voice",
     "phone_bridge_enabled",
-    "myapi_enabled",
     "omarchy_text_model",
     "omarchy_stt_model",
     "omarchy_model_choice",
@@ -227,7 +219,6 @@ def _snapshot() -> dict:
         },
         "phone_bridge_paired_count": paired_count(),
         "identities": _identities(cfg),
-        "myapi": _myapi_state(),
         "composio": _composio_status(),
         "assistant": control.request("status"),
         "sudo_approval": sudo_approval.status(),
@@ -473,11 +464,6 @@ def _validate(key: str, raw_value: str, cfg: Config) -> object:
             raise ValidationError("phone_bridge_enabled must be a boolean")
         return value
 
-    if key == "myapi_enabled":
-        if not isinstance(value, bool):
-            raise ValidationError("myapi_enabled must be a boolean")
-        return value
-
     raise ValidationError(f"unknown or non-settable key: {key!r}")
 
 
@@ -494,56 +480,6 @@ def _api_key_state() -> dict:
     if LEGACY_KEY_PATH.exists():
         return {"set": True, "source": "omavoice", "path": str(LEGACY_KEY_PATH)}
     return {"set": False, "source": None, "path": str(OMARCHY_KEY_PATH)}
-
-
-def _myapi_state() -> dict:
-    """Connection status for the panel to bind to — cheap/local only, same
-    "presence check, never a network call" discipline as _api_key_state()
-    (this runs from the settings CLI's hot path, not somewhere a
-    myapiai.com round-trip is welcome)."""
-    client = myapi.MyApiClient()
-    return {
-        "connected": client.connected,
-        "scope": client.scope,
-        "account": client.account,
-    }
-
-
-def cmd_connect_myapi(_args: argparse.Namespace) -> dict:
-    """Exchange a one-time ASC Quick Connect code (minted on the user's
-    MyApi dashboard, myapiai.com) for a local Ed25519 identity.
-
-    The code is read from the OMARCHY_AI_MYAPI_CODE environment variable,
-    never argv — same reasoning as cmd_set_api_key, even though a Quick
-    Connect code is short-lived and single-use rather than a durable
-    secret, the private key minted alongside it is not.
-    """
-    raw = os.environ.get("OMARCHY_AI_MYAPI_CODE")
-    if raw is None:
-        raw = "" if sys.stdin.isatty() else sys.stdin.read()
-    code = (raw or "").strip()
-    if not code:
-        return {"error": "no connection code provided"}
-
-    try:
-        myapi.MyApiClient().enroll(code)
-    except myapi.MyApiError as e:
-        return {"error": str(e)}
-
-    return _snapshot()
-
-
-def cmd_disconnect_myapi(_args: argparse.Namespace) -> dict:
-    myapi.disconnect()
-    return _snapshot()
-
-
-def cmd_myapi_usage(_args: argparse.Namespace) -> dict:
-    """Per-service call counts for the omarchy-ai.myapi bar panel's usage
-    view — separate from `get`'s snapshot since this is a different
-    refresh cadence (polled on a timer by that panel, not on every field
-    change) and not something the main settings panel needs at all."""
-    return {"services": myapi_usage.aggregate()}
 
 
 def cmd_configure_sudo(_args: argparse.Namespace) -> dict:
@@ -944,7 +880,7 @@ def cmd_chat_toggle(_args: argparse.Namespace) -> dict:
 
 
 def cmd_chat_send(_args: argparse.Namespace) -> dict:
-    # The text comes in an environment variable, like the MyApi code: a
+    # The text comes in an environment variable, never argv: a
     # message starting with "-" must never be parsed as an option.
     text = os.environ.get("OMARCHY_AI_CHAT_TEXT", "")
     result = control.request("chat-send " + json.dumps({"text": text}))
@@ -1017,15 +953,6 @@ def cmd_activate(_args):
     return result
 
 
-def cmd_myapi_dashboard(args):
-    from ..myapi.dashboard import fetch
-
-    try:
-        return fetch(args.period)
-    except (myapi.MyApiError, OSError, ValueError) as error:
-        return {"error": str(error)}
-
-
 def cmd_test_quota_alert(args: argparse.Namespace) -> dict:
     """Show and say the out-of-credit alert for one provider, for real
     (screen, notification and voice), without anything having run out."""
@@ -1081,17 +1008,10 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("composio-setup-link")
     sub.add_parser("composio-services").add_argument("query", nargs="?", default="")
     sub.add_parser("connect-composio-service").add_argument("service")
-    sub.add_parser("connect-myapi")
-    sub.add_parser("disconnect-myapi")
-    sub.add_parser("myapi-usage")
     sub.add_parser("configure-sudo")
     sub.add_parser("forget-sudo")
     sub.add_parser("set-approval-pin")
     sub.add_parser("forget-approval-pin")
-    p_dashboard = sub.add_parser("myapi-dashboard")
-    p_dashboard.add_argument(
-        "period", choices=("24h", "7d", "30d"), default="7d", nargs="?"
-    )
     sub.add_parser("activate")
     for name in ("chat-toggle", "chat-send", "chat-close", "chat-clear", "chat-state"):
         sub.add_parser(name)
@@ -1155,14 +1075,10 @@ def main(argv: list[str] | None = None) -> int:
                 "connect-composio-service",
             )
         },
-        "connect-myapi": cmd_connect_myapi,
-        "disconnect-myapi": cmd_disconnect_myapi,
-        "myapi-usage": cmd_myapi_usage,
         "configure-sudo": cmd_configure_sudo,
         "forget-sudo": cmd_forget_sudo,
         "set-approval-pin": cmd_set_approval_pin,
         "forget-approval-pin": cmd_forget_approval_pin,
-        "myapi-dashboard": cmd_myapi_dashboard,
         "activate": cmd_activate,
         "chat-toggle": cmd_chat_toggle,
         "chat-send": cmd_chat_send,

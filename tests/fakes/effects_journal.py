@@ -2,7 +2,7 @@
 
 Under pytest, tests/conftest.py already gives every test its own STATE_DIR.
 Under `python -m unittest discover -s tests` nothing does, so a test module
-whose code reaches a journaled tool (write_file, a MyApi write, an agenda
+whose code reaches a journaled tool (write_file, a Composio write, an agenda
 step, an ELEVATED task command) sets it up for the whole module:
 
     from fakes.effects_journal import isolate_journal

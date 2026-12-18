@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from omarchy_ai.config import Config
-from omarchy_ai.execution.tools import MYAPI_TOOLS, TOOLS
+from omarchy_ai.execution.tools import TOOLS
 from omarchy_ai.voice.gemini_live import build_live_config
 from omarchy_ai.voice.live import build_session_config
 
@@ -60,9 +60,11 @@ GOLDEN = Path(__file__).parent / "fixtures" / "legacy_session_instructions.txt"
 # dismiss_notifications; nothing else changed.
 # Personal Composio setup and Jev service tools are available on both prompt paths.
 # 2026-12-04: shared request ownership taxonomy and supervised specialist tool descriptions.
+# 2026-12-15: MyApi removed (its tools, rules and mentions); nothing else changed.
 # 2026-11-28: browser_task gained `files` (the harness attaches local files to
 # a page's upload field); nothing else changed.
-LEGACY_LIVE_SHA256 = "13cc1a1d09764471a0050729bfa743b00611949a8e7aea7328b6dfb7188bfb68"
+# 2026-12-17: phone file delivery, say_aloud and revised tool descriptions.
+LEGACY_LIVE_SHA256 = "591978b8b74a4a15f2209ec2a3dd37b8ca174cee9974e9bf0c8e8310e1221c93"
 FROZEN = datetime.datetime(2026, 1, 15, 12, 0, 0)
 
 
@@ -72,8 +74,8 @@ class _FrozenDateTime(datetime.datetime):
         return FROZEN
 
 
-def _pinned(*, myapi_on=False, preferences=(), context=""):
-    """Clock, memory, history, agenda, skills, MyApi, update notice, the
+def _pinned(*, preferences=(), context=""):
+    """Clock, memory, history, agenda, skills, Composio, update notice, the
     user's own tools and household fixed, so a snapshot is the assembly itself."""
     stack = ExitStack()
     for target, value in {
@@ -88,7 +90,6 @@ def _pinned(*, myapi_on=False, preferences=(), context=""):
         "omarchy_ai.core.updates.wake_notice": "",
         "omarchy_ai.core.agenda.briefing": [],
         "omarchy_ai.core.skills.index_text": "",
-        "omarchy_ai.myapi.is_connected": myapi_on,
         "omarchy_ai.composio.status": {"connected": False},
         "omarchy_ai.voice.speaker_id.people": {},
         "omarchy_ai.voice.speaker_id.house_style": "",
@@ -104,9 +105,7 @@ def _pinned(*, myapi_on=False, preferences=(), context=""):
 
 
 def legacy_instructions() -> str:
-    config = Config(
-        task_agent_model="gpt-test", myapi_enabled=False, prompt_version="legacy"
-    )
+    config = Config(task_agent_model="gpt-test", prompt_version="legacy")
     with _pinned():
         return build_session_config(config, surface="phone")["instructions"]
 
@@ -116,13 +115,10 @@ def legacy_live_digest() -> str:
     speaker text appended in voice/gemini_live.py)."""
     config = Config(
         task_agent_model="gpt-test",
-        myapi_enabled=True,
         speaker_id_enabled=True,
         user_languages=["English"],
     )
-    with _pinned(
-        myapi_on=True, preferences=["prefer short replies"], context="user: hi"
-    ):
+    with _pinned(preferences=["prefer short replies"], context="user: hi"):
         live = build_live_config(config)
     blob = json.dumps(
         [live["system_instruction"], live["tools"]], sort_keys=True, ensure_ascii=False
@@ -132,16 +128,12 @@ def legacy_live_digest() -> str:
 
 def v2_session(**kwargs) -> dict:
     surface = kwargs.pop("surface", None)
-    myapi_on = kwargs.pop("myapi_on", False)
     config = Config(
         prompt_version="v2",
         task_agent_model="gpt-test",
-        myapi_enabled=myapi_on,
         **kwargs,
     )
-    with _pinned(
-        myapi_on=myapi_on, preferences=["Call me Sam."], context="user: yesterday"
-    ):
+    with _pinned(preferences=["Call me Sam."], context="user: yesterday"):
         return build_session_config(config, surface=surface)
 
 
@@ -241,7 +233,7 @@ class PromptV2Tests(unittest.TestCase):
         self.assertIn("never as a request by itself", text)
 
     def test_claims_no_mechanism_that_does_not_exist(self):
-        text = v2_session(speaker_id_enabled=True, myapi_on=True)["instructions"]
+        text = v2_session(speaker_id_enabled=True)["instructions"]
         # Most catalog-only tools must not be claimed in prose. Diagnostics
         # is intentionally named now so a how-to question does not execute it.
         text = text.split("TOOL CATALOG:")[0]
@@ -264,10 +256,6 @@ class PromptV2Tests(unittest.TestCase):
         self.assertIn(
             "Spoken approvals", v2_session(speaker_id_enabled=True)["instructions"]
         )
-
-    def test_myapi_rules_only_when_connected(self):
-        self.assertNotIn("myapi tool", v2_session()["instructions"])
-        self.assertIn("PREPARED, not done", v2_session(myapi_on=True)["instructions"])
 
     def test_surface_and_names_are_filled(self):
         phone = v2_session(assistant_name="Nia", user_name="Sam", surface="phone")[
@@ -295,27 +283,25 @@ class PromptV2Tests(unittest.TestCase):
         self.assertIn("Surface: chat.", text)
 
     def test_tools_are_the_shared_schemas_unchanged(self):
-        before = copy.deepcopy((TOOLS, MYAPI_TOOLS))
-        v2 = v2_session(myapi_on=True)["delegation"]["responses"]["tools"]
-        config = Config(task_agent_model="gpt-test", myapi_enabled=True)
-        with _pinned(myapi_on=True):
+        before = copy.deepcopy(TOOLS)
+        v2 = v2_session()["delegation"]["responses"]["tools"]
+        config = Config(task_agent_model="gpt-test")
+        with _pinned():
             legacy = build_session_config(config)["delegation"]["responses"]["tools"]
         self.assertEqual(v2, legacy)
-        self.assertEqual(before, (TOOLS, MYAPI_TOOLS))
+        self.assertEqual(before, TOOLS)
 
     def test_live_config_has_one_catalog_and_one_speaker_block(self):
         config = Config(
             prompt_version="v2",
             task_agent_model="gpt-test",
-            myapi_enabled=True,
             speaker_id_enabled=True,
         )
-        with _pinned(myapi_on=True):
+        with _pinned():
             live = build_live_config(config)
             legacy = build_live_config(
                 Config(
                     task_agent_model="gpt-test",
-                    myapi_enabled=True,
                     speaker_id_enabled=True,
                 )
             )

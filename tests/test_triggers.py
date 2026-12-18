@@ -19,7 +19,6 @@ from omarchy_ai.core import agenda, effects, outbox, triggers
 from omarchy_ai.execution.actions import ActionResult
 
 from fakes.effects_journal import isolate_journal  # noqa: E402
-from fakes.myapi_server import FakeMyApi, fake_identity  # noqa: E402
 
 setUpModule, tearDownModule = isolate_journal()
 
@@ -404,7 +403,7 @@ class FileTriggerTests(Case):
         for on, why in (
             ({"event": "nope"}, "on.event"),
             ({"event": "file_changed"}, "on.path"),
-            ({"event": "email"}, "on.query"),
+            ({"event": "email", "query": "q"}, "on.event"),  # retired with MyApi
             ({"event": "device_online"}, "exactly one"),
             (
                 {"event": "file_changed", "path": "x", "quiet_hours": "late"},
@@ -475,125 +474,25 @@ class ProcessAndDeviceTriggerTests(Case):
         )  # offline->online twice
 
 
-class MyApiTriggerTests(Case):
-    def setUp(self):
-        super().setUp()
-        self.fake = FakeMyApi()
-        self.addCleanup(self.fake.close)
-        self.fake.patch().start()
-        patch(
-            "omarchy_ai.myapi.client._load_identity", side_effect=fake_identity
-        ).start()
-        patch("omarchy_ai.myapi.is_connected", return_value=True).start()
-        patch.object(triggers, "MYAPI_MIN_GAP", 0.0).start()
+class RetiredTriggerTests(Case):
+    """The email and calendar triggers polled MyApi, removed 2026-12-15."""
 
-    def inbox(self, *ids):
-        self.fake.succeed(
-            {
-                "data": {
-                    "messages": [
-                        {
-                            "messageId": i,
-                            "sender": f"{i}@example.com",
-                            "subject": f"invoice {i}",
-                        }
-                        for i in ids
-                    ]
-                }
-            },
-            match="/gmail/execute",
-        )
-
-    def test_an_email_trigger_fires_once_per_matching_message(self):
+    def test_an_existing_email_trigger_says_it_was_retired_and_never_fires(self):
         job = agenda.create(
             {
                 "title": "invoice",
                 "kind": "remind",
-                "on": {"event": "email", "query": "from:billing subject:invoice"},
+                "on": {"event": "file_changed", "path": str(self.base / "x")},
             },
             now=at(12),
         )
-        self.assertEqual(job["schedule"], {"every_minutes": triggers.POLL_FLOOR_MYAPI})
+        agenda._update(job["id"], on={"event": "email", "query": "from:billing"})
         clock = _Clock(self, job)
-        self.inbox("m1")
-        clock.check(at(12))  # m1 was already there: the baseline
-        clock.check(at(12, 5))
+        clock.check(at(12))
+        after = clock.check(at(12, 5))
         self.assertEqual(self.outcomes(), [])
-        self.inbox("m2", "m1")
-        clock.check(at(12, 10))
-        clock.check(at(12, 15))
-        self.inbox("m3", "m2", "m1")
-        clock.check(at(12, 20))
-        clock.check(at(12, 25))
-        entries = agenda._inbox_read()
-        self.assertEqual([e["outcome"] for e in entries], ["reminded", "reminded"])
-        self.assertIn("invoice m2", entries[0]["detail"])
-        self.assertIn("invoice m3", entries[1]["detail"])
-        self.assertIn(
-            "<untrusted", entries[0]["detail"]
-        )  # an email's words are someone else's
-        sent = [r for r in self.fake.requests if r.path.endswith("/execute")]
-        self.assertEqual(len(sent), 6)
-        self.assertEqual({r.body["method"] for r in sent}, {"GMAIL_FETCH_EMAILS"})
-        self.assertEqual(
-            {r.body["params"]["arguments"]["query"] for r in sent},
-            {"from:billing subject:invoice"},
-        )
-
-    def test_mails_polled_faster_than_the_rate_limit_are_not_fetched(self):
-        patch.object(triggers, "MYAPI_MIN_GAP", 3600.0).start()
-        patch.object(triggers, "_myapi_last", [float("-inf")]).start()
-        job = agenda.create(
-            {
-                "title": "x",
-                "kind": "remind",
-                "every_minutes": 1,
-                "on": {"event": "email", "query": "q"},
-            },
-            now=at(12),
-        )
-        self.assertEqual(job["schedule"]["every_minutes"], triggers.POLL_FLOOR_MYAPI)
-        self.inbox("m1")
-        clock = _Clock(self, job)
-        clock.check(at(12))
-        clock.check(at(12, 5))
-        self.assertEqual(
-            len([r for r in self.fake.requests if r.path.endswith("/execute")]), 1
-        )
-        self.assertIn("rate-limited", self.job(job["id"])["last_result"])
-
-    def test_a_calendar_event_starting_fires_once(self):
-        start = datetime.fromtimestamp(at(12, 10)).astimezone().isoformat()
-        self.fake.succeed(
-            {
-                "data": {
-                    "items": [
-                        {
-                            "id": "ev1",
-                            "summary": "standup",
-                            "start": {"dateTime": start},
-                        },
-                        {
-                            "id": "ev2",
-                            "summary": "holiday",
-                            "start": {"date": "2026-09-30"},
-                        },
-                    ]
-                }
-            },
-            match="/googlecalendar/proxy",
-        )
-        job = agenda.create(
-            {"title": "meeting", "kind": "remind", "on": {"event": "calendar"}},
-            now=at(12),
-        )
-        clock = _Clock(self, job)
-        clock.check(at(12))
-        clock.check(at(12, 5))
-        entries = agenda._inbox_read()
-        self.assertEqual([e["outcome"] for e in entries], ["reminded"])
-        self.assertIn("standup starts at 12:10", entries[0]["detail"])
-        self.assertEqual(self.fake.writes, [])  # GET through the proxy: a read
+        self.assertIn("retired with MyApi", after["last_result"])
+        self.assertTrue(triggers.untrusted({"event": "calendar"}))
 
 
 if __name__ == "__main__":

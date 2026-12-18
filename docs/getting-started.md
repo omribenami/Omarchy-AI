@@ -36,7 +36,7 @@ The package installs:
 
 - the program under `/opt/omarchy-ai`
 - `omarchy-ai`, `omarchy-ai-settings`, `omarchy-ai-task`,
-  `omarchy-ai-tool`, `omarchy-ai-dashboard`, and `omarchy-ai-vault` on
+  `omarchy-ai-tool`, and `omarchy-ai-vault` on
   `PATH`
 - a user service at `/usr/lib/systemd/user/omarchy-ai.service`
 - a desktop entry named **Omarchy AI**
@@ -415,7 +415,7 @@ omarchy plugin remove omarchy-ai.settings
 
 The other plugins installed beside it are `omarchy-ai.watchdog`,
 `omarchy-ai.assistant-huds`, `omarchy-ai.chat-hud`,
-`omarchy-ai.window-labels`, `omarchy-ai.myapi`,
+`omarchy-ai.window-labels`,
 `omarchy-ai.tv-discovery`, and `omarchy-ai.quota-alert`. Remove each the
 same way if you want them gone.
 

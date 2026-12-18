@@ -3,7 +3,7 @@
 Each person has a key (lowercase; also their voice folder under
 ~/.config/omarchy-ai/speakers/<key>/ and their entry in people.yaml), a
 display name, the Flux phones that are theirs, and at most one of them owns
-the MyApi account. A request from an attached phone is that person without
+the connected services (Composio). A request from an attached phone is that person without
 any voice match; a voice is matched by voice/speaker_id.py.
 
 Stored in ~/.config/omarchy-ai/identities.json (0600), written by the
@@ -190,14 +190,15 @@ def phones(key: str | None) -> list[str]:
     return list(entry["phones"]) if entry else []
 
 
-def myapi_refusal() -> str | None:
-    """Why the current identity may not use MyApi, or None when it may.
-    With no owner set nothing is private; with one, only the owner may."""
+def services_refusal() -> str | None:
+    """Why the current identity may not use the connected services, or None
+    when it may. With no owner set nothing is private; with one, only the
+    owner may."""
     data = _load()
     owner_key = data["owner"]
     if owner_key is None or current().person == owner_key:
         return None
-    return (f"MyApi is private to {data['people'][owner_key]['name']}. Tell the user that in one sentence; "
+    return (f"Composio is private to {data['people'][owner_key]['name']}. Tell the user that in one sentence; "
             "do not try it another way.")
 
 
@@ -275,7 +276,7 @@ def status(config=None) -> dict:
     unlisted = sorted((set(household) | folders) - set(data["people"]))
     warnings = []
     if data["owner"] and not enabled:
-        warnings.append("Voice recognition is off, so the MyApi owner is recognized only by an attached phone.")
+        warnings.append("Voice recognition is off, so the owner is recognized only by an attached phone.")
     return {
         "people": out,
         "owner": data["owner"],

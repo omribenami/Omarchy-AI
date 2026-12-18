@@ -20,10 +20,7 @@ refuses to create a tag that does not exist yet. Locally it still works as
 before.
 
 Prefers the gh CLI. When gh is not on PATH, uses GH_TOKEN or GITHUB_TOKEN
-(contents: write) against the GitHub REST API. Dry-run by default, same as
-scripts/publish-via-myapi.py. That MyApi publisher still commits source; it
-does not upload these bytes, because asset upload goes to uploads.github.com
-as a raw body.
+(contents: write) against the GitHub REST API. Dry-run by default.
 
 REST API, if you need to do this by hand:
 

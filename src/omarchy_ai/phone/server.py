@@ -291,8 +291,9 @@ def _read_api_key(config: Config) -> str:
 SHARE_FILE_TOOL = {
     "type": "function", "name": "share_file",
     "description": ("Attach one existing desktop file to this phone chat when the user asks you to send, "
-                    "share, or give them that file. Use the exact absolute path and do not claim it was sent "
-                    "unless this tool succeeds."),
+                    "share, or give them that file in this chat. Use the exact absolute path and do not claim it was sent "
+                    "unless this tool succeeds. To their phone or device, via Flux, to Downloads, or when they "
+                    "cannot download from the chat: send_to_phone instead."),
     "parameters": {"type": "object", "properties": {
         "path": {"type": "string", "description": "Absolute path of the existing desktop file."},
         "label": {"type": "string", "description": "Optional short caption."},
@@ -940,6 +941,18 @@ class _Handler(BaseHTTPRequestHandler):
             ok = conversations.delete(path[len("/api/conversations/"):-len("/delete")])
             self._send_json(200 if ok else 404, {"ok": ok})
             return
+        if path.startswith("/api/conversations/") and path.endswith("/fork"):
+            # A new chat that starts with an old one's context (conversations.fork()).
+            if not self._is_paired():
+                self._send_json(403, {"error": "not paired"})
+                return
+            from ..core import conversations
+            new = conversations.fork(path[len("/api/conversations/"):-len("/fork")])
+            if new:
+                self._send_json(200, {"id": new})
+            else:
+                self._send_json(404, {"error": "no such conversation"})
+            return
         if path.startswith("/api/conversations/") and path.endswith("/attachments"):
             if not self._is_paired():
                 self._send_json(403, {"error": "not paired"})
@@ -963,7 +976,7 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json(201, meta)
             return
         if path == "/api/actions/respond":
-            # Send or Cancel on a prepared MyApi action's card (execution/myapi_agent.py).
+            # Send or Cancel on a prepared action's card (execution/decisions.py).
             if not self._is_paired():
                 self._send_json(403, {"error": "not paired"})
                 return
@@ -971,16 +984,16 @@ class _Handler(BaseHTTPRequestHandler):
                 data = self._read_json_body()
             except (json.JSONDecodeError, ValueError):
                 data = None
-            from ..execution import myapi_agent
+            from ..execution import decisions
             # {id, go}: Send or Cancel. {id, choice}: check, resend or drop one that may have been sent.
             if (not isinstance(data, dict) or not isinstance(data.get("id"), str)
-                    or not (isinstance(data.get("go"), bool) or data.get("choice") in myapi_agent.CHOICES)):
+                    or not (isinstance(data.get("go"), bool) or data.get("choice") in decisions.CHOICES)):
                 self._send_json(400, {"ok": False, "message": "expected {id, go} or {id, choice}"})
                 return
-            if data.get("choice") in myapi_agent.CHOICES:
-                ok, message = myapi_agent.resolve(data["id"], data["choice"], "on the phone")
+            if data.get("choice") in decisions.CHOICES:
+                ok, message = decisions.resolve(data["id"], data["choice"], "on the phone")
             else:
-                ok, message = myapi_agent.decide(data["id"], data["go"], "on the phone")
+                ok, message = decisions.decide(data["id"], data["go"], "on the phone")
             self._send_json(200 if ok else 409, {"ok": ok, "message": message})
             return
         if path == "/api/questions/answer":

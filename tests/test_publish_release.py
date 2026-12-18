@@ -305,48 +305,5 @@ class ReadmeInstallTests(unittest.TestCase):
         self.assertNotIn("raw.githubusercontent.com", readme)
 
 
-class MyApiPublishTests(unittest.TestCase):
-    def setUp(self):
-        self.mod = load_script("publish-via-myapi.py")
-
-    def test_archive_paths_are_blocked_and_source_paths_are_not(self):
-        changes = [
-            ("M", "README.md"),
-            ("A", "dist/omarchy-ai-0.3.11-linux-x86_64.tar.gz"),
-            ("A", "dist/omarchy-ai-0.3.11-linux-x86_64.tar.gz.sha256"),
-            ("M", "src/omarchy_ai/core/updates.py"),
-            ("D", "dist/omarchy-ai-0.4.0-linux-x86_64.tar.gz"),
-        ]
-        self.assertEqual(self.mod.release_archive_paths(changes), [
-            "dist/omarchy-ai-0.3.11-linux-x86_64.tar.gz",
-            "dist/omarchy-ai-0.3.11-linux-x86_64.tar.gz.sha256",
-        ])
-
-    def test_commit_message_uses_the_package_version(self):
-        self.assertEqual(self.mod.commit_message("0.3.11"), "Publish Omarchy AI 0.3.11")
-        with self.assertRaises(ValueError):
-            self.mod.commit_message("0.2.0-beta")
-
-    def test_main_refuses_to_push_release_archives(self):
-        def fake_git(*args, text=True):
-            if args == ("status", "--porcelain"):
-                return ""
-            if args == ("rev-parse", "origin/main"):
-                return "a" * 40
-            raise AssertionError(args)
-
-        with patch.object(self.mod, "git", side_effect=fake_git), patch.object(
-                self.mod, "changed_paths", return_value=[
-                    ("M", "README.md"),
-                    ("A", "dist/omarchy-ai-0.3.11-linux-x86_64.tar.gz")]):
-            stderr = io.StringIO()
-            with redirect_stderr(stderr):
-                with self.assertRaises(SystemExit) as caught:
-                    self.mod.main([])
-        self.assertEqual(caught.exception.code, 2)
-        self.assertIn("publish-github-release.py", stderr.getvalue())
-        self.assertIn("omarchy-ai-0.3.11-linux-x86_64.tar.gz", stderr.getvalue())
-
-
 if __name__ == "__main__":
     unittest.main()

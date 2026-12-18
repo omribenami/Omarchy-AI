@@ -134,7 +134,7 @@ _CREDENTIAL = [
 # value. 2026-11-24: `secret-tool lookup ... >/dev/null` (does the key exist?)
 # and `T=$(omarchy-ai-vault get X); curl -H "...$T" URL` asked and stalled
 # background tasks. Vault values are masked in every output
-# (myapi/vault.py), and a variable the command assigns itself is not the
+# (core/vault.py, execution/passwords.py), and a variable the command assigns itself is not the
 # environment: what filled it is classified on its own.
 _SECRET_READ = re.compile(r"\bsecret-tool\s+(lookup|search)\b|\bpass\s+show\b|\bgpg\s+(?:-d|--decrypt)\b", re.I)
 _CREDENTIAL_VAR = re.compile(r"(?:\$\{?|\bprintenv\s+)(\w*(?:API_?KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIALS?|PRIVATE_?KEY))\b",

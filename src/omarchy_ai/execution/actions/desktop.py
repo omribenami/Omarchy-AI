@@ -272,7 +272,7 @@ def open_files(args: dict) -> ActionResult:
     assistant hands over, core/outbox.py)."""
     path = _existing(args)
     if path is None:
-        return _run_detached(["omarchy-launch-nautilus"])
+        return _run_detached(["omarchy-launch-nautilus"], reason="open_files")
     argv = (
         ["nautilus", "--new-window", "--select", str(path)]
         if path.is_file()
@@ -280,7 +280,7 @@ def open_files(args: dict) -> ActionResult:
     )
     if shutil.which("uwsm-app"):
         argv = ["uwsm-app", "--", *argv]
-    return _run_detached(argv)
+    return _run_detached(argv, reason="open_files")
 
 
 def open_editor(args: dict) -> ActionResult:
@@ -288,7 +288,8 @@ def open_editor(args: dict) -> ActionResult:
     path = _existing(args)
     return _run_detached(
         ["omarchy-launch-editor"]
-        + ([str(path)] if path is not None and path.is_file() else [])
+        + ([str(path)] if path is not None and path.is_file() else []),
+        reason="open_editor",
     )
 
 

@@ -20,7 +20,7 @@ def where() -> dict:
 
 
 def decide_action(title: str = "Send the fake email") -> str:
-    """Prepare, claim and finish one pending action, as execution/myapi_agent.decide does."""
+    """Prepare, claim and finish one pending action, as execution/decisions.decide does."""
     from omarchy_ai.core import pending_actions
 
     aid = pending_actions.create(
@@ -60,14 +60,3 @@ def agenda_snapshot() -> list:
     from omarchy_ai.core import agenda
 
     return agenda._load()
-
-
-def myapi_send(subject: str) -> bool:
-    """One proxied write through the real client; the fake server is set up by the child."""
-    from omarchy_ai.myapi import MyApiClient
-
-    MyApiClient().call_service(
-        "gmail", "/gmail/v1/users/me/messages/send", "POST", body={"subject": subject}
-    )
-    crashpoint("chaos.after_dispatch")
-    return True

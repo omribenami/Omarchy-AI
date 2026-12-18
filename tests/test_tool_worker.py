@@ -70,17 +70,20 @@ class Specs(unittest.TestCase):
         self.assertGreater(
             tools.deadline("browser_task"), 90 + 12
         )  # task budget + browser start
-        self.assertGreater(tools.deadline("myapi_call"), 30)  # one MyApi request
+        self.assertGreater(tools.deadline("composio"), 30)  # a Composio request
         self.assertGreaterEqual(tools.deadline("install_receiver_on_tv"), 300 + 120)
         self.assertEqual(tools.deadline("not_a_tool"), tools.DEFAULT_DEADLINE)
         self.assertEqual(tools.resource("not_a_tool"), tools.DESKTOP)
 
     def test_spec(self):
-        spec = runner.spec("myapi_gmail_search")
+        spec = runner.spec("composio")
         self.assertEqual(
             (spec.effect_class, spec.resource, spec.worker, spec.reads),
-            (tools.READ, tools.MYAPI, True, True),
+            (tools.IRREVERSIBLE, "composio", False, False),
         )
+        with mock.patch.object(tools, "WORKER_TOOLS", frozenset({"read_file"})):
+            spec = runner.spec("read_file")
+        self.assertEqual((spec.reads, spec.worker), (True, True))
         self.assertFalse(runner.spec("type_text").reads)
 
 
@@ -256,7 +259,7 @@ class Effects(unittest.TestCase):
                 return ActionResult(True, "sent")
 
             return effects.perform(
-                "myapi_write", name, args, dispatch, origin_id="turn:t"
+                "composio_execute", name, args, dispatch, origin_id="turn:t"
             )
 
         return execute
@@ -265,13 +268,13 @@ class Effects(unittest.TestCase):
         gate, dispatched = threading.Event(), []
         self.addCleanup(gate.set)
         result = self.runner.run(
-            "myapi_write",
+            "composio_execute",
             {"to": "a"},
             execute=self.write(gate, dispatched),
             deadline=0.3,
         )
         self.assertEqual(result.error_class, "timeout")
-        key = effects.idem_key("turn:t", "myapi_write", {"to": "a"})
+        key = effects.idem_key("turn:t", "composio_execute", {"to": "a"})
         self.assertEqual(effects.lookup(key).state, effects.UNCERTAIN)
         self.assertEqual(result.effect_id, effects.lookup(key).effect_id)
         gate.set()  # the abandoned dispatch now returns: still not confirmed
@@ -299,11 +302,11 @@ class Effects(unittest.TestCase):
             return write(name, args)
 
         result = self.runner.run(
-            "myapi_write", {"to": "b"}, execute=execute, deadline=0.2
+            "composio_execute", {"to": "b"}, execute=execute, deadline=0.2
         )
         self.assertEqual(result.error_class, "timeout")
         before.set()
-        key = effects.idem_key("turn:t", "myapi_write", {"to": "b"})
+        key = effects.idem_key("turn:t", "composio_execute", {"to": "b"})
         self.assertTrue(
             wait_until(
                 lambda: (
@@ -319,10 +322,10 @@ class Effects(unittest.TestCase):
         gate, dispatched = threading.Event(), []
         gate.set()
         result = self.runner.run(
-            "myapi_write", {"to": "c"}, execute=self.write(gate, dispatched)
+            "composio_execute", {"to": "c"}, execute=self.write(gate, dispatched)
         )
         self.assertTrue(result.ok)
-        key = effects.idem_key("turn:t", "myapi_write", {"to": "c"})
+        key = effects.idem_key("turn:t", "composio_execute", {"to": "c"})
         self.assertEqual(effects.lookup(key).state, effects.CONFIRMED)
         self.assertEqual(result.effect_id, effects.lookup(key).effect_id)
 
@@ -390,7 +393,7 @@ class Ordering(unittest.IsolatedAsyncioTestCase):
             call("enter", True, 0.01),
             call("read1", False, 0.05),
             call("read2", False, 0.01),
-            call("myapi", True, 0.0, resource="myapi"),
+            call("service", True, 0.0, resource="composio"),
             call("focus", True, 0.0),
         )
         self.assertLess(log.index("type-"), log.index("enter+"))
@@ -400,7 +403,7 @@ class Ordering(unittest.IsolatedAsyncioTestCase):
             log.index("read1-"), log.index("focus+")
         )  # a write waits for earlier reads
         self.assertLess(
-            log.index("myapi-"), log.index("type-")
+            log.index("service-"), log.index("type-")
         )  # another resource does not wait
 
     async def test_a_cancelled_waiter_keeps_the_chain(self):
@@ -553,17 +556,6 @@ class Worker(unittest.TestCase):
         self.assertTrue(
             wait_until(lambda: gone(worker) and gone(child), runner.KILL_GRACE + SLACK)
         )
-
-    def test_the_myapi_owner_check_stays_in_the_daemon(self):
-        with (
-            mock.patch.object(tools, "WORKER_TOOLS", frozenset({"myapi_call"})),
-            mock.patch(
-                "omarchy_ai.core.identities.myapi_refusal", return_value="private"
-            ),
-        ):
-            result = self.runner.run("myapi_call", {}, deadline=20)
-        self.assertEqual((result.ok, result.message), (False, "private"))
-        self.assertEqual(self.pool._busy, set())
 
 
 if __name__ == "__main__":

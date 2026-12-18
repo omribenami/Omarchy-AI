@@ -1,10 +1,10 @@
 """When a failed call is tried again, and how long to wait first.
 
 One policy for every automatic retry (agenda steps, worker-model and Jev
-calls, MyApi reads), instead of a loop and a sleep at each site:
+calls, service reads), instead of a loop and a sleep at each site:
 
     result = retry.run(lambda: client.get(...), effect_class=retry.READ,
-                       policy=retry.Policy(attempts=3, base=1.0), name="myapi read")
+                       policy=retry.Policy(attempts=3, base=1.0), name="service read")
 
 A failure is retried only when both hold:
 - it is retriable: the connection failed, the service was rate-limited
@@ -201,7 +201,7 @@ def _classify_exception(error: BaseException) -> Failure:
         return Failure(NOT_SENT, detail=detail)
     if isinstance(reason, (TimeoutError, socket.timeout)):
         return Failure(TIMEOUT, detail=detail)
-    if getattr(error, "transport", False):  # myapi.MyApiError
+    if getattr(error, "transport", False):  # an error naming how its transport failed
         if not getattr(error, "maybe_sent", True):
             return Failure(NOT_SENT, detail=detail)
         return Failure(TIMEOUT if _TIMEOUT.search(detail) else TRANSPORT, detail=detail)

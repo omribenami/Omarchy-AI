@@ -38,7 +38,9 @@ SHARE_FILE_DECLARATION = {
     'name': 'share_file',
     'description': ('Attach one existing desktop file to this phone chat when the user asks you to send, '
                     'share, or give them that file. Use the exact absolute path. The phone gets a real '
-                    'downloadable file card; never claim a file was sent without this tool succeeding.'),
+                    'downloadable file card; never claim a file was sent without this tool succeeding. To their '
+                    'phone or device, via Flux, to Downloads, or when they cannot download from the chat: '
+                    'send_to_phone instead.'),
     'parameters_json_schema': {'type': 'object', 'properties': {
         'path': {'type': 'string', 'description': 'Absolute path of the existing file on the desktop.'},
         'label': {'type': 'string', 'description': 'Optional short caption shown with the file.'},

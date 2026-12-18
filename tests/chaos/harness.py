@@ -88,7 +88,7 @@ class ChaosHarness:
     def config_dir(self) -> Path:
         return self.config_home / "omarchy-ai"
 
-    def env(self, crashpoints: str = "", myapi_url: str | None = None) -> dict:
+    def env(self, crashpoints: str = "") -> dict:
         env = {k: os.environ[k] for k in _KEEP_ENV if k in os.environ}
         env.update(
             {
@@ -104,8 +104,6 @@ class ChaosHarness:
                 CRASHPOINTS_ENV: crashpoints,
             }
         )
-        if myapi_url:
-            env["OMARCHY_CHAOS_MYAPI_URL"] = myapi_url
         return env
 
     def run(
@@ -113,7 +111,6 @@ class ChaosHarness:
         target: str,
         *args,
         crashpoints: str = "",
-        myapi_url: str | None = None,
         timeout: float = 30,
         **kwargs,
     ) -> ChildRun:
@@ -122,7 +119,7 @@ class ChaosHarness:
         proc = subprocess.Popen(
             [sys.executable, str(CHILD), target, payload],
             cwd=self.root,
-            env=self.env(crashpoints, myapi_url),
+            env=self.env(crashpoints),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -154,7 +151,6 @@ class ChaosHarness:
         restart: str | None = None,
         args: tuple = (),
         restart_args: tuple = (),
-        myapi_url: str | None = None,
         timeout: float = 30,
     ) -> tuple[ChildRun, ChildRun]:
         """Run target with one crashpoint armed, then run restart (default: target again) unarmed
@@ -163,7 +159,6 @@ class ChaosHarness:
             target,
             *args,
             crashpoints=f"{crashpoint}={mode}",
-            myapi_url=myapi_url,
             timeout=timeout,
         )
         if crashed.crashed_at != crashpoint:
@@ -174,7 +169,6 @@ class ChaosHarness:
         after = self.run(
             restart or target,
             *(restart_args if restart else args),
-            myapi_url=myapi_url,
             timeout=timeout,
         )
         return crashed, after

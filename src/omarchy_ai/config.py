@@ -46,19 +46,6 @@ VERCEL_GATEWAY_KEY_PATH = CONFIG_DIR / "vercel-ai-gateway-key"
 # re-enter a key they already had on disk.
 LEGACY_KEY_PATH = Path("~/.config/omavoice/key").expanduser()
 
-# MyApi (myapiai.com) integration — see src/omarchy_ai/myapi/. Ed25519
-# identity minted by the ASC Quick Connect flow (cli/settings.py's
-# connect-myapi), never a bearer token, so it's safe to keep 0600 next to
-# the OpenAI key rather than in some separate secrets store. Nested
-# subdirectory under CONFIG_DIR, same shape as phone_bridge's own state
-# dir.
-MYAPI_DIR = CONFIG_DIR / "myapi"
-MYAPI_IDENTITY_PATH = MYAPI_DIR / "identity.json"
-# Local usage log for the terminal dashboard (src/omarchy_ai/cli/dashboard.py)
-# — state, not cache: it's meant to accumulate across restarts, same
-# reasoning as conversation_history.jsonl in core/history.py.
-MYAPI_USAGE_PATH = STATE_DIR / "myapi_usage.jsonl"
-
 
 def _default_key_path() -> Path:
     """Prefer this project's own key; fall back to the borrowed omavoice
@@ -293,6 +280,35 @@ class Config:
     # ~20 most used tools plus use_tool; Jev chooses from the rest. False
     # declares all tools directly again.
     tool_picker: bool = True
+    # How catalog tools are routed when tool_picker is on. "legacy": the
+    # catalog's signatures are in the live prompt and Jev chooses from the
+    # whole catalog. "retrieval" (execution/tool_index.py): no signatures in
+    # the prompt; embeddings + keywords shortlist the catalog for Jev, and a
+    # switchboard "the tool for this is X" runs X here instead of sending
+    # the call back. "hybrid": the legacy prompt, and only a use_tool call
+    # without a tool name goes to the retrieval shortlist (a named call stays
+    # instant); the switchboard's replacement as in "retrieval".
+    tool_routing: str = "legacy"
+    # Live tool results longer than tool_output_inline_chars reach the model
+    # as head + tail + the saved file's path (execution/output_store.py),
+    # read with read_file. Off: the 40k cut (voice/gemini_live.py).
+    tool_output_store: bool = False
+    tool_output_inline_chars: int = 6000
+    # Startup-context trims, each on its own (voice/prompt_v2.py, execution/catalog.py
+    # TRIMS): "archive_summaries" (the archive as summaries, no verbatim
+    # transcript, when summaries exist), "merged_routing" (the request-ownership
+    # rules without the parts other sections already say), "rare_tools"
+    # (show_window_labels, connect_composio behind use_tool), "ha_on_demand"
+    # (no Home Assistant device list at startup: the argument builder gets it),
+    # "short_tools" (declarations without implementation notes), "domain_notes"
+    # (with tool_routing "retrieval": casting, reminder, update and diagnostics
+    # rules given with their tool's first result instead). Empty: all off.
+    context_trims: list[str] = field(default_factory=list)
+    # Past conversations searchable by the recall tool (core/conversation_index.py):
+    # chunks of every chat in the memory index, keyword search always, plus local
+    # multilingual-e5-small vectors when the model is installed (indexing at low
+    # CPU priority, never during a voice turn). Off: recall searches saved notes only.
+    conversation_memory: bool = False
 
     # Task Runtime (src/omarchy_ai/runtime/, docs/ADR-0002-task-runtime.md):
     # multi-step tasks routed by Jev to the System agent, direct tools,
@@ -338,6 +354,9 @@ class Config:
     codex_reasoning_effort: str = ""
     heartbeat_enabled: bool = True
     heartbeat_seconds: int = 60
+    tidy_enabled: bool = True
+    tidy_assistant_idle_seconds: int = 600
+    tidy_user_idle_seconds: int = 7200
 
     log_level: str = "INFO"
 
@@ -545,15 +564,6 @@ class Config:
         default_factory=lambda: [str(Path.home()), "/tmp"]
     )
 
-    # MyApi (myapiai.com) — connect state itself lives in
-    # MYAPI_IDENTITY_PATH (connect-myapi/disconnect-myapi in cli/settings.py
-    # write/delete it), not here. This is the master on/off switch: it's
-    # what makes the separate omarchy-ai.myapi bar icon/panel appear at
-    # all (hidden by default — opt-in, same "off until asked for"
-    # reasoning as phone_bridge_enabled above) and what gates the MyApi
-    # tools/instructions being exposed to the model even once connected.
-    myapi_enabled: bool = False
-
     # Spoken name for prompt_version "v2" ({{assistant_name}}). The legacy
     # prompt hard-codes this same name in Config.instructions and does not
     # read the field, so changing it cannot alter the default persona.
@@ -563,24 +573,6 @@ class Config:
     # "legacy" (default) keeps today's session prompt byte-for-byte.
     # "v2" assembles voice/prompt_v2.py. OMARCHY_PROMPT_VERSION overrides this.
     prompt_version: str = "legacy"
-
-
-# Appended to Config.instructions at session-build time, only when MyApi is
-# actually connected (see voice/live.py's build_session_config) — same
-# "prefer the fast structured path over a vision call, but the vision path
-# still covers what it doesn't" shape as the read_tile_log/describe_screen
-# guidance above, just one level up: a connected service instead of the
-# browser.
-MYAPI_INSTRUCTIONS = (
-    "Anything in the user's connected services -- email, calendar, files, GitHub, Notion, Slack and the rest "
-    "connected at myapiai.com -- goes to the myapi tool, in ONE call with the user's request resolved into one "
-    "clear sentence (names, what to say, which thread: \"reply to Chris Watson's latest email about the flooring "
-    "quote, asking politely whether there is news on the price and when we can move forward\"). Jev picks the "
-    "service and every step, reads what it needs, and returns results you answer from. Something that sends, "
-    "changes or deletes comes back PREPARED, not done: say what it will do and ask; the user's yes (in this "
-    "conversation) is task_respond(approve=true), or they tap Send on the card in the chat. Never use start_task, "
-    "a browser or a coding agent for these, and never say it was sent before the result says Sent ✓."
-)
 
 
 def _deep_merge(base: dict, override: dict) -> dict:

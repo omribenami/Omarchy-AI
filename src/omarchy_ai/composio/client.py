@@ -1,7 +1,7 @@
 """Small REST v3.1 adapter. Credentials never enter a tool argument or result.
 
-One personal project per OS installation, protected by the same household
-owner boundary as the former MyApi account. The random user ID survives key
+One personal project per OS installation, protected by the household owner
+boundary (core/identities.py services_refusal). The random user ID survives key
 rotation and reconnects. Writes are never retried by this transport.
 """
 
@@ -63,8 +63,7 @@ def status() -> dict:
 def refusal() -> str | None:
     from ..core import identities
 
-    reason = identities.myapi_refusal()
-    return reason.replace("MyApi", "Composio") if reason else None
+    return identities.services_refusal()
 
 
 def configure(key: str) -> dict:

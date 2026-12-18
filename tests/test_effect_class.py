@@ -7,7 +7,6 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from fakes.myapi_server import FakeMyApi, fake_identity
 import no_live_desktop  # noqa: F401 -- run alone too: no real notification, push or desktop command
 from omarchy_ai.core import agenda, approvals, effects, outbox, retry
 from omarchy_ai.execution import actions, tools
@@ -28,7 +27,7 @@ _WAS_NOT_REPEATABLE = re.compile(
 
 
 def declared_tools() -> set[str]:
-    names = {t["name"] for t in tools.TOOLS + tools.MYAPI_TOOLS + [USE_TOOL]}
+    names = {t["name"] for t in tools.TOOLS + [USE_TOOL]}
     names.update(tools.INTERNAL_TOOLS)
     for folder in ("voice", "phone"):
         for path in (SRC / folder).glob("*.py"):
@@ -51,7 +50,7 @@ class EffectClassTests(unittest.TestCase):
         self.assertEqual(sorted(set(tools.EFFECT_CLASSES) - declared_tools()), [])
 
     def test_the_schemas_sent_to_models_stay_unchanged(self):
-        for tool in tools.TOOLS + tools.MYAPI_TOOLS:
+        for tool in tools.TOOLS:
             self.assertEqual(set(tool), {"type", "name", "description", "parameters"})
 
     def test_every_tool_the_agenda_never_repeated_is_irreversible(self):
@@ -92,19 +91,19 @@ class AgendaRetryTests(unittest.TestCase):
             patcher = mock.patch.object(owner, target)
             patcher.start()
             self.addCleanup(patcher.stop)
-        self.fake = FakeMyApi()
-        self.addCleanup(self.fake.close)
-        for patcher in (
-            self.fake.patch(),
-            mock.patch(
-                "omarchy_ai.myapi.client._load_identity", side_effect=fake_identity
-            ),
-            mock.patch.object(actions.myapi, "is_connected", return_value=True),
-            mock.patch.object(actions.myapi_usage, "record"),
-            mock.patch("omarchy_ai.myapi.client._TIMEOUT", 0.3),
-        ):
-            patcher.start()
-            self.addCleanup(patcher.stop)
+        # An irreversible step: a file write the agenda may not repeat.
+        self.calls = 0
+        self.outcome = ActionResult(True, "written")
+
+        def write_file(args):
+            self.calls += 1
+            if isinstance(self.outcome, Exception):
+                raise self.outcome
+            return self.outcome
+
+        patcher = mock.patch.dict(actions.ACTIONS, {"write_file": write_file})
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def routine(self, steps):
         # Approved when it is scheduled, as the user's tap would (core/approvals.py).
@@ -118,21 +117,13 @@ class AgendaRetryTests(unittest.TestCase):
         agenda.run_job(job, now=job["next_run"])
 
     def send_step(self):
-        return {
-            "tool": "myapi_gmail_send",
-            "args": {
-                "recipient_email": "a@example.com",
-                "subject": "Hi",
-                "body": "Hello",
-            },
-        }
+        return {"tool": "write_file", "args": {"path": "/tmp/x", "content": "Hello"}}
 
     def test_an_irreversible_step_that_may_have_happened_is_never_repeated(self):
-        self.fake.hang(match="/execute")
-        self.addCleanup(self.fake.release)
+        self.outcome = TimeoutError("did not answer within 30s")
         job = self.routine([self.send_step()])
         self.run_it(job)
-        self.assertEqual(len(self.fake.writes), 1)
+        self.assertEqual(self.calls, 1)
         self.assertIn(
             "failed at step 1", next(j for j in agenda._load())["last_result"]
         )
@@ -142,7 +133,7 @@ class AgendaRetryTests(unittest.TestCase):
         job = next(j for j in agenda._load() if j["id"] == job["id"])
         for _ in range(3):  # three runs of one occurrence (one origin)
             agenda.run_job(dict(job), now=job["next_run"])
-        self.assertEqual(len(self.fake.writes), 1)
+        self.assertEqual(self.calls, 1)
 
     def test_a_reversible_step_is_still_retried(self):
         job = self.routine([{"tool": "volume_set", "args": {"percent": 30}}])

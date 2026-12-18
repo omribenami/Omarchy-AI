@@ -18,10 +18,6 @@ WORKFLOW_TOOLS = frozenset(
         "connect_composio",
         "browser_task",
         "inspect_browser",
-        "myapi",
-        "myapi_gmail_search",
-        "myapi_gmail_search_attachments",
-        "myapi_gmail_download_attachment",
     }
 )
 READ_TOOLS = frozenset(
@@ -30,16 +26,11 @@ READ_TOOLS = frozenset(
 
 
 def schemas() -> dict[str, dict[str, Any]]:
-    from ...execution.tools import MYAPI_TOOLS, TOOLS
+    from ...execution.tools import TOOLS
     from ...execution import user_tools
 
-    from ...composio import status
-
     allowed = DIRECT_ACTIONS | WORKFLOW_TOOLS | READ_TOOLS
-    # Composio replaces the MyApi tools, as in the live catalog (2026-11-03: a
-    # worker kept trying myapi_gmail_search, HTTP 522 each time).
-    legacy = [] if status()["connected"] else MYAPI_TOOLS
-    tools = [t for t in [*TOOLS, *legacy] if t["name"] in allowed]
+    tools = [t for t in TOOLS if t["name"] in allowed]
     tools.extend(user_tools.schemas())
     # Runtime delegation and conversational lifecycle stay with the owner.
     return {

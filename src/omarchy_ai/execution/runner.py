@@ -528,11 +528,6 @@ class ToolRunner:
         def routed(name: str, args: dict) -> Any:
             if name not in tools.WORKER_TOOLS:
                 return in_process(name, args)
-            from .actions import myapi_refused
-
-            refused = myapi_refused(name)
-            if refused is not None:
-                return refused
             try:
                 reply = pool.call(
                     name, args, token=token, timeout=call.deadline + KILL_GRACE
@@ -609,7 +604,7 @@ class ToolRunner:
             str(getattr(value, "message", "")),
         )
         # No saved secret reaches a model, whatever the tool printed (a vault
-        # token in a MyApi result, a password in a terminal's scrollback).
+        # token in a service result, a password in a terminal's scrollback).
         message = passwords.redact(message)
         outcome: str | None = None if ok else FAILED
         unsure = None if ok else _not_dispatched(message)

@@ -60,8 +60,8 @@ Future work listed here on 2026-10-02, and where it landed since:
   (`core/pending_actions.py` recovery), not reconciled.
 - Cancellation and deadlines through browser and API adapters: done for the
   live paths. `execution/runner.py` runs every live, phone and Task Runtime
-  tool call with a per-tool deadline and a `core/cancel.py` token. The
-  MyApi and Gmail reads run in a worker process group that is killed at the
+  tool call with a per-tool deadline and a `core/cancel.py` token. Worker
+  tools (execution/tools.py WORKER_TOOLS) run in a worker process group that is killed at the
   deadline. Other synchronous adapters still cannot be interrupted
   forcibly: they are cancelled through their own canceller where one exists
   (browser, desktop), or abandoned at the deadline with the result dropped

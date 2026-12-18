@@ -35,7 +35,7 @@ from typing import Any, Callable, Iterable
 
 from . import desktop_access, runner
 from .actions import run_action
-from .tools import MYAPI_TOOLS, TOOLS
+from .tools import TOOLS
 from .verified_input import InputGuard
 
 Execute = Callable[[str, dict], Any]
@@ -48,36 +48,22 @@ _NAMESPACE = "default_api."
 RECENT_ACTIONS = "get_recent_actions"
 
 
-def myapi_on(config: Any) -> bool:
-    """Whether the MyApi tools are declared: enabled and connected."""
-    if not getattr(config, "myapi_enabled", False):
-        return False
-    from .. import myapi
-
-    from ..composio import status
-
-    return bool(myapi.is_connected()) and not status()["connected"]
-
-
-def registry_tools(myapi_connected: bool) -> list[dict]:
+def registry_tools() -> list[dict]:
     """The tools every session offers (Responses API shape): the built-in
-    ones, MyApi's when connected, and the tools the user added
-    (execution/user_tools.py) -- the same set execution/catalog.py offers
-    through use_tool."""
+    ones and the tools the user added (execution/user_tools.py) -- the same
+    set execution/catalog.py offers through use_tool."""
     from . import user_tools
-    from ..composio import status
 
-    myapi_connected = myapi_connected and not status()["connected"]
-    return [*TOOLS, *(MYAPI_TOOLS if myapi_connected else []), *user_tools.schemas()]
+    return [*TOOLS, *user_tools.schemas()]
 
 
 def tool_name(name: str) -> str:
     return name[len(_NAMESPACE) :] if name.startswith(_NAMESPACE) else name
 
 
-def known(name: str, myapi_connected: bool, extra: Iterable[str] = ()) -> bool:
+def known(name: str, extra: Iterable[str] = ()) -> bool:
     """A tool this conversation declared (the registry, plus its own)."""
-    names = {t["name"] for t in registry_tools(myapi_connected)}
+    names = {t["name"] for t in registry_tools()}
     return name in names or name in set(extra)
 
 

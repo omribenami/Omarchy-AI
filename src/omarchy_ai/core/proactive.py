@@ -51,6 +51,7 @@ from pathlib import Path
 import yaml
 
 from ..config import STATE_DIR
+from . import statefile
 
 log = logging.getLogger(__name__)
 
@@ -190,10 +191,9 @@ class Engine:
             "last_tick": now,
         }
         try:
-            self.state_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.state_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(data, ensure_ascii=False))
-            tmp.replace(self.state_path)
+            statefile.atomic_write_text(
+                self.state_path, json.dumps(data, ensure_ascii=False)
+            )
         except OSError:
             log.warning("proactive: state not saved", exc_info=True)
 

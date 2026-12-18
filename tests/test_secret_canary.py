@@ -2,8 +2,8 @@
 
 A canary value made at run time is seeded into each secret source the
 harness knows -- the saved Sudo Access password, a password the user said,
-a MyApi vault value handed to a program, an API key file -- and the flows
-that carry text outward are driven with fakes: a tool result (a MyApi
+a value in the local token vault, an API key file -- and the flows
+that carry text outward are driven with fakes: a tool result (a service
 answer containing a vault token), terminal_sudo at an SSH prompt, a vault
 fetch, a Gateway chat turn and a TTS reply, the task model's prompt and a
 command's saved full output, a phone push and a phone reply, an agenda step
@@ -33,7 +33,8 @@ from omarchy_ai.execution import passwords as masking
 from omarchy_ai.execution import sudo_approval, workbench
 from omarchy_ai.execution.actions import ActionResult
 from omarchy_ai.execution.runner import ToolRunner
-from omarchy_ai.myapi import vault
+from omarchy_ai.core import vault
+from test_vault import FakeSecretTool
 from omarchy_ai.runtime import shell
 from omarchy_ai.runtime.llm import WorkerModel
 from omarchy_ai.runtime.task import Task, TaskStore
@@ -76,10 +77,11 @@ class SecretCanaryTests(unittest.TestCase):
         state = self.root / "state"
         state.mkdir()
         self.outbound: list[str] = []  # every payload that left: models, TTS, phone
+        self.keyring = FakeSecretTool()  # the vault's keyring, in memory
         patches = [
             patch.object(sudo_approval, "retrieve", self._saved),
             patch.object(masking, "spoken_password", self._stated),
-            patch.object(vault, "revealed_values", lambda: [self.vault_value]),
+            patch.object(vault, "_secret_tool", self.keyring),
             patch.object(masking, "key_files", lambda: [key_file]),
             patch.object(effects, "journal_path", lambda: state / "effects.jsonl"),
             patch.object(effects, "index_path", lambda: state / "effects_index.json"),
@@ -94,6 +96,7 @@ class SecretCanaryTests(unittest.TestCase):
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
+        vault.store("github", self.vault_value)
         _reset_cache()
         self.addCleanup(_reset_cache)
         self.state = state
@@ -120,7 +123,7 @@ class SecretCanaryTests(unittest.TestCase):
     # ------------------------------------------------------------ flows
 
     def _tool_result(self):
-        """A tool that prints secrets (a MyApi answer with a vault token)."""
+        """A tool that prints secrets (a service answer with a vault token)."""
 
         def execute(name, args):
             self.log.info("tool call: %s(%s)", name, args)
@@ -134,7 +137,7 @@ class SecretCanaryTests(unittest.TestCase):
                 ),
             )
 
-        result = ToolRunner().run("myapi_execute", {"service": "x"}, execute=execute)
+        result = ToolRunner().run("composio", {"request": "x"}, execute=execute)
         self.log.info("tool result: ok=%s message=%r", result.ok, result.message)
         self.outbound.append(result.message)  # what the model is told
         self.assertTrue(result.ok)
@@ -177,24 +180,8 @@ class SecretCanaryTests(unittest.TestCase):
         self.assertEqual(stored, [stated])
 
     def _vault_fetch(self):
-        class Client:
-            def request(self_, method, path, **kw):
-                if path.endswith("/reveal"):
-                    return {"data": {"token": self.vault_value}}
-                return {
-                    "data": [{"id": "vt_1", "label": "github", "service": "github"}]
-                }
-
-        with (
-            patch.object(vault, "_keyring_get", lambda name: None),
-            patch.object(vault, "_keyring_put", lambda name, value: None),
-            patch.object(
-                vault, "_revealed_path", lambda: self.state / "vault_revealed.json"
-            ),
-            patch.dict(vault._cache, clear=True),
-        ):
-            value = vault.get("github", Client())
-            self.log.info("vault: gave %s to a program", value)
+        value = vault.get("github")
+        self.log.info("vault: gave %s to a program", value)
         self.assertEqual(value, self.vault_value)  # the program still gets it
 
     def _gateway(self):
@@ -286,7 +273,7 @@ class SecretCanaryTests(unittest.TestCase):
             lambda tool, args: ActionResult(True, f"answer {self.api_key}"),
         ):
             agenda._call(
-                {"tool": "myapi_execute", "args": {"q": 1}},
+                {"tool": "composio", "args": {"request": "x"}},
                 origin="run:1:1",
                 job_id="j1",
             )
@@ -369,12 +356,12 @@ class RotateOnLeakTests(unittest.TestCase):
         for word in (
             "Sudo Access",
             "secret-tool clear",
-            "omarchy-ai-vault get --fresh",
+            "omarchy-ai-vault set NAME",
             "API key",
             "effects.jsonl",
         ):
             self.assertIn(word, text)
-        self.assertNotIn("MyApi vault token", masking.rotate_on_leak(["sudo"]))
+        self.assertNotIn("local vault", masking.rotate_on_leak(["sudo"]))
 
 
 if __name__ == "__main__":

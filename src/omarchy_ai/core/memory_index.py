@@ -214,14 +214,21 @@ def _rank(notes: list[dict[str, Any]], query: str, limit: int) -> list[str]:
     return _fuzzy_ranking(notes, terms, limit)
 
 
-def search(query: str, limit: int = LIMIT) -> list[dict[str, Any]]:
+def search(
+    query: str, limit: int = LIMIT, *, touch: bool = True
+) -> list[dict[str, Any]]:
     """The active notes that best match `query`, best first; each hit's
-    use_count and last_used are bumped."""
+    use_count and last_used are bumped, unless `touch` is False (the live
+    session's automatic recall: a note matched by the user's words is not
+    one anyone asked for, and must not look used to the staleness review)."""
     notes = [n for n in memory.load_notes() if n.get("confirmed")]
     if not notes or not str(query or "").strip():
         return []
     ranking = _rank(notes, str(query), limit)
     if not ranking:
         return []
+    if not touch:
+        by_id = {n["id"]: n for n in notes}
+        return [by_id[i] for i in ranking if i in by_id]
     touched = {r["id"]: r for r in memory.touch(ranking)}
     return [touched[i] for i in ranking if i in touched]

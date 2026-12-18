@@ -59,12 +59,20 @@ def _run(argv: list[str], timeout: float = _TIMEOUT, cwd: str | None = None) -> 
     return ActionResult(True, stdout.strip())
 
 
-def _run_detached(argv: list[str]) -> ActionResult:
+def _run_detached(argv: list[str], *, reason: str = "") -> ActionResult:
     """Launch and don't wait — omarchy-launch-* scripts exec into the app
     itself rather than forking, so waiting would hang until the user closed
     the launched window."""
+    from .. import tidy
+
+    current = tidy.ledger
+    if current and reason:
+        try:
+            before = {c["address"] for c in tidy._hypr("clients")}
+        except Exception:
+            current = None
     try:
-        subprocess.Popen(
+        process = subprocess.Popen(
             argv,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -74,6 +82,12 @@ def _run_detached(argv: list[str]) -> ActionResult:
         )
     except FileNotFoundError:
         return ActionResult(False, f"{argv[0]} is not installed")
+    if current and reason:
+        import threading
+
+        # Direct open_* tools hand the window to the user.
+        item = tidy.Item(reason, keep=True)
+        threading.Thread(target=current.match, args=(before, process.pid, item), daemon=True).start()
     return ActionResult(True, "")
 
 

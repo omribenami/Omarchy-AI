@@ -9,7 +9,6 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from omarchy_ai.myapi import dashboard
 from omarchy_ai.voice import control
 
 
@@ -82,24 +81,6 @@ class DashboardTests(unittest.TestCase):
         self.assertTrue(_is_capability_demo("Please demonstrate your capabilities"))
         self.assertTrue(_is_capability_demo("Show me what you can do"))
         self.assertFalse(_is_capability_demo("What can you do?"))
-
-    def test_real_account_endpoint_and_period(self):
-        payload = {'grand': 123, 'devices': [], 'allDaily': [123], 'serviceTotals': []}
-        with patch.object(dashboard.MyApiClient, 'request', return_value={'data': payload}) as request:
-            result = dashboard.fetch('30d')
-        request.assert_called_once_with('GET', '/dashboard/device-activity', query={'range': '30d'})
-        self.assertEqual(result['grand'], 123)
-
-    def test_missing_dashboard_is_not_zero_usage(self):
-        with patch.object(dashboard.MyApiClient, 'request', return_value={}):
-            with self.assertRaises(dashboard.MyApiError):
-                dashboard.fetch()
-
-    def test_invalid_period_never_reaches_network(self):
-        with patch.object(dashboard.MyApiClient, 'request') as request:
-            with self.assertRaises(ValueError):
-                dashboard.fetch('year')
-            request.assert_not_called()
 
 
 class ControlTests(unittest.IsolatedAsyncioTestCase):

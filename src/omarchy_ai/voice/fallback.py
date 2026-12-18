@@ -241,16 +241,22 @@ def play_local(kind: str, model: str | None = None) -> None:
         log.exception("Could not play %s", path)
 
 
+_pcm: dict[tuple[str, int], bytes] = {}
+
+
 def pcm(kind: str, model: str | None = None, rate: int = 24000) -> bytes:
-    """A notice as mono s16 PCM, for audio that goes out over the phone call."""
+    """A notice as mono s16 PCM, for audio that goes out over the phone call.
+    Decoded once per clip: ffmpeg took 2-5 s on a loaded machine (journal
+    2026-12-13 00:20:03-00:20:08), and the "working" clip then landed in the
+    middle of her answer."""
     path = clip(kind, model)
     if path is None:
         log.error("No fallback clip for %s (%s)", kind, model)
         return b""
-    out = _decode(path, rate)
-    if out:
-        log.info("Fallback notice sent to the call: %s", path.name)
-    return out
+    key = (str(path), rate)
+    if not _pcm.get(key):
+        _pcm[key] = _decode(path, rate)
+    return _pcm[key]
 
 
 def _decode(path, rate: int) -> bytes:

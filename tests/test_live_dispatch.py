@@ -132,7 +132,7 @@ class LiveDispatch(unittest.IsolatedAsyncioTestCase):
             self.call("1", "workspace_switch", {"seconds": 0.05}),
             self.call("2", "volume_up"),
             self.call("3", "read_tile_log"),
-            self.call("4", "myapi_gmail_search", {"seconds": 0.0}),
+            self.call("4", "composio", {"seconds": 0.0}),
         ]
         await asyncio.gather(*calls)
         self.assertLess(
@@ -141,9 +141,9 @@ class LiveDispatch(unittest.IsolatedAsyncioTestCase):
         self.assertLess(
             self.order.index("volume_up-"), self.order.index("read_tile_log+")
         )
-        # MyApi is another resource: it did not wait for the desktop.
+        # Composio is another resource: it did not wait for the desktop.
         self.assertLess(
-            self.order.index("myapi_gmail_search-"),
+            self.order.index("composio-"),
             self.order.index("workspace_switch-"),
         )
 
@@ -158,11 +158,10 @@ class LiveDispatch(unittest.IsolatedAsyncioTestCase):
                 gate.wait(10)
                 return ActionResult(True, "sent")
 
-            return effects.perform("myapi_write", name, args, dispatch)
+            return effects.perform("composio_execute", name, args, dispatch)
 
         with patch("omarchy_ai.voice.tool_dispatch.run_action", side_effect=write):
-            self.session._input_guard.approve_external_write("myapi_write", {"to": "a"})
-            task = self.call("1", "myapi_write", {"to": "a"})
+            task = self.call("1", "composio_execute", {"to": "a"})
             self.assertTrue(await asyncio.to_thread(dispatched.wait, 5))
             self.assertEqual(
                 runner.default_runner().cancel(owner=self.session, reason="hangup"), 1
@@ -172,7 +171,7 @@ class LiveDispatch(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(output["ok"])
         self.assertIn("was stopped (hangup); nothing was confirmed", output["message"])
         key = effects.idem_key(
-            self.session._input_guard.turn_origin, "myapi_write", {"to": "a"}
+            self.session._input_guard.turn_origin, "composio_execute", {"to": "a"}
         )
         self.assertEqual(effects.lookup(key).state, effects.UNCERTAIN)
         gate.set()  # the abandoned write answers late: still not confirmed

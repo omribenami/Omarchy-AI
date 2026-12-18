@@ -57,8 +57,8 @@ class SameJobTests(RuntimeHarness):
         patch.object(service, "get_runtime", return_value=self.rt).start()
         patch("omarchy_ai.config.load_config").start()
         patch.object(
-            service, "_myapi_job", return_value=False
-        ).start()  # not about MyApi (tested on its own)
+            service, "_services_job", return_value=False
+        ).start()  # not about the services (tested on its own)
         patch.object(
             service, "_standing_watch", return_value=False
         ).start()  # not a watch (tested on its own)

@@ -10,32 +10,7 @@ from unittest.mock import patch
 
 from omarchy_ai.display import session
 from omarchy_ai.display.signaling import Relay
-from omarchy_ai.myapi.client import MyApiClient, MyApiError
 from omarchy_ai.voice import tv_mic
-
-
-class ProxyTests(unittest.TestCase):
-    def test_query_parameters_are_text(self):
-        client = MyApiClient()
-        with patch.object(client, 'request', return_value={'ok': True}) as request:
-            client.call_service('gmail', '/gmail/v1/users/me/messages', query={
-                'maxResults': 10, 'includeSpamTrash': False, 'q': 'in:inbox', 'unused': None})
-        self.assertEqual(request.call_args.kwargs['body'], {
-            'path': '/gmail/v1/users/me/messages', 'method': 'GET',
-            'query': {'maxResults': '10', 'includeSpamTrash': 'false', 'q': 'in:inbox'}})
-
-    def test_nested_query_is_not_silently_stringified(self):
-        with self.assertRaises(MyApiError):
-            MyApiClient().call_service('gmail', '/x', query={'q': {'unexpected': 1}})
-
-    def test_provider_failure_in_http_200_is_failure(self):
-        client = MyApiClient()
-        from unittest.mock import MagicMock
-        response = MagicMock()
-        response.__enter__.return_value.read.return_value = b'{"ok":false,"error":"denied"}'
-        with patch.object(client, '_sign_headers', return_value={}), patch('urllib.request.urlopen', return_value=response):
-            with self.assertRaisesRegex(MyApiError, 'denied'):
-                client.request('GET', '/services')
 
 
 class SessionTests(unittest.TestCase):

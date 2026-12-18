@@ -12,7 +12,7 @@ from ..composio import Client, ComposioError, status
 from ..composio.client import refusal
 from ..core import approvals, conversations, effects, pending_actions
 from .actions.base import ActionResult
-from . import myapi_agent as decisions
+from . import decisions
 from ..runtime.executors.direct import _schema_problem
 
 INSTRUCTIONS = (

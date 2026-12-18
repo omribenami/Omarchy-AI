@@ -116,6 +116,33 @@ def create(source: str, device: str | None = None) -> str:
     return cid
 
 
+def fork(cid, source: str = "phone-text") -> str | None:
+    """A new chat that goes on from an old one (the user, 2026-12-17: return
+    to an old discussion in a fresh chat). It starts with no lines; `from`
+    names the old one, whose context a session opening it gets first
+    (core/summarize.py session_context(), context()). None if `cid` is unknown."""
+    with _lock:
+        old = _load(cid)
+        if old is None:
+            return None
+        title = str(old.get("title") or "").strip()
+    new = create(source)
+    with _lock:
+        conv = _load(new)
+        conv["from"] = cid
+        if title:
+            conv["title"] = f"{title} (cont.)"
+        _save(conv, force=True)
+    return new
+
+
+def origin(cid) -> str:
+    """The chat a forked chat goes on from (fork()); "" for any other."""
+    conv = _load(cid) if cid else None
+    found = str((conv or {}).get("from") or "")
+    return found if found != cid and exists(found) else ""
+
+
 def exists(cid) -> bool:
     return _load(cid) is not None
 
@@ -372,10 +399,20 @@ def context(cid: str) -> str:
     """The conversation so far, verbatim (its last CONTEXT_CHARS). A call
     that continues a conversation gets core/summarize.py session_context()
     instead: the rolling summary and the last turns."""
+    return _context(cid, 0)
+
+
+def _context(cid: str, depth: int) -> str:
     conv = _load(cid)
     if not conv:
         return ""
     text = "\n".join(render_line(line) for line in conv["lines"])
+    earlier = origin(cid) if depth < 3 and len(text) < CONTEXT_CHARS else ""
+    if earlier and (before := _context(earlier, depth + 1)):
+        # A forked chat (fork()): the chat it goes on from first, then its own lines.
+        title = " ".join(str((_load(earlier) or {}).get("title") or "untitled").split())[:60]
+        text = (f'[Earlier chat "{title}" that this chat continues]\n{before}'
+                + (f"\n[This chat]\n{text}" if text else ""))
     return text[-CONTEXT_CHARS:]
 
 
@@ -760,6 +797,7 @@ def get(cid, tasks=None) -> dict | None:
         return None
     return {"id": conv["id"], "title": conv.get("title", ""), "source": conv["source"],
             "created": conv["created"], "updated": conv["updated"],
+            **({"from": conv["from"]} if conv.get("from") else {}),
             "lines": _with_status(conv, tasks or _task_lookup())}
 
 

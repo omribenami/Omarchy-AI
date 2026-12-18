@@ -6,11 +6,9 @@ in", and "sign in for me" got the same; the user had to do it by hand. The
 user's rule since: when asked to sign in on their behalf she does it, and the
 check is their fingerprint.
 
-- The login (username and password) is kept per site in the user's MyApi
-  vault ("Login: <site>"; their rule: "always store provided credentials in
-  the myApi vault"), else GNOME Keyring when the vault refuses it; never in
-  a file, a log or the model's context. The first time, the user gives
-  the password in the chat ("password: X" is captured and masked by
+- The login (username and password) is kept per site in GNOME Keyring;
+  never in a file, a log or the model's context. The first time, the user
+  gives the password in the chat ("password: X" is captured and masked by
   execution/passwords.py) and the username as an argument; after a sign-in
   that worked it is saved for that site.
 - Every use of a saved or given password first asks the phone for a
@@ -79,10 +77,6 @@ def _secret(args: list[str], value: str | None = None):
     return sudo_approval._run(args, password=value)
 
 
-def _vault_name(site: str) -> str:
-    return f"Login: {site}"
-
-
 def _parse(value) -> dict | None:
     try:
         login = json.loads(value) if value else None
@@ -93,14 +87,6 @@ def _parse(value) -> dict | None:
 
 def saved(site: str) -> dict | None:
     try:
-        from ..myapi import vault
-
-        login = _parse(vault.get(_vault_name(site)))
-        if login:
-            return login
-    except Exception:  # noqa: BLE001 -- not in the vault (or it is unreachable): the keyring
-        pass
-    try:
         result = _secret(["lookup", *_ATTRIBUTES, "site", site])
     except OSError:
         return None
@@ -109,27 +95,6 @@ def saved(site: str) -> dict | None:
 
 def save(site: str, username: str, password: str) -> bool:
     value = json.dumps({"username": username, "password": password})
-    try:
-        from ..myapi.client import MyApiClient
-
-        MyApiClient().request(
-            "POST",
-            "/vault/tokens",
-            body={
-                "name": _vault_name(site),
-                "token": value,
-                "service": site,
-                "websiteUrl": f"https://{site}",
-                "description": "Saved by Omarchy AI's sign_in; used only after a fingerprint on the phone.",
-            },
-        )
-        return True
-    except Exception as exc:  # noqa: BLE001 -- e.g. not a master token: keep it in the keyring
-        log.warning(
-            "could not save the %s login in the MyApi vault (%s); keeping it in the keyring",
-            site,
-            str(exc)[:120],
-        )
     try:
         result = _secret(
             [
@@ -147,20 +112,8 @@ def save(site: str, username: str, password: str) -> bool:
 
 
 def saved_passwords() -> list[str]:
-    """Every saved site password, for masking (execution/passwords.py): the
-    keyring's, and those inside login values read from the vault (the vault
-    masks the whole value, not the password in it)."""
-    values = []
-    try:
-        from ..myapi import vault
-
-        values += [
-            str(login["password"])
-            for v in vault.revealed_values()
-            if (login := _parse(v))
-        ]
-    except Exception:  # noqa: BLE001
-        pass
+    """Every saved site password, for masking (execution/passwords.py)."""
+    values: list[str] = []
     try:
         result = _secret(["search", "--all", "--unlock", *_ATTRIBUTES])
     except OSError:
@@ -382,7 +335,7 @@ def sign_in(args: dict, *, approve=_approve) -> ActionResult:
     if code:
         note = (
             "The site now asks for a verification code. If it was sent to the user's email or phone, read it "
-            "yourself (myapi: Gmail) and type it with browser_control; otherwise ask the user for it."
+            "yourself (composio: Gmail) and type it with browser_control; otherwise ask the user for it."
         )
     elif still:
         note = "The password form is still there: the password may be wrong. Read the page's alert and tell the user."

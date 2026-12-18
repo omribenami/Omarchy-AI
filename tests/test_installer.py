@@ -52,7 +52,7 @@ class InstallerTests(unittest.TestCase):
                        TEST_COMMAND_LOG=str(base / 'commands'))
             subprocess.run(['bash', str(ROOT / 'scripts/install-plugins.sh')], env=env, check=True, capture_output=True)
             plugins = base / 'config/omarchy/plugins'
-            for name in ('omarchy-ai.myapi/Panel.qml', 'omarchy-ai.tv-discovery/TvDiscovery.qml'):
+            for name in ('omarchy-ai.tv-discovery/TvDiscovery.qml',):
                 text = (plugins / name).read_text()
                 self.assertNotIn('@OMARCHY_AI_SETTINGS@', text)
                 self.assertIn(str(ROOT / '.venv/bin/omarchy-ai-settings'), text)
@@ -70,8 +70,8 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual(len(list((base / 'state/omarchy-ai/plugin-backups').glob('*/omarchy-ai.settings/Panel.qml'))), 1)
             commands = (base / 'commands').read_text()
             self.assertIn('bar move omarchy-ai.settings --section right', commands)
-            self.assertIn('bar move omarchy-ai.myapi --section right', commands)
-            self.assertGreater(commands.rfind('restart shell'), commands.rfind('bar move omarchy-ai.myapi'))
+            self.assertNotIn('omarchy-ai.myapi', commands)
+            self.assertGreater(commands.rfind('restart shell'), commands.rfind('bar move omarchy-ai.settings'))
 
     def test_locked_session_rescans_plugins_without_restarting_shell(self):
         with tempfile.TemporaryDirectory() as directory:

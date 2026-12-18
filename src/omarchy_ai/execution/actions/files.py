@@ -20,6 +20,35 @@ def github_upload_attachment(args: dict) -> ActionResult:
     return github_upload.upload(str(args.get("path") or ""), str(args.get("repo") or ""))
 
 
+_MAX_PHONE_FILES = 20
+
+
+def send_to_phone(args: dict) -> ActionResult:
+    """Files from this computer onto the user's phone through Flux (fluxd
+    share.files), from any surface: not into a chat (that is share_file)."""
+    from ...phone import flux_notify
+    given = args.get("paths")
+    if isinstance(given, str):
+        given = [given]
+    if not isinstance(given, list) or not given or not all(isinstance(p, str) and p.strip() for p in given):
+        return ActionResult(False, "Not sent: give `paths`, the absolute path of each file to send.")
+    if len(given) > _MAX_PHONE_FILES:
+        return ActionResult(False, f"Not sent: at most {_MAX_PHONE_FILES} files at a time.")
+    config, paths = load_config(), []
+    for value in given:
+        try:
+            path = local_files.resolve_path(value, config, must_exist=True)
+        except local_files.FileAccessError as exc:
+            return ActionResult(False, f"Not sent: {value}: {exc}.")
+        if path.is_dir():
+            return ActionResult(False, f"Not sent: {path} is a folder; send the files inside it.")
+        if not path.is_file():
+            return ActionResult(False, f"Not sent: {path} is not a regular file.")
+        paths.append(str(path))
+    ok, message = flux_notify.send_files(paths, str(args.get("device") or ""))
+    return ActionResult(ok, message)
+
+
 # --- local files -----------------------------------------------------------
 
 def list_files(args: dict) -> ActionResult:

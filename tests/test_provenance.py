@@ -29,9 +29,8 @@ class CoverageTests(unittest.TestCase):
 
     def test_the_paths_from_the_plan_are_untrusted(self):
         for name in (
-            "myapi",
-            "myapi_call",
-            "myapi_gmail_search",
+            "composio",
+            "composio_execute",
             "browser_task",
             "inspect_browser",
             "read_file",
@@ -63,9 +62,6 @@ class CoverageTests(unittest.TestCase):
         )
         self.assertEqual(
             provenance.of("look_camera", {"camera": "door"}), "vision:camera:door"
-        )
-        self.assertEqual(
-            provenance.of("myapi_call", {"service": "slack"}), "external:slack"
         )
 
     def test_user_tools_and_unknown_names_are_untrusted(self):
@@ -147,12 +143,12 @@ class RunnerFencingTests(unittest.TestCase):
 
     def test_untrusted_results_are_fenced(self):
         result = self.run_tool(
-            "myapi_gmail_search", {"query": "in:inbox"}, json.dumps({"body": INJECTION})
+            "composio", {"request": "my inbox"}, json.dumps({"body": INJECTION})
         )
         self.assertTrue(result.untrusted)
-        self.assertEqual(result.provenance, "external:gmail")
+        self.assertEqual(result.provenance, "external:composio")
         self.assertTrue(
-            result.message.startswith('<untrusted source="gmail" kind="external">')
+            result.message.startswith('<untrusted source="composio" kind="external">')
         )
         self.assertIn(INJECTION, result.message)
 
@@ -178,7 +174,7 @@ class RunnerFencingTests(unittest.TestCase):
         not_sent = json.dumps(
             {"effect_id": "e1", "status": "uncertain", "message": "?"}
         )
-        result = self.run_tool("myapi_call", {}, not_sent, ok=False)
+        result = self.run_tool("composio", {}, not_sent, ok=False)
         self.assertEqual(result.message, not_sent)
         self.assertEqual(result.error_class, "uncertain")
         empty = self.run_tool("read_file", {}, "")

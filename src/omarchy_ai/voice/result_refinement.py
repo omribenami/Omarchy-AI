@@ -1,7 +1,7 @@
-"""Keep MyApi tool results small with one fast Jev selection pass.
+"""Keep connected-service tool results small with one fast Jev selection pass.
 
 The old path asked a general model to write an answer and then asked Jev to
-fact-check it. That added two remote calls after MyApi had already answered.
+fact-check it. That added two remote calls after the service had already answered.
 The live model needs a compact, relevant payload, not another prose model.
 """
 from __future__ import annotations
@@ -12,7 +12,7 @@ import re
 
 from ..core.jev import Jev, JevError, choice
 
-log = logging.getLogger("omarchy_ai.voice.myapi_refinement")
+log = logging.getLogger("omarchy_ai.voice.result_refinement")
 
 MAX_REFINEMENT_SOURCE_CHARS = 80_000
 FAST_RESULT_CHARS = 16_000
@@ -24,7 +24,7 @@ KEEP_CANDIDATES = 8
 def _bounded_source(result: str) -> str:
     if len(result) <= MAX_REFINEMENT_SOURCE_CHARS:
         return result
-    marker = f"\n...[MyApi result shortened from {len(result):,} characters]...\n"
+    marker = f"\n...[Result shortened from {len(result):,} characters]...\n"
     available = MAX_REFINEMENT_SOURCE_CHARS - len(marker)
     head = available * 3 // 4
     return result[:head] + marker + result[-(available - head):]
@@ -79,7 +79,7 @@ def _shortlist(records: list, request: str) -> list:
     return [record for _index, record in ranked[:MAX_CANDIDATES]]
 
 
-def refine_myapi_result(config, request: str, result: str) -> str:
+def refine_result(config, request: str, result: str) -> str:
     """Return small results unchanged; rank records in oversized JSON once."""
     del config
     request = request.strip()
@@ -124,7 +124,7 @@ def refine_myapi_result(config, request: str, result: str) -> str:
         if not selected:
             return _bounded_source(result)
     except (JevError, KeyError, TypeError, ValueError) as exc:
-        log.info("MyApi Jev selection unavailable: %s", str(exc)[:160])
+        log.info("Jev result selection unavailable: %s", str(exc)[:160])
         return _bounded_source(result)
     return json.dumps({
         "jev_selected": True,

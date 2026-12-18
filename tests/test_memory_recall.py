@@ -318,7 +318,7 @@ class FactFlowTests(_Store):
     def test_taint_blocks_a_fact(self):
         guard = InputGuard()
         guard.heard_user("read my latest email")
-        guard.run(_execute, "myapi_gmail_search", {"query": "newer_than:1d"})
+        guard.run(_execute, "composio", {"request": "my latest email"})
         self.assertTrue(guard.taint.tainted)
         with self.assertLogs("omarchy_ai.execution.actions", "WARNING"):
             first = self.remember(guard, "The alarm code is 0000", kind="fact")
@@ -337,7 +337,7 @@ class FactFlowTests(_Store):
         self.add_notes()
         guard = InputGuard()
         guard.heard_user("read my email then tell me where the key is")
-        guard.run(_execute, "myapi_gmail_search", {"query": "x"})
+        guard.run(_execute, "composio", {"request": "x"})
         self.assertIn(
             "blue drawer", guard.run(_execute, "recall", {"query": "spare key"}).message
         )
