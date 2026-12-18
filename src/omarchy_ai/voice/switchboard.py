@@ -399,7 +399,9 @@ def questions(
             "Did the latest user turn approve this exact single Forge action, either as a yes after the "
             'assistant asked about it or by directly asking for this very step themselves ("slice it with '
             'supports", "show only the mount on the plate")? Check assistant_said_before_request and the '
-            "step. Plate displays only the primary. "
+            "step and pending_projector_step.options when present. Hebrew תתחילי אותו מחדש עם תמיכות "
+            "in a slicing conversation asks for a fresh slice with supports, never a physical print. "
+            "Plate displays only the primary. "
             "Sliced generates and displays toolpaths. Live only displays a matching running job. "
             "For print require explicit permission to heat and print with a clear bed. Permission to "
             "view or slice never authorizes printing. Reject an earlier approval, an unrelated yes, "
@@ -435,6 +437,19 @@ def state(tool: str, args: dict, ctx: Context) -> dict:
             "what_it_does": ctx.description[:240],
         },
     }
+    if tool == "forge":
+        from ..execution.forge_references import projection_context
+
+        if args.get("operation") == "projection" and (
+            pending := projection_context(args)
+        ):
+            result["pending_projector_step"] = pending
+        result["call"]["what_it_does"] = {
+            "playground": "Preview or position reference models together in a virtual assembly. שלט can mean a game controller.",
+            "viewer": "Zoom or rotate the 3D view on an open screen without moving the printer.",
+            "slice": "Generate a toolpath preview. Supports are a setting, תמיכות in Hebrew.",
+            "projection": "Preview a stage. Repeating sliced with supports generates a new toolpath with תמיכות.",
+        }.get(str(args.get("operation")), ctx.description[:240])
     if ctx.failed:
         result["failed_just_before"] = {
             "tool": ctx.failed.get("tool"),

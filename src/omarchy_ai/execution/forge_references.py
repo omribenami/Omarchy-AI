@@ -2,6 +2,7 @@
 
 import json
 import re
+import time
 
 from ..config import CONFIG_DIR
 
@@ -113,7 +114,7 @@ def compare_pose(output: str) -> str:
 
 
 def normalize(args: dict) -> dict:
-    """Accept display aliases only for operations that address a screen."""
+    """Resolve common Forge argument mistakes without guessing a physical action."""
     args = dict(args)
     if "operation" not in args and args.get("action") in (
         "show",
@@ -134,4 +135,104 @@ def normalize(args: dict) -> dict:
             "all",
         ):
             args["target"] = args.pop("display").casefold()
+    op = args.get("operation")
+    if op in ("slice", "projection") and not args.get("approval_id"):
+        profile = args.get("profile")
+        if isinstance(profile, str) and profile.strip().lower() in (
+            "support",
+            "supports",
+        ):
+            settings = args.get("settings") or {}
+            if (
+                isinstance(settings, dict)
+                and settings.get("supports", True) is True
+                and args.get("supports", True) is True
+            ):
+                args.pop("profile")
+                args["settings"] = {**settings, "supports": True}
+    if op == "settings" and set(args) <= {"operation", "model_id"}:
+        args["operation"] = "gcodes"
+    if op == "details" and not args.get("source"):
+        mid = args.get("model_id") or args.get("id")
+        if isinstance(mid, str) and mid.startswith("m_"):
+            args = {"operation": "model", "model_id": mid}
     return args
+
+
+# Forge issues one short-lived approval for the projector. Keep the actual
+# settings visible to the voice reviewer even when the follow-up has only an ID.
+_pending: tuple[float, str, dict] | None = None
+
+
+def projection_context(args: dict) -> dict | None:
+    pending = _pending
+    if not pending or time.monotonic() >= pending[0]:
+        return None
+    _, token, details = pending
+    if (
+        args.get("approval_id") != token
+        or args.get("step", details["step"]) != details["step"]
+    ):
+        return None
+    if args.get("model_id", details["model_id"]) != details["model_id"]:
+        return None
+    return details
+
+
+def projection_result(args: dict, output: str) -> tuple[bool, str]:
+    """A review snapshot can contain the previous G-code even after a failed request."""
+    global _pending
+    try:
+        data = json.loads(output)
+    except ValueError:
+        return (
+            False,
+            "Unverified Forge result. Check projection status before reporting success.",
+        )
+    if not isinstance(data, dict):
+        return False, "Unrecognized Forge result."
+    review = data.get("review") or {}
+    token = data.get("approval_id")
+    if data.get("needs_confirmation") and token:
+        details = {
+            "model_id": review.get("model_id"),
+            "step": data.get("step"),
+            "options": data.get("options") or {},
+        }
+        _pending = (time.monotonic() + 600, token, details)
+        return True, output
+    if args.get("step") == "status":
+        return True, output
+    if data.get("note") and not data.get("sliced"):
+        return False, "No new slice or display change. " + str(data["note"])
+    if data.get("slicing"):
+        return True, "Still slicing. No new G-code verified yet. " + output
+    result = data.get("sliced") or {}
+    expected = projection_context(args)
+    if (
+        result
+        or args.get("step") == "sliced"
+        or args.get("operation") == "slice"
+        or (expected and expected["step"] == "sliced")
+    ):
+        if not result.get("id") or (review and result["id"] != review.get("gcode_id")):
+            return (
+                False,
+                "No new G-code verified. Check gcodes before reporting a slice.",
+            )
+        mid = (expected or args).get("model_id")
+        if mid and result.get("model_id") != mid:
+            return False, "Slice belongs to a different model. Check gcodes."
+        actual = (result.get("settings") or {}).get("supports")
+        options = expected["options"] if expected else args
+        requested = (options.get("settings") or {}).get(
+            "supports", options.get("supports")
+        )
+        if requested is not None and actual is not requested:
+            return (
+                False,
+                f"Slice {result['id']} exists but supports={actual}, requested {requested}. Verify before printing.",
+            )
+    if review:
+        _pending = None
+    return True, output

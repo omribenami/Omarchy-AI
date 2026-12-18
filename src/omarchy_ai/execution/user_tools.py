@@ -636,6 +636,10 @@ def run(name: str, args: dict):
         if str(args.get("operation") or "") not in read_operations(name) and (context := kept_context(name)):
             message += _CONTEXT_ON_FAILURE.format(name=name, context=context)
         return ActionResult(False, message)
+    if name == "forge" and args.get("operation") in ("slice", "projection"):
+        from .forge_references import projection_result
+        ok, message = projection_result(args, output)
+        return ActionResult(ok, message)
     if name == "forge" and args.get("operation") == "playground":
         from .forge_references import compare_pose
         output = compare_pose(output)
