@@ -608,13 +608,27 @@ def run(name: str, args: dict):
     args, moved = conform(schema, dict(args or {}))
     if moved:
         log.info("Tool %s arguments fitted to its schema: %s", name, ", ".join(moved))
+    slice_note = ""
     if name == "forge":
-        from .forge_references import conflict
+        from .forge_references import conflict, prepare_slice
         if problem := conflict(args):
             return ActionResult(False, problem)
         from .forge_missions import handoff
         if (handed := handoff(args)) is not None:
             return handed
+
+        def read_forge(query: dict) -> dict:
+            # Parse the full response before the voice output limit cuts off large part lists.
+            result = _sandboxed(folder, "run", input_text=json.dumps(query), timeout=30)
+            if result.returncode:
+                raise ValueError(result.stdout[:200])
+            return json.loads(result.stdout)
+
+        try:
+            args, slice_note = prepare_slice(args, read_forge)
+        except (KeyError, ValueError, TypeError, AttributeError, OSError, subprocess.TimeoutExpired) as exc:
+            return ActionResult(False, f"Slice preparation failed before slicing: {exc}")
+
     if problem := _not_a_choice(folder, args):
         return ActionResult(False, f"{name}: {problem}")
     props = schema.get("properties") or {}
@@ -638,6 +652,14 @@ def run(name: str, args: dict):
         return ActionResult(False, message)
     if name == "forge" and args.get("operation") in ("slice", "projection"):
         from .forge_references import projection_result
+        if slice_note:
+            try:
+                payload = json.loads(output)
+                if isinstance(payload, dict):
+                    payload["support_decision"] = slice_note
+                    output = json.dumps(payload, ensure_ascii=False)
+            except ValueError:
+                pass  # projection_result reports malformed tool output
         ok, message = projection_result(args, output)
         return ActionResult(ok, message)
     if name == "forge" and args.get("operation") == "playground":

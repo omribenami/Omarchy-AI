@@ -1,5 +1,6 @@
 """Local object identity corrections for Forge assembly references."""
 
+from collections.abc import Callable
 import json
 import re
 import time
@@ -157,6 +158,58 @@ def normalize(args: dict) -> dict:
         if isinstance(mid, str) and mid.startswith("m_"):
             args = {"operation": "model", "model_id": mid}
     return args
+
+
+def prepare_slice(args: dict, read: Callable[[dict], dict]) -> tuple[dict, str]:
+    """Choose supports before Forge binds the settings to a review approval."""
+    op = args.get("operation")
+    if (
+        op not in ("slice", "projection")
+        or args.get("approval_id")
+        or args.get("confirmed")
+    ):
+        return args, ""
+    settings = args.get("settings") or {}
+    if not isinstance(settings, dict) or "supports" in settings or "supports" in args:
+        return args, ""
+    mid = args.get("model_id")
+    if op == "projection":
+        step = args.get("step")
+        if step and step != "sliced":
+            return args, ""
+        if not step or not mid:
+            review = (
+                read({"operation": "projection", "step": "status"}).get("review") or {}
+            )
+            if not step and review.get("stage") != "plate":
+                return args, ""
+            mid = mid or review.get("model_id")
+    if not mid:
+        return args, ""
+    analysis = read({"operation": "analyze", "model_id": mid})["analysis"]
+    ratio = analysis.get("overhang_ratio")
+    if not isinstance(ratio, (int, float)):
+        raise ValueError("Forge did not report the overhang ratio")
+    # Match Forge's overhang advisory threshold in models/mesh.py.
+    if ratio <= 0.08:
+        return args, ""
+    model = read({"operation": "model", "model_id": mid})["model"]
+    title = str(model.get("title") or "")
+    jointed = re.search(
+        r"articulat|print[ _-]?in[ _-]?place|flexi|chain|hinge|no assembly|מפרקי|מתקפל",
+        title,
+        re.I,
+    )
+    reason = f"{ratio:.0%} of the surface overhangs more than 45 degrees."
+    if jointed:
+        reason += " Possible moving joints. Supports off to preserve clearance."
+    else:
+        reason += " Automatic supports enabled for this orientation."
+    return {
+        **args,
+        "model_id": mid,
+        "settings": {**settings, "supports": not jointed},
+    }, reason
 
 
 # Forge issues one short-lived approval for the projector. Keep the actual
