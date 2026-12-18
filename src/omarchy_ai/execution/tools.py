@@ -1287,9 +1287,7 @@ TOOLS: list[dict] = [
     ),
     _tool(
         "recall",
-        "Look up saved notes (facts and procedures the user asked you to "
-        "remember) and, when conversation memory is on, past conversations "
-        "from weeks or months ago: what was asked, decided or done.",
+        "Search saved facts and procedures, plus past requests and decisions when conversation memory is on.",
         {
             "type": "object",
             "properties": {
@@ -1962,6 +1960,7 @@ DEADLINES = {
     "github_upload_attachment": 360.0,  # a 300 s upload
     # fluxd's state and share.files (5 + 10 s), then up to 20 s watching the transfer
     "send_to_phone": 60.0,
+    "say_aloud": 30.0,
     # casting can build (300 s) and install (120 s) the receiver app first
     "start_casting": 600.0,
     "run_mission": 600.0,
