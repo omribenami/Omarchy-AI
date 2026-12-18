@@ -24,6 +24,9 @@ class ForgeMissionTests(unittest.TestCase):
             p = patch.object(fm, attr, path)
             p.start()
             self.addCleanup(p.stop)
+        from omarchy_ai.runtime.service import start_task
+
+        self.real_start = start_task
         self.started = []
         p = patch("omarchy_ai.runtime.service.start_task", self._start)
         p.start()
@@ -32,9 +35,30 @@ class ForgeMissionTests(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
 
-    def _start(self, args):
+    def _start(self, args, *, forge_mission=False):
+        self.assertTrue(forge_mission)
         self.started.append(args)
         return ActionResult(True, json.dumps({"task_id": "t_1", "status": "started"}))
+
+    def test_runtime_preserves_forge_brief_and_agent(self):
+        from omarchy_ai.runtime import service
+        from unittest.mock import Mock
+
+        runtime = Mock()
+        runtime.start.return_value = Mock(id="t_1", workspace="/tmp", agent="CODEX")
+        goal = "Previously asked Claude Code. " + "a" * 3900 + " Verify retention."
+        with (
+            patch.object(service, "get_runtime", return_value=runtime),
+            patch.object(service, "_question_here", return_value=None),
+            patch.object(service, "_same_job", return_value=None),
+            patch.object(service, "_with_origin", return_value="truncated"),
+        ):
+            result = self.real_start(
+                {"goal": goal, "agent": "codex"}, forge_mission=True
+            )
+        self.assertTrue(result.ok)
+        self.assertEqual(runtime.start.call_args.args[0], goal)
+        self.assertEqual(runtime.start.call_args.kwargs["agent"], "CODEX")
 
     def test_which_calls_are_missions(self):
         self.assertEqual(
@@ -134,7 +158,7 @@ class ForgeMissionTests(unittest.TestCase):
     def test_a_refused_task_is_passed_back(self):
         with patch(
             "omarchy_ai.runtime.service.start_task",
-            lambda a: ActionResult(False, "runtime off"),
+            lambda a, **kwargs: ActionResult(False, "runtime off"),
         ):
             result = fm.handoff({"operation": "design", "description": "x"})
         self.assertEqual((result.ok, result.message), (False, "runtime off"))

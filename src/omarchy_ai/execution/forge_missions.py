@@ -67,7 +67,14 @@ def goal(kind: str, args: dict, said: str = "") -> str:
     except OSError:
         return ""
     asked = str(
-        args.get("description") or args.get("prompt") or args.get("instruction") or ""
+        (
+            args.get("instruction")
+            if args.get("operation") == "edit_design"
+            else args.get("description")
+            or args.get("prompt")
+            or args.get("instruction")
+        )
+        or ""
     ).strip()
     call = {k: v for k, v in args.items() if v not in (None, "", [], {})}
     values = _Blank(
@@ -122,7 +129,7 @@ def handoff(args: dict):
         return None
     from ..runtime.service import start_task
 
-    result = start_task({"goal": text, "agent": "codex"})
+    result = start_task({"goal": text, "agent": "codex"}, forge_mission=True)
     log.info(
         "forge %s handed to %s: %s",
         args.get("operation"),
@@ -134,6 +141,13 @@ def handoff(args: dict):
     try:
         data = json.loads(result.message)
     except ValueError:
+        return result
+    if (
+        not isinstance(data, dict)
+        or not data.get("task_id")
+        or data.get("answered")
+        or data.get("existing")
+    ):
         return result
     data["handoff"] = (
         f"Not done by you: this {'design' if kind == 'design' else 'fit check'} went to Codex as task "
