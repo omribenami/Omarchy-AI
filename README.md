@@ -142,6 +142,17 @@ Say the wake word ("omachy"), press **Super + `**, or type with
   Code, Codex or aider word for word, multi-line text included, and checks
   it arrived.
 
+**3D design and printing with [Forge](https://github.com/omribenami/forge#readme)**
+- *"Design a desk mount for my controller. Show it on the projector with
+  the controller seated."* With the optional [Forge integration](https://github.com/omribenami/forge/tree/main/integrations/omarchy#install),
+  you can inspect the assembly in Playground, revise the mount and send the
+  STL to your phone through Flux.
+- *"Keep the mounting holes, tighten the grip and show me the new version."*
+  [Codex modeling briefs](https://github.com/omribenami/forge/tree/main/integrations/omarchy#optional-codex-modeling)
+  let Omarchy AI delegate designs, revisions and fit checks to your configured
+  Codex model, including Astra 6.3. Review the slice before you print.
+  Starting the printer requires separate confirmation.
+
 **Long-running work**
 - *"Watch the kernel build and tell me when it finishes; if it succeeds,
   install it."* — a real watch judged by Jev from the terminal's output,
