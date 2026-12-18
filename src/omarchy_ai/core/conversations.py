@@ -670,3 +670,15 @@ def _title(cid: str) -> None:
         with _lock:
             conv["title"] = title
             _save(conv, force=True)
+
+
+def user_lines_before(cid, before: float, limit: int = 4, window: float = 1800.0) -> list[str]:
+    """The user's last lines in this conversation from before `before` (and
+    within `window` seconds of it), oldest first."""
+    if not _valid(cid):
+        return []
+    with _lock:
+        conv = _load(cid)
+    lines = [str(line.get("text") or "") for line in (conv or {}).get("lines", [])
+             if line.get("role") == "user" and before - window <= float(line.get("at") or 0) < before]
+    return [" ".join(text.split()) for text in lines if text.strip()][-limit:]
