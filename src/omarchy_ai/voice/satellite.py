@@ -121,6 +121,11 @@ HOOK_HEALTHY_SECONDS = 60
 REPLY_IDLE_SECONDS = 60
 # Unexpected disconnects are logged as warnings at most this often.
 DROP_WARN_SECONDS = 600
+# Each graceful step of stop() (ReconnectLogic.stop, the disconnect request)
+# waits at most this long, then the socket is dropped. A device mid-handshake
+# held both for seconds, past systemd's 2 s stop timeout on Omarchy
+# (DefaultTimeoutStopSec): six restarts on 2026-12-15..17 ended in SIGKILL.
+STOP_GRACE_SECONDS = 0.4
 # A display (a wall tablet) asks here for an open task question to be put on
 # a speaker (_serve_ask, runtime/asking.py). Its body is small JSON.
 ASK_PATH = "/question/ask"
@@ -337,15 +342,23 @@ class Satellite:
         if self._session_task is not None:
             await asyncio.gather(self._session_task, return_exceptions=True)
         if self._reconnect is not None:
-            await self._reconnect.stop()
+            stopping = asyncio.ensure_future(self._reconnect.stop())
+            try:
+                await asyncio.wait_for(asyncio.shield(stopping), STOP_GRACE_SECONDS)
+            except TimeoutError:
+                # A connect attempt holds ReconnectLogic's lock until its
+                # handshake ends: closing the socket ends it now.
+                self._force_disconnect()
+                await asyncio.wait([stopping], timeout=STOP_GRACE_SECONDS)
         for task in self._tasks:
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
         if self._client is not None:
             try:
-                await self._client.disconnect()
-            except Exception:  # noqa: BLE001
+                await asyncio.wait_for(self._client.disconnect(), STOP_GRACE_SECONDS)
+            except Exception:  # noqa: BLE001 -- TimeoutError included: drop the socket
                 log.debug("satellite disconnect failed", exc_info=True)
+                self._force_disconnect()
         if self._server is not None:
             self._server.close()
         for task in list(self._fetches):

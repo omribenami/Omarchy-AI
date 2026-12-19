@@ -297,6 +297,37 @@ class ConnectSetupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(satellite._connected_at, 0.0)
 
 
+class StopTests(unittest.IsolatedAsyncioTestCase):
+    async def test_a_device_stuck_mid_handshake_does_not_hold_up_the_stop(self):
+        """systemd allows the whole daemon 2 s to stop on Omarchy: a device
+        whose handshake (ReconnectLogic's lock) and disconnect request never
+        finish is cut off after the grace instead."""
+        satellite = make()
+        hang = asyncio.Event()
+        dropped = []
+
+        def force_disconnect():
+            dropped.append(True)
+            hang.set()  # closing the socket ends the stuck handshake
+
+        async def reconnect_stop():
+            await hang.wait()
+
+        async def disconnect():
+            await asyncio.sleep(30)
+
+        satellite._reconnect = SimpleNamespace(stop=reconnect_stop)
+        satellite._client = SimpleNamespace(
+            disconnect=disconnect, force_disconnect=force_disconnect
+        )
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        await satellite.stop()
+        elapsed = loop.time() - started
+        self.assertLess(elapsed, 3 * satellite_module.STOP_GRACE_SECONDS)
+        self.assertEqual(dropped, [True, True])
+
+
 class HookLoopTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_command_that_dies_at_start_backs_off_and_warns_twice(self):
         satellite = make(satellite_state_command="exit 3")
