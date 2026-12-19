@@ -138,6 +138,11 @@ class Simulated(unittest.IsolatedAsyncioTestCase):
 
 class AckFirstTests(Simulated):
     async def test_a_slow_request_is_acknowledged_within_1_5_s_p95(self):
+        # A latency measured on the daemon's kind of loop: IsolatedAsyncioTestCase
+        # runs in asyncio debug mode, whose stack capture at every task and
+        # callback took ~1 s of loop time across these 20 sessions and failed
+        # the bound now and then (p95 1.51-1.52 s against ~1.1 s without it).
+        asyncio.get_running_loop().set_debug(False)
         latencies = []
 
         async def one(i):
