@@ -10,13 +10,38 @@ import logging
 import threading
 import os
 import time
+import sys
+import types
 import numpy as np
 
-import openwakeword
-from openwakeword.model import Model
 
-from ..config import Config
-from . import audio
+def _defer_verifier_trainer() -> None:
+    """openwakeword's __init__ imports its custom-verifier *trainer*, which
+    pulls in scikit-learn and scipy: 4-5 s of a daemon start that never
+    trains one. Stand in for that module until something calls the trainer,
+    which then imports the real one."""
+    name = "openwakeword.custom_verifier_model"
+    if name in sys.modules:
+        return
+
+    def train_custom_verifier(*args, **kwargs):
+        import importlib
+
+        del sys.modules[name]
+        return importlib.import_module(name).train_custom_verifier(*args, **kwargs)
+
+    stub = types.ModuleType(name)
+    stub.train_custom_verifier = train_custom_verifier  # type: ignore[attr-defined]
+    sys.modules[name] = stub
+
+
+_defer_verifier_trainer()
+
+import openwakeword  # noqa: E402 -- after the stand-in above
+from openwakeword.model import Model  # noqa: E402
+
+from ..config import Config  # noqa: E402
+from . import audio  # noqa: E402
 
 log = logging.getLogger("omarchy_ai.voice.wake")
 
