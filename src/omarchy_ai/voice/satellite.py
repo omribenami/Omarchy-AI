@@ -356,6 +356,28 @@ class Satellite:
         self._pool.shutdown(wait=False)
 
     async def _connected(self) -> None:
+        """ReconnectLogic's connect callback. An error here escapes into its
+        connect task ("Task exception was never retrieved") and leaves the link
+        up with nothing subscribed: deaf until the device drops it. Real case,
+        2026-12-14..18: an M5 Atom timed out on DeviceInfo/ListEntities right
+        after the handshake 55 times. Drop the link instead, so ReconnectLogic
+        connects again."""
+        try:
+            await self._set_up()
+        except Exception as error:  # noqa: BLE001 -- any failure: reconnect
+            log.warning("voice satellite %s: setup after connecting failed (%s: %s); reconnecting",
+                        self.config.satellite_host, type(error).__name__, error)
+            # Synchronous: the disconnect callback waits for ReconnectLogic's
+            # lock, which this callback holds until it returns.
+            self._force_disconnect()
+
+    def _force_disconnect(self) -> None:
+        try:
+            self._client.force_disconnect()
+        except Exception:  # noqa: BLE001 -- the link may be gone already
+            log.debug("satellite force disconnect failed", exc_info=True)
+
+    async def _set_up(self) -> None:
         from aioesphomeapi import LightInfo, MediaPlayerInfo
         info = await self._client.device_info()
         entities, _ = await self._client.list_entities_services()

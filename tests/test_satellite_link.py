@@ -270,6 +270,33 @@ class DisconnectLogTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(satellite._phase, "off")
 
 
+class ConnectSetupTests(unittest.IsolatedAsyncioTestCase):
+    async def test_a_setup_timeout_drops_the_link_instead_of_raising(self):
+        """A device that times out on DeviceInfo after the handshake: the
+        connect callback must not raise into ReconnectLogic's task (it left
+        the link up and deaf); it drops the link so a reconnect follows."""
+        from aioesphomeapi.core import TimeoutAPIError
+
+        satellite = make()
+        dropped = []
+
+        async def device_info():
+            raise TimeoutAPIError("Timeout waiting for DeviceInfoResponse after 10.0s")
+
+        satellite._client = SimpleNamespace(
+            device_info=device_info, force_disconnect=lambda: dropped.append(True)
+        )
+        with self.assertLogs("omarchy_ai.voice.satellite", "WARNING") as logged:
+            await satellite._connected()
+        satellite._pool.shutdown(wait=False)
+        self.assertEqual(dropped, [True])
+        self.assertIn(
+            "setup after connecting failed (TimeoutAPIError", logged.output[0]
+        )
+        self.assertIsNone(satellite._unsubscribe)
+        self.assertEqual(satellite._connected_at, 0.0)
+
+
 class HookLoopTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_command_that_dies_at_start_backs_off_and_warns_twice(self):
         satellite = make(satellite_state_command="exit 3")
