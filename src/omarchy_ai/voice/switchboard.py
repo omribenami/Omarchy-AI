@@ -419,7 +419,7 @@ def questions(
 
 
 def state(tool: str, args: dict, ctx: Context) -> dict:
-    result = {
+    result: dict = {
         "request": ctx.request[-600:],
         "earlier_user_turns": [t[-200:] for t in ctx.earlier[-3:]],
         **(
