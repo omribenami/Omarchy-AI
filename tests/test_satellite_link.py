@@ -328,6 +328,59 @@ class StopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(dropped, [True, True])
 
 
+class StartModelTests(unittest.IsolatedAsyncioTestCase):
+    async def test_each_wake_model_role_gets_its_own_model(self):
+        """The models load together (startup time); each role still has its
+        own one, so one's frames never run into another's state."""
+        satellite = make(
+            satellite_wake_channel=1,
+            satellite_wake_phases=2,
+            satellite_state_command="",
+            custom_wake_model_paths=["word.onnx"],
+        )
+        built = []
+
+        def model(**kwargs):
+            built.append(SimpleNamespace(models={"word": None}, **kwargs))
+            return built[-1]
+
+        class Reconnect:
+            def __init__(self, **kwargs):
+                pass
+
+            async def start(self):
+                pass
+
+        server = SimpleNamespace(close=lambda: None)
+
+        async def start_server(*args):
+            return server
+
+        with (
+            patch("openwakeword.model.Model", model),
+            patch("aioesphomeapi.APIClient", lambda *a, **k: None),
+            patch("aioesphomeapi.ReconnectLogic", Reconnect),
+            patch.object(satellite_module.asyncio, "start_server", start_server),
+        ):
+            await satellite.start()
+        for task in satellite._tasks:
+            task.cancel()
+        await asyncio.gather(*satellite._tasks, return_exceptions=True)
+        satellite._pool.shutdown(wait=False)
+        self.assertEqual(len(built), 3)
+        self.assertEqual(
+            len(
+                {
+                    id(satellite._model),
+                    id(satellite._clean_model),
+                    id(satellite._shift_model),
+                }
+            ),
+            3,
+        )
+        self.assertEqual(built[0].wakeword_model_paths, ["word.onnx"])
+
+
 class HookLoopTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_command_that_dies_at_start_backs_off_and_warns_twice(self):
         satellite = make(satellite_state_command="exit 3")

@@ -302,11 +302,18 @@ class Satellite:
         from .wake import _resolve_model_paths
 
         self._loop = asyncio.get_running_loop()
-        self._model = await asyncio.to_thread(Model, wakeword_model_paths=_resolve_model_paths(self.config))
-        if self._wake_channel == 1:  # its own state: one model's frames must not run into the other's
-            self._clean_model = await asyncio.to_thread(Model, wakeword_model_paths=_resolve_model_paths(self.config))
-        if int(self.config.satellite_wake_phases) >= 2:
-            self._shift_model = await asyncio.to_thread(Model, wakeword_model_paths=_resolve_model_paths(self.config))
+        # Loaded together: each is ~1 s of ONNX setup that runs outside the GIL,
+        # and the daemon is not ready until every satellite has started.
+        paths = _resolve_model_paths(self.config)
+        clean = self._wake_channel == 1  # its own state: one model's frames must not run into the other's
+        shift = int(self.config.satellite_wake_phases) >= 2
+        models = await asyncio.gather(*(asyncio.to_thread(Model, wakeword_model_paths=paths)
+                                         for _ in range(1 + clean + shift)))
+        self._model = models[0]
+        if clean:
+            self._clean_model = models[1]
+        if shift:
+            self._shift_model = models[-1]
         self._server = await asyncio.start_server(self._serve_reply, "0.0.0.0", self.config.satellite_http_port)
         key_path = Path(self.config.satellite_key_path)
         key = key_path.read_text().strip() if key_path.is_file() else None
