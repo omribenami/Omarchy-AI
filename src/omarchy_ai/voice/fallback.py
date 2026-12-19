@@ -100,9 +100,22 @@ def is_provider_failure(error: BaseException) -> bool:
     return bool(_FAILURE.search(str(error))) or is_quota_error(str(error)) or isinstance(error, (OSError, TimeoutError))
 
 
+_IDLE_CLOSE = re.compile(r"closed due to client inactivity", re.I)
+
+
+def is_idle_close(error: BaseException) -> bool:
+    """Gemini ends a session that sent it nothing for a while (1008 "Session
+    closed due to client inactivity"; two minutes after the last turn on the
+    phone's text chat, 2026-12-15..17): the normal end of an idle
+    conversation, not a failure."""
+    return bool(_IDLE_CLOSE.search(str(error)))
+
+
 def ended_reason(error: BaseException) -> str:
     """Why a live session ended, in a few words for the user (core/retry.py
     classify_live), or "" when nothing more is known."""
+    if is_idle_close(error):
+        return "Gemini closed it after a quiet while"
     failure = retry.classify_live(error)
     code = retry.close_code(error)
     if code in retry.TRANSIENT_CLOSE:

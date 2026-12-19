@@ -481,8 +481,11 @@ async def _serve(config, sdp, answer, cancelled, conversation='', identity=None)
         if not answer.done():
             answer.set_exception(error)
         else:
-            log.exception('Phone Gemini session failed')
-            from ..voice.fallback import ended_reason
+            from ..voice.fallback import ended_reason, is_idle_close
+            if is_idle_close(error):
+                log.info('Phone Gemini session closed by Gemini after inactivity')
+            else:
+                log.exception('Phone Gemini session failed')
             why = ended_reason(error)
             emit({'type': 'error', 'error': {'message': 'Voice model quota used up.' if out_of_quota
                                              else 'Gemini connection ended' + (f' ({why})' if why else '')

@@ -332,7 +332,10 @@ class TextChat:
         except asyncio.CancelledError:
             raise
         except Exception as error:  # noqa: BLE001
-            log.exception("text chat session failed")
+            if fallback.is_idle_close(error):
+                log.info("text chat session closed by Gemini after inactivity")
+            else:
+                log.exception("text chat session failed")
             from ..core import quota
             if quota.is_quota_error(str(error)):
                 quota.report("gemini", f"text chat: {error}", user_initiated=True)

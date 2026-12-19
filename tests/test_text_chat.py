@@ -277,6 +277,19 @@ class TextChatTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(chat.messages[-1]["text"],
                          "Connection to Gemini ended (Gemini refused it: 1008). Send again to reconnect.")
 
+    async def test_an_idle_close_is_said_as_one_and_not_logged_as_a_failure(self):
+        # The real close, two minutes after the last turn (2026-12-15).
+        idle = api_error(1008, "Session closed due to client inactivity.")
+        chat = self.chat_on([DroppingLive([], drop_at=0, error=idle)])
+        with self.assertLogs("omarchy_ai.voice.text_chat", "INFO") as logged:
+            chat.send("hello")
+            await self.until(lambda: chat.status == "error")
+        self.assertEqual(len(self.connects), 1)
+        self.assertEqual(chat.messages[-1]["text"], "Connection to Gemini ended (Gemini closed it after a "
+                                                    "quiet while). Send again to reconnect.")
+        self.assertFalse([line for line in logged.output if line.startswith("ERROR")])
+        self.assertIn("closed by Gemini after inactivity", "\n".join(logged.output))
+
 
 class DaemonAndSettingsTests(unittest.TestCase):
     def test_daemon_routes_chat_commands(self):
