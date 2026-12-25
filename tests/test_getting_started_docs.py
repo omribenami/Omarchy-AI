@@ -1,4 +1,4 @@
-"""The first-run guide stays true for v0.15.0 and the listing page."""
+"""The README, first-run guide and listing page point to the same setup."""
 
 import unittest
 from pathlib import Path
@@ -14,8 +14,10 @@ LISTING = (
 class GettingStartedDocsTests(unittest.TestCase):
     def test_readme_leads_with_the_gateway_key_steps(self):
         start = README.index("## Getting started")
-        self.assertLess(start, README.index("**Omarchy AI** is an agentic"))
-        section = README[start : README.index("**Omarchy AI** is an agentic")]
+        self.assertLess(start, README.index("## Architecture"))
+        section = README[start : README.index("## What it does")]
+        self.assertIn("Save & restart", section)
+        self.assertIn("Gemini Live", section)
         self.assertIn("docs/getting-started.md", section)
         self.assertIn("omarchy pkg add omarchy-ai", section)
         self.assertIn("https://github.com/omacom/omarchy-pkgs/pull/1196", section)

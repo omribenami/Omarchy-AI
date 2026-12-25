@@ -255,7 +255,6 @@ exclude = [
     "tests/test_phone_tls.py",
     "tests/test_publish_release.py",
     "tests/test_quota.py",
-    "tests/test_readme_install.py",
     "tests/test_satellite_levels.py",
     "tests/test_session_context.py",
     "tests/test_settings_helper_discovery.py",

@@ -4,7 +4,9 @@ Save a Vercel AI Gateway key before the first conversation. Omarchy AI uses
 that one key for speech, replies, and Jev's desktop, browser, and image
 decisions.
 
-OpenAI Live and Gemini Live are optional. They are at the end of this page.
+Gateway voice is enough for desktop speech. Desktop text chat and room
+speakers require **Gemini Live**. For phone calls, see the
+[conversation modes](../README.md#which-mode-should-i-use).
 
 ## 1. Install
 
@@ -249,9 +251,9 @@ early actions also stream audio to the Gateway for transcription. Set
   The Omarchy package has this shortcut after
   `scripts/install-keybinding.sh`. You can also run
   `omarchy-ai-settings activate`.
-- Press **Super + Ctrl + `** to type. The chat panel answers in text and
-  stays quiet. **Esc** closes it. The same command is
-  `omarchy-ai-settings chat-toggle`.
+- With **Gemini Live** selected and a Google AI Studio key saved, press
+  **Super + Ctrl + `** to type. The chat panel answers silently.
+  **Esc** closes it. The same command is `omarchy-ai-settings chat-toggle`.
 
 In the panel's **Appearance** section, **Text chat** can stay **On key** or
 switch to **Always on screen**.
@@ -268,7 +270,10 @@ a conversation is still open. Say **bye**, then click it again.
 
 ## 7. Pair a phone
 
-Phone access is off until you turn it on.
+Phone access is off until you turn it on. The bridge uses Gemini for calls
+when **Gemini Live** is selected. Both **OpenAI Live** and **Gateway voice**
+use the OpenAI phone connection, which needs a separate OpenAI key.
+You can pair and mirror the desktop without starting a voice call.
 
 1. Open settings → **Connections** → **PHONE BRIDGE**.
 2. Turn on **Enable phone access**.
@@ -300,10 +305,10 @@ Wake it, then try one short request at a time:
 - "Turn the volume up."
 - "Switch to workspace 2."
 - "Open a terminal."
-- Press **Super + Ctrl + `** and type "What is on this workspace?"
+- In **Gemini Live** mode, press **Super + Ctrl + `** and type "What is on this workspace?"
 
-Say **bye** when you are done. Risky actions, such as installs, deletes,
-and root, wait for your approval. You can ignore those on the first run.
+Say **bye** when you are done. Review any approval request before
+continuing. See [permissions and privacy](../README.md#permissions-and-privacy).
 
 ## 9. See that it is running, and where the logs are
 
