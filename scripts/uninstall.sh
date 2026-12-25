@@ -8,7 +8,7 @@ echo "==> Stopping and disabling the service"
 systemctl --user disable --now omarchy-ai 2>/dev/null || true
 
 SYSTEMD_USER_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
-rm -f "$SYSTEMD_USER_DIR/omarchy-ai.service"
+rm -f "$SYSTEMD_USER_DIR/omarchy-ai.service" "$SYSTEMD_USER_DIR/omarchyai.slice"
 systemctl --user daemon-reload
 
 for rc in "$HOME/.bashrc" "$HOME/.zshrc"; do

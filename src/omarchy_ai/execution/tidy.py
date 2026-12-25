@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
+import secrets
 import threading
 import time
 from contextlib import contextmanager
@@ -21,6 +23,7 @@ from .tile_logs import _window_of
 log = logging.getLogger(__name__)
 ledger: Ledger | None = None
 managed = False
+_STORE = Path.home() / ".local/state/omarchy-ai/open-windows.json"
 _BLANK = {"about:blank", "chrome://newtab/", "chrome://new-tab-page/"}
 _TERMINALS = {"foot", "kitty", "alacritty", "ghostty", "com.mitchellh.ghostty"}
 
@@ -86,7 +89,7 @@ def _prompt(pid: int, terminal: bool = False) -> bool:
         return False
 
 
-@dataclass
+@dataclass(eq=False)
 class Item:
     reason: str
     keep: bool = False
@@ -94,6 +97,7 @@ class Item:
     last: float = field(init=False)
     window: dict = field(default_factory=dict)
     url: str = ""
+    duplicate: bool = False
     pane: int = 0
     attached: str = ""
     viewer: int = 0
@@ -141,7 +145,12 @@ def _browser(clients):
 
 
 class Ledger:
-    def __init__(self, config) -> None:
+    def __init__(self, config, store: Path | None = None) -> None:
+        self.store = store  # what she opened, kept over a restart of the daemon
+        self.saved = ""
+        self.single = [str(name) for name in config.tidy_single_windows if name]
+        self.single_due = bool(self.single)
+        self.opened: list[str] = []  # window addresses, in the order they opened
         self.mine = config.tidy_assistant_idle_seconds
         self.user = config.tidy_user_idle_seconds
         self.windows: dict[str, Item] = {}
@@ -160,6 +169,98 @@ class Ledger:
     def items(self) -> list[Item]:
         return [*self.windows.values(), *self.sessions.values(), *self.tabs.values()]
 
+    def save(self) -> None:
+        if not self.store:
+            return
+        rows = {
+            kind: {
+                key: {
+                    "reason": item.reason,
+                    "keep": item.keep,
+                    "window": {
+                        k: item.window.get(k) for k in ("address", "pid", "class")
+                    },
+                    "url": item.url,
+                }
+                for key, item in items.items()
+                if item.reason != "user" and item.window and not item.pane
+            }
+            for kind, items in (("windows", self.windows), ("tabs", self.tabs))
+        }
+        text = json.dumps(rows)
+        if text == self.saved:
+            return
+        try:
+            self.store.parent.mkdir(parents=True, exist_ok=True)
+            partial = self.store.with_suffix(".tmp")
+            partial.write_text(text)
+            os.replace(partial, self.store)
+            self.saved = text
+        except OSError:
+            log.debug("could not save what is open", exc_info=True)
+
+    def load(self) -> None:
+        """The windows and tabs she opened before the daemon restarted. A sweep
+        drops those that are gone or whose address is another window now."""
+        try:
+            rows = json.loads(self.store.read_text()) if self.store else {}
+            for kind, items in (("windows", self.windows), ("tabs", self.tabs)):
+                for key, row in rows.get(kind, {}).items():
+                    items[key] = Item(
+                        row["reason"],
+                        keep=row["keep"],
+                        window=row["window"],
+                        url=row["url"],
+                    )
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            log.debug("nothing saved from before", exc_info=True)
+
+    def page(self, item: Item) -> bool:
+        """A web page she opened: a tab of her browser, or a web app's window."""
+        app = item.window.get("class", "").lower()
+        return item.reason != "user" and (
+            item in self.tabs.values() or (app.startswith("chrome-") and "__" in app)
+        )
+
+    def lapsed(self, item: Item) -> bool:
+        """The user looked at it once, but not for as long as a window of their
+        own may stay idle. Looking used to keep it for good, so nothing she
+        opened was ever closed."""
+        return (
+            item.keep
+            and item.reason not in ("user", "open_editor")
+            and time.monotonic() - item.last >= self.user
+        )
+
+    def one_window_each(self) -> None:
+        """tidy_single_windows: only the newest window of each stays."""
+        self.single_due = False
+        clients = _hypr("clients")
+        for name in self.single:
+            same = [c for c in clients if name in c["class"]]
+            same.sort(
+                key=lambda c: (
+                    self.opened.index(c["address"])
+                    if c["address"] in self.opened
+                    else -1,
+                    -c.get("focusHistoryID", 0),
+                )
+            )
+            for window in same[:-1]:
+                addr = window["address"]
+                if not re.fullmatch("0x[0-9a-f]+", addr):
+                    continue
+                item = self.windows.get(addr) or Item("user", window=window)
+                if self.dispatch_close(addr):
+                    item.closed("window", addr, "only one window")
+
+    @staticmethod
+    def dispatch_close(addr: str) -> bool:
+        return _hyprctl_dispatch(
+            f'hl.dsp.window.close({{ window = "address:{addr}" }})',
+            ["closewindow", f"address:{addr}"],
+        ).ok
+
     def expect_focus(self, address: str) -> None:
         self.expected = address, time.monotonic() + 2
 
@@ -174,15 +275,20 @@ class Ledger:
         for item in self.items():
             addr = item.window.get("address")
             if addr and addr in (self.active, address):
-                if item.reason == "user":
+                if item.reason == "user" or item.keep or self.windows.get(addr) is item:
                     item.last = now
-                elif addr == address and self.auto != addr:
+                if item.reason != "user" and addr == address and self.auto != addr:
                     item.keep = True
         self.active = address
 
     def safe(self, item: Item) -> bool:
-        if item.keep or not self.connected or _screen_locked() is not False:
+        lapsed = self.lapsed(item)
+        if (item.keep and not lapsed) or not self.connected:
             return False
+        if (locked := _screen_locked()) is not False:
+            # Nobody is at the desktop: her idle pages can go. Terminals and
+            # editors wait, they may hold work.
+            return locked is True and self.page(item)
         active = _hypr("activewindow")
         if "address" not in active:
             return False
@@ -198,38 +304,143 @@ class Ledger:
                 return False
             if self.auto != active["address"] or operator.user_active() is not False:
                 item.keep = True
-        return self.connected and not item.keep
+            if lapsed:
+                item.last = time.monotonic()
+                return False
+        return self.connected and (lapsed or not item.keep)
 
-    def match(self, before: set, pid: int, item: Item) -> None:
+    def match(self, before: set, pid: int, item: Item, marker: bytes = b"") -> None:
         try:
             for _ in range(30):
-                for window in _hypr("clients"):
-                    if window["address"] not in before and _child_of(
-                        window["pid"], pid
-                    ):
-                        item.window = window
-                        self.windows[window["address"]] = item
+                if not self.connected:
+                    return
+                new = [w for w in _hypr("clients") if w["address"] not in before]
+                matched = False
+                for window in new:
+                    addr, app = window["address"], window["class"].lower()
+                    owned = bool(pid and _child_of(window["pid"], pid))
+                    if marker:
+                        try:
+                            env = Path(f"/proc/{window['pid']}/environ").read_bytes()
+                            owned = marker in env.split(b"\0")
+                        except OSError:
+                            pass
+                    # A launcher can delegate to an existing process. Only accept
+                    # an unambiguous expected app during an unattended launch.
+                    webapp = app.startswith("chrome-") and "__" in app
+                    if not owned:
+                        expected = (
+                            (webapp and (item.reason.endswith(":show") or item.url))
+                            or (
+                                item.reason == "open_files"
+                                and app in {"nautilus", "org.gnome.nautilus"}
+                            )
+                            or (
+                                item.reason == "open_editor"
+                                and app in {"code", "dev.zed.zed", "zed"}
+                            )
+                            or (
+                                item.url
+                                and app in {"chromium", "google-chrome", "firefox"}
+                            )
+                        )
+                        if (
+                            len(new) != 1
+                            or not expected
+                            or time.monotonic() - item.opened_at > 4
+                        ):
+                            continue
+                    if operator.user_active() is not False:
                         return
+                    with self.lock:
+                        if not self.connected:
+                            return
+                        if addr in self.windows:
+                            continue
+                        if matched:
+                            item = Item(item.reason, keep=item.keep, url=item.url)
+                        matched = True
+                        item.window = window
+                        item.last = time.monotonic()
+                        self.windows[addr] = item
+                        if self.active == addr:
+                            self.auto = addr
+                        for old in list(self.windows.values()):
+                            if (
+                                old is item
+                                or old.keep
+                                or old.reason == "user"
+                                or old.pane
+                            ):
+                                continue
+                            if old.window["class"] == window["class"] and (
+                                (item.url and item.url == old.url)
+                                or (webapp and not item.url and not old.url)
+                            ):
+                                old.duplicate = True
+                if matched:
+                    return
                 time.sleep(0.1)
         except Exception:
             log.debug("could not match launched window", exc_info=True)
+
+    def close_window(self, addr: str, item: Item, why: str) -> None:
+        if (
+            self.windows.get(addr) is not item
+            or (item.keep and not self.lapsed(item))
+            or not self.connected
+        ):
+            return
+        if self.dispatch_close(addr):
+            item.closed("window", addr, why)
+            item.keep = True
+            item.last = time.monotonic()  # it may ask first (unsaved work)
 
     def sweep_windows(self, clients: list[dict]) -> None:
         from ..core import agenda
 
         now = time.monotonic()
         current = {c["address"]: c for c in clients}
-        for addr, item in list(self.windows.items()):
-            if addr not in current or not _same(item.window, current[addr]):
+        for addr, recorded in list(self.windows.items()):
+            if addr not in current or not _same(recorded.window, current[addr]):
                 self.windows.pop(addr, None)
         for addr, window in current.items():
-            if window["class"].lower() not in _TERMINALS or not re.fullmatch(
-                "0x[0-9a-f]+", addr
-            ):
+            if not re.fullmatch("0x[0-9a-f]+", addr):
+                continue
+            if window["class"].lower() not in _TERMINALS:
+                item = self.windows.get(addr)
+                if not item or item.pane or item.reason == "user":
+                    continue
+                if item.keep and addr != self.active and not self.lapsed(item):
+                    continue
+                if addr == self.active:
+                    item.last = now
+                    continue
+                if not item.duplicate and now - item.last < self.mine:
+                    continue
+                if any(job.get("window") == addr for job in agenda.list_jobs()):
+                    continue
+                if not any(_same(window, w) for w in _hypr("clients")):
+                    continue
+                if (
+                    self.safe(item)
+                    and addr != self.active
+                    and self.auto != addr
+                    and (
+                        (self.page(item) and _screen_locked() is True)
+                        or operator.user_active() is False
+                    )
+                    and (item.duplicate or now - item.last >= self.mine)
+                ):
+                    self.close_window(
+                        addr, item, "duplicate" if item.duplicate else "idle"
+                    )
                 continue
             item = self.windows.setdefault(addr, Item("user", window=window))
             # A viewer exits with tmux. Never dispatch a second window close.
-            if item.keep or item.pane:
+            if item.pane or (
+                item.keep and addr != self.active and not self.lapsed(item)
+            ):
                 continue
             pid = window["pid"]
             if addr == self.active or not _prompt(pid, terminal=True):
@@ -251,13 +462,7 @@ class Ledger:
                 and _prompt(pid, terminal=True)
                 and now - item.last >= (self.user if user else self.mine)
             ):
-                result = _hyprctl_dispatch(
-                    f'hl.dsp.window.close({{ window = "address:{addr}" }})',
-                    ["closewindow", f"address:{addr}"],
-                )
-                if result.ok:
-                    item.closed("window", addr, "idle prompt")
-                    item.keep = True
+                self.close_window(addr, item, "idle prompt")
 
     def begin_browser(self) -> None:
         try:
@@ -313,7 +518,7 @@ class Ledger:
         pages = control.tabs()
         page = next((p for p in pages if p["id"] == target), None)
         if (
-            item.keep
+            (item.keep and not self.lapsed(item))
             or not self.connected
             or len(pages) < 2
             or not page
@@ -327,8 +532,7 @@ class Ledger:
         control._http(f"/json/close/{target}")
         item.closed("tab", target, why)
         self.tabs.pop(target, None)
-        if getattr(browser_jev._owned_browser, "target", None) == target:
-            browser_jev._owned_browser = None
+        browser_jev.forget_tab(target)
 
     def sweep_tabs(self, clients: list[dict], finished: bool | None = None) -> None:
         from .browser_control import tabs
@@ -358,7 +562,9 @@ class Ledger:
                 if finished and not item.keep:
                     self.close_tab(target, item, "task complete")
                 continue
-            if item.keep:
+            if item.keep and window["address"] == self.active:
+                item.last = time.monotonic()
+            if item.keep and not self.lapsed(item):
                 continue
             user = item.reason == "user"
             if item.url != url or not _same(item.window, window):
@@ -479,9 +685,11 @@ class Ledger:
         from . import browser_jev
         from .runner import default_runner
 
+        if self.single_due and self.connected:
+            self.one_window_each()
         departed, self.departed = self.departed, ""
         if departed and operator.user_active() is not False:
-            for item in [*self.sessions.values(), *self.tabs.values()]:
+            for item in self.items():
                 if item.window.get("address") == departed and item.reason != "user":
                     item.keep = True
         if (
@@ -491,18 +699,26 @@ class Ledger:
         ):
             self.auto = ""
             self.focus(self.active)
-        if not full and not any(
-            i.close_on_exit and not i.keep for i in list(self.sessions.values())
+        duplicates = any(
+            i.duplicate and not i.keep for i in list(self.windows.values())
+        )
+        if (
+            not full
+            and not duplicates
+            and not any(
+                i.close_on_exit and not i.keep for i in list(self.sessions.values())
+            )
         ):
             return
         with self.lock:
             if not self.connected or self.using or default_runner().running():
                 return
+            self.save()
             self.sweep_sessions(full)
-            if full:
+            if full or duplicates:
                 clients = _hypr("clients")
                 self.sweep_windows(clients)
-                if browser_jev._task_lock.acquire(blocking=False):
+                if full and browser_jev._task_lock.acquire(blocking=False):
                     try:
                         self.sweep_tabs(clients)
                     finally:
@@ -531,8 +747,13 @@ class Ledger:
                     )
                     if event == "activewindowv2":
                         self.focus("0x" + value.removeprefix("0x") if value else "")
+                    elif event == "openwindow":
+                        self.opened.append("0x" + value.partition(",")[0])
+                        self.single_due = bool(self.single)
                     elif event == "closewindow":
                         self.windows.pop("0x" + value, None)
+                        if "0x" + value in self.opened:
+                            self.opened.remove("0x" + value)
             except Exception:
                 log.debug("waiting for Hyprland focus events", exc_info=True)
             finally:
@@ -544,6 +765,32 @@ class Ledger:
                         item.keep = True
                     item.last = time.monotonic()
             await asyncio.sleep(5)
+
+
+@contextmanager
+def track_tool(name: str, program: str, payload: str | None, env: dict):
+    current = ledger
+    if current and current.connected and program == "run":
+        try:
+            args = json.loads(payload or "{}")
+            item = Item(
+                f"tool:{name}:{args.get('operation', '')}",
+                url=str(args.get("url") or ""),
+            )
+            before = {w["address"] for w in _hypr("clients")}
+            token = env["OMARCHY_AI_LAUNCH"] = secrets.token_hex()
+            marker = f"OMARCHY_AI_LAUNCH={token}".encode()
+        except Exception:
+            log.debug("could not snapshot tool launch", exc_info=True)
+        else:
+            try:
+                yield
+            finally:
+                threading.Thread(
+                    target=current.match, args=(before, 0, item, marker), daemon=True
+                ).start()
+            return
+    yield
 
 
 @contextmanager
@@ -569,7 +816,8 @@ async def run(config):
             # Suppress legacy immediate blank-tab cleanup even when switched off.
             await asyncio.Event().wait()
             return
-        ledger = current = Ledger(config)
+        ledger = current = Ledger(config, _STORE)
+        current.load()
         listener = asyncio.create_task(current.listen())
         next_full = 0.0
         while True:

@@ -40,22 +40,23 @@ _COLLECT = r"""((kind) => {
     return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
   const label = e => (e.getAttribute('aria-label') || e.innerText || e.value || e.getAttribute('title')
     || e.getAttribute('placeholder') || e.getAttribute('name') || e.getAttribute('alt') || '').trim().replace(/\s+/g, ' ');
-  const sel = kind === 'field'
-    ? 'input:not([type=hidden]):not([type=submit]):not([type=button]):not([type=checkbox]):not([type=radio]), textarea, [contenteditable=true], [contenteditable=""]'
-    : 'a[href], button, [role=button], [role=link], [role=tab], [role=menuitem], [role=option], [role=checkbox], [role=switch], input[type=submit], input[type=button], input[type=checkbox], input[type=radio], summary, label[for], [onclick]';
+  const fields = 'input:not([type=hidden]):not([type=submit]):not([type=button]):not([type=checkbox]):not([type=radio]), textarea, [contenteditable=true], [contenteditable=""]';
+  const sel = kind === 'field' ? fields
+    : fields + ', a[href], button, [role=button], [role=link], [role=tab], [role=menuitem], [role=option], [role=checkbox], [role=switch], input[type=submit], input[type=button], input[type=checkbox], input[type=radio], summary, label[for], [onclick]';
   const out = [];
   document.querySelectorAll('[data-omarchy-el]').forEach(e => e.removeAttribute('data-omarchy-el'));
   for (const e of document.querySelectorAll(sel)) {
     if (!vis(e)) continue;
     let text = label(e);
-    if (kind === 'field') {
+    const field = e.matches(fields);
+    if (field) {
       const lab = e.id && document.querySelector(`label[for="${CSS.escape(e.id)}"]`);
       text = ((lab && lab.innerText.trim()) || e.getAttribute('aria-label') || e.getAttribute('placeholder') || e.getAttribute('name') || text || e.tagName.toLowerCase()).replace(/\s+/g, ' ');
     }
     if (!text) continue;
     const id = 'e' + out.length;
     e.setAttribute('data-omarchy-el', id);
-    out.push({id, text: text.slice(0, 90), disabled: !!(e.disabled || e.getAttribute('aria-disabled') === 'true')});
+    out.push({id, text: text.slice(0, 90), disabled: !!(e.disabled || e.getAttribute('aria-disabled') === 'true'), field});
     if (out.length >= %d) break;
   }
   return out;
@@ -241,7 +242,67 @@ _MAIN_TEXT = "((document.querySelector('main') || document.body || {}).innerText
 _BUSY = r"""(() => [...document.querySelectorAll('button,[role=button]')].some(b => {
   const r = b.getBoundingClientRect(); const t = (b.getAttribute('aria-label') || b.innerText || '').trim();
   return r.width > 0 && r.height > 0 && /^(stop|cancel generating|stop generating|stop streaming)/i.test(t); }))()"""
-_FOCUSED_TEXT = "(() => { const e = document.activeElement; return e ? String(e.value ?? e.innerText ?? '') : ''; })()"
+# Only what can be typed into: with nothing focused activeElement is the whole
+# page, and one that greets the user by the email just sent read as "not sent".
+_FOCUSED_TEXT = ("(() => { const e = document.activeElement; return e && (e.isContentEditable || 'value' in e) "
+                 "? String(e.value ?? e.innerText ?? '') : ''; })()")
+
+
+# Replace a one-line field on retry to avoid duplicating the value.
+# A message box (textarea, contenteditable) keeps
+# what is there, and so does text that starts with a space. hasFocus is false
+# while the address bar has the keyboard.
+_SELECT_VALUE = r"""((keyboard) => { const e = document.activeElement;
+  if ((keyboard && !document.hasFocus()) || !e || e.tagName !== 'INPUT' || !e.value || e.readOnly
+      || /^(checkbox|radio|button|submit|file|range|color|hidden)$/.test(e.type)) return false;
+  e.select(); return true; })"""
+
+# Why the focused field was refused, in the page's own words, and what it holds.
+_REFUSED = r"""(() => { const e = document.activeElement; if (!e || !e.getAttribute) return null;
+  const bad = e.getAttribute('aria-invalid') === 'true' || (e.willValidate && !e.validity.valid);
+  if (!bad) return null;
+  const shown = n => n && n.getClientRects().length ? (n.innerText || '').trim() : '';
+  const ids = ((e.getAttribute('aria-errormessage') || '') + ' ' + (e.getAttribute('aria-describedby') || '')).split(/\s+/);
+  const said = [...ids.filter(Boolean).map(i => shown(document.getElementById(i))),
+    ...[...document.querySelectorAll('[role=alert], [aria-live=assertive]')].map(shown), e.validationMessage || '']
+    .filter(Boolean);
+  return {said: [...new Set(said)].join(' ').replace(/\s+/g, ' ').slice(0, 200),
+          holds: e.type === 'password' ? '' : String(e.value || '').slice(0, 200)}; })()"""
+
+
+def replace_value(tab: dict, text: str, keyboard: bool = False) -> None:
+    """Select what the focused one-line field holds, so `text` takes its place."""
+    if not text[:1].isspace():
+        _eval(tab, f"{_SELECT_VALUE}({json.dumps(keyboard)})")
+
+
+def _refused(tab: dict) -> str:
+    """The page marks the focused field as wrong; empty when it does not."""
+    state = _eval(tab, _REFUSED)
+    if not isinstance(state, dict):
+        return ""
+    return ("the page refused what is in the field"
+            + (f": {state['said']!r}" if state.get("said") else "")
+            + (f". It holds {state['holds']!r}" if state.get("holds") else "")
+            + ". It is not busy, waiting does not help: type the right value (typing replaces what the field "
+              "holds), then press Enter once.")
+
+
+def before_typing(text: str) -> str:
+    """Text is about to go to the assistant's browser by the desktop keyboard
+    (actions/desktop.py type_text). Returns why not, or empty when ready."""
+    from .browser_jev import task_running
+
+    if task_running():
+        return ("NOT typed: a browser task is still working in this window. Wait for its result, then finish what "
+                "it left undone.")
+    try:
+        tab = _current(tabs())
+        if tab is not None:
+            replace_value(tab, text, keyboard=True)
+    except Exception:  # noqa: BLE001 -- no page to look at: the text goes as before
+        log.debug("could not look at the focused field", exc_info=True)
+    return ""
 
 
 def _norm(text: str) -> str:
@@ -411,8 +472,10 @@ def _element(tab, words, kind, jev):
     if kind == "field":
         tried = {label for (page, label), n in _FAILED_FIELDS.items() if page == _page_of(tab) and n >= 2}
         found = [e for e in found if e["text"] not in tried] or found
-    options = {e["id"]: e["text"] + (" (disabled)" if e["disabled"] else "") for e in found}
-    key, how = _pick(words, options, "field" if kind == "field" else "button or link", jev)
+    # Include text fields as click targets to avoid picking a similarly named link.
+    options = {e["id"]: e["text"] + (" (text field)" if kind != "field" and e.get("field") else "")
+               + (" (disabled)" if e["disabled"] else "") for e in found}
+    key, how = _pick(words, options, "field" if kind == "field" else "button, link or text field", jev)
     return key, how, found
 
 
@@ -446,6 +509,9 @@ def click(tab, args, jev) -> ActionResult:
     text_before = _eval(tab, _MAIN_TEXT) or ""
     if not _click_at(tab, key):
         return ActionResult(False, f"{chosen['text']!r} disappeared before it could be clicked")
+    if chosen.get("field"):
+        return ActionResult(True, f"clicked into the text field {chosen['text']!r} ({how}); nothing is typed yet: "
+                                  f"action type with target and text fills it. {_state(tab)}")
     # Single-page sites (GitHub) fetch for a moment before the URL changes:
     # wait for a change, up to 3s, before reporting where we are.
     after = before
@@ -482,6 +548,7 @@ def type_text(tab, args, jev) -> ActionResult:
     else:
         label, how = "the focused field", "focus"
     before = _eval(tab, _MAIN_TEXT) or "" if args.get("submit") else ""
+    replace_value(tab, text)
     calls = [("Input.insertText", {"text": text})]
     if args.get("submit"):
         calls += [("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Enter", "code": "Enter",
@@ -499,6 +566,8 @@ def type_text(tab, args, jev) -> ActionResult:
             break
         time.sleep(0.4)
     else:
+        if refused := _refused(tab):
+            return ActionResult(False, f"typed into {label!r} and pressed Enter; {refused}")
         failed = (_page_of(tab), label)
         if not _eval(tab, _BUSY):  # a busy page is no evidence against the box
             _FAILED_FIELDS[failed] = _FAILED_FIELDS.get(failed, 0) + 1
@@ -537,6 +606,8 @@ def after_enter(tab: dict, pending: str, before: str) -> ActionResult:
     while it was still answering, two messages went as one, unchecked."""
     time.sleep(0.8)
     if pending in _norm(_eval(tab, _FOCUSED_TEXT) or ""):
+        if refused := _refused(tab):
+            return ActionResult(False, f"Enter was pressed; {refused}")
         return ActionResult(False, "Enter was pressed, but the text is still in the box: NOT sent. The page may be "
                                    "busy (still answering): wait (browser_control wait), then press Enter again; "
                                    "do not type the text again.")
@@ -568,6 +639,8 @@ def key(tab, args, jev) -> ActionResult:
                                                           "windowsVirtualKeyCode": vk})]))
     time.sleep(0.8)
     if pending and pending in _norm(_eval(tab, _FOCUSED_TEXT) or ""):
+        if refused := _refused(tab):
+            return ActionResult(False, f"pressed Enter; {refused}")
         return ActionResult(False, "pressed Enter, but the text is still in the box: NOT sent (the page may be "
                                    "busy: browser_control wait, then try again; or it is not the box that sends).")
     after, settled = _settle(tab, timeout=60 if pending else 10)
@@ -597,6 +670,8 @@ def browser_control(args: dict, jev=None) -> ActionResult:
     action = str(args.get("action") or "").strip()
     if action not in ACTIONS and action.startswith("scroll"):
         action = "scroll"  # 2026-10-29 21:24: "scroll_document" was refused and she searched again
+    if action == "click" and args.get("target") and str(args.get("text") or args["target"]) != str(args["target"]):
+        action = "type"  # "click the email field and type x@y": the click alone would drop the text
     if action not in ACTIONS:
         return ActionResult(False, f"action must be one of {', '.join(ACTIONS)}")
     try:

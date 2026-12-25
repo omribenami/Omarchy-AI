@@ -74,6 +74,9 @@ OUTPUT_CHARS = 4000
 # reach. Its output is kept this long, then fetched again in the background.
 CONTEXT_REFRESH_SECONDS = 600
 CONTEXT_MAX_CHARS = 3400
+# Whose request a tool runs for (their key in core/identities.py), "" when not
+# recognized: a tool may keep an action to some people.
+SPEAKER_ENV = "OMARCHY_AI_SPEAKER"
 # What a tool.json "sandbox" field may add to the default tool sandbox.
 SANDBOX_NEEDS = frozenset({"assistant_keys", "desktop"})
 
@@ -146,12 +149,15 @@ def _spec(folder: Path) -> dict:
 def _sandboxed(folder: Path, program: str, *, input_text: str | None, timeout: float) -> subprocess.CompletedProcess:
     """Run the tool's `run` or `test` under its sandbox (runtime/sandbox.py
     for_tool; tool.json "sandbox" widens or turns it off)."""
+    from . import tidy
     from ..runtime import sandbox
     from ..runtime.permissions import scrubbed_env
-    from ..core import logs
-    env = {**scrubbed_env(), **logs.env()}  # the call's IDs (core/logs.py), inside the sandbox too
+    from ..core import identities, logs
+    env = {**scrubbed_env(), **logs.env(),  # the call's IDs (core/logs.py), inside the sandbox too
+           SPEAKER_ENV: identities.current().person or ""}
     policy = sandbox.for_tool(folder, _spec(folder))
-    with sandbox.wrapped([str(folder / program)], policy, env=env, cwd=folder) as argv:
+    with (sandbox.wrapped([str(folder / program)], policy, env=env, cwd=folder) as argv,
+          tidy.track_tool(folder.name, program, input_text, env)):
         return subprocess.run(argv, cwd=folder, input=input_text, capture_output=True, text=True, timeout=timeout,
                               env=env)
 

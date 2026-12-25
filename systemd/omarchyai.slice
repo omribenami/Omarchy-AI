@@ -1,0 +1,9 @@
+# Give voice processing its own CPU share outside app.slice so it can
+# compete with the compositor. MemoryLow also needs a parent allocation.
+# No dash in the name: systemd would nest it in an "omarchy.slice".
+[Unit]
+Description=Omarchy AI voice
+
+[Slice]
+CPUWeight=2000
+MemoryLow=1G

@@ -38,6 +38,7 @@ class TypeTextTests(unittest.TestCase):
             return ActionResult(True, "")
         with patch.object(actions.shutil, "which", return_value="/usr/bin/x"), \
                 patch.object(actions.desktop, "_screen_locked", return_value=False), \
+                patch.object(actions.desktop, "_in_her_browser", return_value=False), \
                 patch.object(actions.desktop, "_run", side_effect=fake_run), \
                 patch.object(actions.subprocess, "run") as copy:
             copy.return_value.returncode = 0

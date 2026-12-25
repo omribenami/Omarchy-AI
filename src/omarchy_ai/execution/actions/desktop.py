@@ -74,7 +74,7 @@ def screenshot(args: dict) -> ActionResult:
     from ...config import load_config
     from ..vision import _capture, look
 
-    path = _capture()
+    path = _capture(keep=True)
     if path is None:
         return ActionResult(
             False, "Screenshot capture failed; no saved image verified."
@@ -406,6 +406,11 @@ def type_text(args: dict) -> ActionResult:
     text = text.rstrip("\r\n")
     if not text:
         return ActionResult(False, "no text given")
+    if _in_her_browser():
+        from ..browser_control import before_typing
+
+        if why_not := before_typing(text):
+            return ActionResult(False, why_not, harness=True)
     if "\n" in text:
         return _paste_text(text)
     return _run(["wtype", "--", text])
@@ -497,6 +502,20 @@ def press_key(args: dict) -> ActionResult:
     argv += ["-k", key]
     for m in reversed(normalized):
         argv += ["-m", m]
+    if (
+        str(key).lower() in ("return", "enter", "kp_enter")
+        and not normalized
+        and _in_her_browser()
+    ):
+        from ..browser_jev import task_running
+
+        if task_running():
+            return ActionResult(
+                False,
+                "Enter NOT pressed: a browser task is still working in this window. "
+                "Wait for its result.",
+                harness=True,
+            )
     probe = _browser_enter_probe(key, normalized)
     result = _run(argv)
     if probe is None or not result.ok:
@@ -511,6 +530,15 @@ def _browser_enter_probe(key: str, modifiers: list) -> tuple | None:
     (browser_control.after_enter), or None for any other key or window."""
     if modifiers or str(key).lower() not in ("return", "enter", "kp_enter"):
         return None
+    if not _in_her_browser():
+        return None
+    from ..browser_control import enter_probe
+
+    return enter_probe()
+
+
+def _in_her_browser() -> bool:
+    """The focused window is the assistant's own browser."""
     try:
         from ..browser_jev import _dedicated_window
 
@@ -526,13 +554,9 @@ def _browser_enter_probe(key: str, modifiers: list) -> tuple | None:
             )
         )
         window = _dedicated_window(clients)
-    except Exception:  # noqa: BLE001 -- unknown: the key goes as before
-        return None
-    if not window or window.get("address") != active.get("address"):
-        return None
-    from ..browser_control import enter_probe
-
-    return enter_probe()
+    except Exception:  # noqa: BLE001 -- unknown: the keys go as before
+        return False
+    return bool(window) and window.get("address") == active.get("address")
 
 
 def submit_sudo_password(_args: dict) -> ActionResult:

@@ -32,6 +32,9 @@ _task_lock = threading.Lock()
 # daemon's handover loop shows it once the user stops touching the screen.
 _background_task = False
 _cancel_generation = 0
+# The daemon runs tasks in a program of their own (browser_process.Host); None: here.
+host = None
+on_background = None  # in that program: tells the daemon that a task runs unseen
 _MAX_ACTIONS = 50
 _MAX_SECONDS = 90
 _TARGET_FILE = Path.home() / ".cache" / "omarchy-ai" / "jev-browser-target"
@@ -63,6 +66,8 @@ def cancel_browser_tasks() -> None:
     """Invalidate delegated work, including threads waiting for a model."""
     global _cancel_generation
     _cancel_generation += 1
+    if host is not None:
+        host.tell({"type": "cancel"})
     from .desktop_jev import cancel_desktop_tasks
     cancel_desktop_tasks()
 
@@ -333,16 +338,30 @@ def _focus_dedicated_window() -> None:
         log.debug("could not focus dedicated browser window", exc_info=True)
 
 
+def forget_tab(target: str) -> None:
+    """This tab was closed: the next task must not reuse it."""
+    global _owned_browser
+    if getattr(_owned_browser, "target", None) == target:
+        _owned_browser = None
+    if host is not None:
+        host.tell({"type": "forget", "target": target})
+
+
 def show_running_task() -> None:
     """Bring the browser AND the task's own tab to the user. Moving only the
     window left Chromium showing whichever tab was in front ("it happened on
     a different tab", 2026-09-23)."""
     _focus_dedicated_window()
-    browser = _owned_browser
-    if browser is not None and getattr(browser, "target", None):
+    target = getattr(_owned_browser, "target", None)
+    if host is not None:  # the helper has the tab; it notes which one
+        try:
+            target = _TARGET_FILE.read_text().strip()
+        except OSError:
+            target = None
+    if target:
         try:
             from browser_harness.helpers import cdp
-            cdp("Target.activateTarget", targetId=browser.target)
+            cdp("Target.activateTarget", targetId=target)
         except Exception:
             log.debug("could not activate the task tab", exc_info=True)
 
@@ -969,8 +988,38 @@ def _steps_from(args) -> list[str] | None:
     return steps if len(steps) > 1 or (steps and _quoted_value(steps[0])) else None
 
 
-def run_browser_task(args: dict, config) -> ActionResult:
-    generation = _cancel_generation
+def _run_in_helper(args: dict, generation: int) -> ActionResult | None:
+    """The task in its own program; None when that cannot take it."""
+    global _background_task
+    from .browser_process import Unavailable
+
+    def background() -> None:
+        global _background_task
+        _background_task = True
+
+    if not _task_lock.acquire(blocking=False):
+        return ActionResult(False, _BUSY, harness=True)
+    try:
+        return host.run(args, lambda: generation != _cancel_generation, background)
+    except Unavailable as error:
+        log.warning("browser helper unavailable, running the task here: %s", error)
+        return None
+    finally:
+        _background_task = False
+        _task_lock.release()
+
+
+def task_running() -> bool:
+    """A browser task is working in the assistant's browser right now."""
+    return _task_lock.locked()
+
+
+_BUSY = "another browser task is already running; wait for its result instead of opening another"
+
+
+def run_browser_task(args: dict, config, generation: int | None = None) -> ActionResult:
+    if generation is None:
+        generation = _cancel_generation
     started = time.monotonic()
     url = str(args.get("url") or "").strip()
     goal = str(args.get("goal") or "").strip()
@@ -983,6 +1032,10 @@ def run_browser_task(args: dict, config) -> ActionResult:
     progress.upload_wanted = [Path(p).name for p in uploads]
 
     _ensure_dedicated_browser(restart_stale=not args.get("resume"))
+    if host is not None:
+        result = _run_in_helper(args, generation)
+        if result is not None:
+            return result
     from jev_ultrafast import Agent
     from jev_ultrafast import agent as agent_module
     from jev_ultrafast import model as policy
@@ -1094,8 +1147,7 @@ def run_browser_task(args: dict, config) -> ActionResult:
         agent_module.choose, agent_module.field_text = old_choose, old_agent_field
         Agent.command.__globals__["choose"] = old_command_choose
         Agent.command.__globals__["field_text"] = old_command_field
-        return ActionResult(False, "another browser task is already running; wait for its result instead of opening another",
-                            harness=True)
+        return ActionResult(False, _BUSY, harness=True)
     success = False
     try:
         if tidy.ledger:
@@ -1174,7 +1226,29 @@ def _stopped(executed: int, error: BaseException) -> ActionResult:
 
 def _where(state) -> str:
     page = (state or {}).get("page") or {}
-    return f"{page.get('url', 'unknown')} ({str(page.get('title') or '').strip()[:80]!r})"
+    url = str(page.get("url", "unknown"))
+    if len(url) > 160:  # tracking parameters: a search page's are 600 characters
+        url = url[:160].rpartition("&")[0] or url[:160]
+    return f"{url} ({str(page.get('title') or '').strip()[:80]!r})"
+
+
+_PAGE_TEXT = (
+    "(document.querySelector('main, [role=main], article, #rcnt') || document.body)"
+    ".innerText.replace(/\\s*\\n\\s*/g, '\\n').slice(0, 2500)"
+)
+
+
+def _page_text(target: str | None) -> str:
+    """Include the finished page's visible answer alongside its address."""
+    from . import browser_control as control
+
+    try:
+        page = next((p for p in control.tabs() if p["id"] == target), None)
+        text = str(control._eval(page, _PAGE_TEXT) or "").strip() if page else ""
+    except Exception:
+        log.debug("could not read the finished page", exc_info=True)
+        return ""
+    return f"\nThe page says (answer the user from this):\n{text}" if text else ""
 
 
 def _run_agent(Agent, url, args, progress, generation, started, config, uploads=None):
@@ -1218,6 +1292,8 @@ def _run_agent(Agent, url, args, progress, generation, started, config, uploads=
             # (misc:focus_on_activate would pull the user over to it).
             global _background_task
             _background_task = True
+            if on_background is not None:
+                on_background()
             log.info("browser task running in the background while the user works")
         agent.state["page"] = _settle(agent.browser)
         attach_files()
@@ -1325,7 +1401,7 @@ def _run_agent(Agent, url, args, progress, generation, started, config, uploads=
             )
             return ActionResult(True, f"Browser task completed and verified by an independent Jev check "
                                       f"after {len(history)} action(s). "
-                                      f"Now at {_where(final)}."), len(history), None
+                                      f"Now at {_where(final)}.{_page_text(getattr(agent.browser, 'target', None))}"), len(history), None
         last_actions = ", ".join(str(item.get("action", "?"))[:60] for item in history[-3:])
         reason = ("Jev chose DONE but the independent completion check disagreed"
                   if status == "done" or progress.rejections else "blocked")

@@ -46,6 +46,14 @@ Environment=OMARCHY_PATH=@OMARCHY_PATH@
 #   Measured: typical peak 0.4 GB, 90th percentile 1.1 GB, highest 6.9 GB
 #   across 349 runs (systemd's "memory peak", page cache included).
 MemoryMax=10G
+# - MemoryLow, MemorySwapMax, CPUWeight: phone calls pace 20 ms audio frames
+#   on the event loop (phone/gemini.py), so a stall is heard at once.
+#   Keep the daemon out of swap and give it CPU time under desktop load.
+#   See omarchyai.slice for the parent resource allocation.
+Slice=omarchyai.slice
+MemoryLow=1G
+MemorySwapMax=0
+CPUWeight=1000
 #
 # Not used, because sudo must keep working: the daemon runs `sudo -S` itself
 # for privileged file edits (execution/files.py); task commands run as its

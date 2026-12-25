@@ -357,6 +357,9 @@ class Config:
     tidy_enabled: bool = True
     tidy_assistant_idle_seconds: int = 600
     tidy_user_idle_seconds: int = 7200
+    # Web apps (part of the window class, e.g. their host) that may have only
+    # one window: opening another closes the older ones, whoever opened them.
+    tidy_single_windows: list[str] = field(default_factory=list)
 
     log_level: str = "INFO"
 

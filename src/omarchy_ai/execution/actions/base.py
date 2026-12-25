@@ -66,11 +66,13 @@ def _run_detached(argv: list[str], *, reason: str = "") -> ActionResult:
     from .. import tidy
 
     current = tidy.ledger
-    if current and reason:
+    if current and current.connected and reason:
         try:
             before = {c["address"] for c in tidy._hypr("clients")}
         except Exception:
             current = None
+    else:
+        current = None
     try:
         process = subprocess.Popen(
             argv,
@@ -82,11 +84,11 @@ def _run_detached(argv: list[str], *, reason: str = "") -> ActionResult:
         )
     except FileNotFoundError:
         return ActionResult(False, f"{argv[0]} is not installed")
-    if current and reason:
+    if current:
         import threading
 
-        # Direct open_* tools hand the window to the user.
-        item = tidy.Item(reason, keep=True)
+        url = next((arg for arg in argv if arg.startswith(("https://", "http://"))), "")
+        item = tidy.Item(reason, keep=reason == "open_terminal", url=url)
         threading.Thread(target=current.match, args=(before, process.pid, item), daemon=True).start()
     return ActionResult(True, "")
 

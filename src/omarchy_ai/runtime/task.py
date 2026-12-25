@@ -14,7 +14,7 @@ certification -- behind code-owned evidence gates -- can mark a task done.
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 import fcntl
 import json
 import os
@@ -235,6 +235,12 @@ def owned_elsewhere(task: Task) -> bool:
     return owner_alive(task.owner) and task.owner.get("pid") != os.getpid()
 
 
+# Finished tasks as last read, by file: (its stamp, the task). Shared by every
+# store of this process (TaskStore._listed).
+_finished: dict[str, tuple] = {}
+_FINISHED_KEPT = 60
+
+
 class TaskStore:
     """One JSON file per task; atomic, fsynced replace on every save
     (core/statefile.py's atomic_write_text).
@@ -305,7 +311,30 @@ class TaskStore:
         if not self.dir.is_dir():
             return []
         files = sorted(self.dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:limit]
-        return [t for t in (self.load(f.stem) for f in files) if t]
+        return [t for t in (self._listed(f) for f in files) if t]
+
+    def _listed(self, path: Path) -> Task | None:
+        """The task for a list. A finished one is read again only when its
+        file changes: 2026-12-24 50 files of up to a megabyte were parsed
+        every few seconds, and a live call waited up to 0.9 s for it."""
+        try:
+            stat = path.stat()
+        except OSError:
+            return None
+        stamp, key = (stat.st_mtime_ns, stat.st_size, stat.st_ino), str(path)
+        known = _finished.get(key)
+        if known is None or known[0] != stamp:
+            task = self.load(path.stem)
+            if task is None or task.status not in TERMINAL:
+                _finished.pop(key, None)
+                return task
+            known = (stamp, task)
+            _finished.pop(key, None)
+            _finished[key] = known
+            for old in list(_finished)[:-_FINISHED_KEPT]:
+                _finished.pop(old, None)
+        # Its own lists, so what a caller adds stays with that caller.
+        return replace(known[1], **{k: v.copy() for k, v in vars(known[1]).items() if isinstance(v, (list, dict))})
 
     def latest(self, statuses: set[str] | None = None) -> Task | None:
         for task in self.list(50):

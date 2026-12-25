@@ -41,7 +41,7 @@ import openwakeword  # noqa: E402 -- after the stand-in above
 from openwakeword.model import Model  # noqa: E402
 
 from ..config import Config  # noqa: E402
-from . import audio  # noqa: E402
+from . import audio, wake_process  # noqa: E402
 
 log = logging.getLogger("omarchy_ai.voice.wake")
 
@@ -64,12 +64,13 @@ class WakeWordDetector:
     def __init__(self, config: Config):
         self.config = config
         model_paths = _resolve_model_paths(config)
-        self._model = Model(wakeword_model_paths=model_paths)
+        load = wake_process.RemoteModel if wake_process.enabled else Model
+        self._model = load(wakeword_model_paths=model_paths)
         # Each microphone needs its own feature history. Interleaving frames
         # or replacing desktop audio with a silent TV stream breaks detection.
-        self._tv_model = Model(wakeword_model_paths=model_paths)
+        self._tv_model = load(wakeword_model_paths=model_paths)
         self._diagnostics = os.environ.get("OMARCHY_AI_WAKE_DIAGNOSTICS") == "1"
-        self._tv_probe = Model(wakeword_model_paths=model_paths) if self._diagnostics else None
+        self._tv_probe = load(wakeword_model_paths=model_paths) if self._diagnostics else None
         self.last_source = "desktop"
         # Multiple models score every frame in parallel — anyone whose
         # trained wake word is loaded can wake it, not just a single fixed

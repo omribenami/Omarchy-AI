@@ -73,6 +73,7 @@ sed \
   -e "s|@PATH@|$PATH|g" \
   -e "s|@OMARCHY_PATH@|${OMARCHY_PATH:-/usr/share/omarchy}|g" \
   systemd/omarchy-ai.service >"$SYSTEMD_USER_DIR/omarchy-ai.service"
+install -Dm644 systemd/omarchyai.slice "$SYSTEMD_USER_DIR/omarchyai.slice"
 
 systemctl --user daemon-reload
 

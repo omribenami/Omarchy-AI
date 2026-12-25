@@ -76,6 +76,119 @@ class TidyTests(unittest.TestCase):
     def advance(self, seconds):
         self.clock.monotonic.return_value += seconds
 
+    def test_sandbox_launch_marker_identifies_multiple_owned_windows(self):
+        from contextlib import nullcontext
+        from omarchy_ai.execution import user_tools
+        from omarchy_ai.runtime import sandbox
+
+        env = {}
+        thread = self.fake(tidy.threading, "Thread")
+        self.fake(sandbox, "for_tool", return_value=None)
+        self.fake(sandbox, "wrapped", return_value=nullcontext(["fake"]))
+
+        def launch(*args, **kwargs):
+            env.update(kwargs["env"])
+            self.clients.extend(
+                [window("0xd", 41, "editor"), window("0xe", 42, "files")]
+            )
+
+        self.fake(user_tools.subprocess, "run", side_effect=launch)
+        self.fake(user_tools, "_spec", return_value={})
+        user_tools._sandboxed(tidy.Path("fake"), "run", input_text="{}", timeout=1)
+        marker = ("OMARCHY_AI_LAUNCH=" + env["OMARCHY_AI_LAUNCH"]).encode()
+        kwargs = thread.call_args.kwargs
+        with patch.object(tidy.Path, "read_bytes", return_value=marker):
+            kwargs["target"](*kwargs["args"])
+        self.assertEqual(set(self.book.windows), {"0xd", "0xe"})
+        self.assertIsNot(self.book.windows["0xd"], self.book.windows["0xe"])
+
+    def show_app(self, addr):
+        app = window(addr, 12, "chrome-forge.example__-Default")
+        thread = self.fake(tidy.threading, "Thread")
+        with tidy.track_tool("forge", "run", '{"operation":"show"}', {}):
+            self.clients.append(app)
+        thread.return_value.start.assert_called_once()
+        kwargs = thread.call_args.kwargs
+        with patch.object(tidy.Path, "read_bytes", side_effect=PermissionError):
+            kwargs["target"](*kwargs["args"])
+        return app
+
+    def test_shared_browser_launch_closes_only_older_owned_duplicate(self):
+        self.clients.append(window("0xd", 12, "chrome-forge.example__-Default"))
+        self.show_app("0xe")
+        self.show_app("0xf")
+        with self.assertLogs(tidy.log, "INFO") as logs:
+            self.book.sweep(False)
+        self.assertIn("reason=duplicate owner=assistant", logs.output[0])
+        self.close.assert_called_once()
+        self.assertEqual(self.close.call_args.args[1], ["closewindow", "address:0xe"])
+        self.advance(599)
+        self.book.sweep_windows(self.clients)
+        self.assertEqual(self.close.call_count, 1)
+        self.advance(1)
+        self.book.sweep_windows(self.clients)
+        self.assertEqual(self.close.call_args.args[1], ["closewindow", "address:0xf"])
+        self.assertEqual(self.close.call_count, 2)
+
+    def test_user_focus_protects_even_a_duplicate(self):
+        self.show_app("0xd")
+        self.book.focus("0xd")
+        self.book.focus("0xc")
+        self.show_app("0xe")
+        self.advance(600)
+        self.desktop["activewindow"] = self.clients[-1]
+        self.book.sweep_windows(self.clients)
+        self.assertTrue(self.book.windows["0xd"].keep)
+        self.close.assert_not_called()
+
+    def test_auto_reveal_idle_starts_on_departure(self):
+        self.book.focus("0xd")
+        self.show_app("0xd")
+        self.advance(900)
+        self.book.sweep_windows(self.clients)
+        self.book.focus("0xc")
+        self.advance(599)
+        self.book.sweep_windows(self.clients)
+        self.close.assert_not_called()
+        self.advance(1)
+        self.book.sweep_windows(self.clients)
+        self.close.assert_called_once()
+
+    def test_activity_during_reveal_protects_departed_window(self):
+        self.book.focus("0xd")
+        self.show_app("0xd")
+        self.book.focus("0xc")
+        self.operator.return_value = True
+        self.book.sweep(False)
+        self.assertTrue(self.book.windows["0xd"].keep)
+
+    def test_unrelated_or_ambiguous_launch_is_not_claimed(self):
+        before = {"0xa", "0xb"}
+        self.book.match(before, 0, tidy.Item("tool:forge:show"))
+        self.clients.append(window("0xd", 12, "chrome-example__-Default"))
+        self.book.match(before, 0, tidy.Item("tool:forge:show"))
+        self.operator.return_value = None
+        self.book.match(before | {"0xc"}, 0, tidy.Item("tool:forge:show"))
+        self.assertFalse(self.book.windows)
+
+    def test_owned_editor_rechecks_lock_agenda_and_identity(self):
+        with patch.object(tidy, "_child_of", return_value=True):
+            self.book.match({"0xa", "0xb"}, 13, tidy.Item("open_editor"))
+        self.advance(600)
+        self.locked.return_value = True
+        self.book.sweep_windows(self.clients)
+        self.locked.return_value = False
+        self.jobs.return_value = [{"window": "0xc"}]
+        self.desktop["activewindow"] = self.browser
+        self.book.sweep_windows(self.clients)
+        self.jobs.return_value = []
+        self.desktop["clients"] = [window("0xc", 99, "editor")]
+        self.book.sweep_windows(self.clients)
+        self.close.assert_not_called()
+        self.desktop["clients"] = self.clients
+        self.book.sweep_windows(self.clients)
+        self.close.assert_called_once()
+
     def test_launch_only_claims_new_descendant_and_direct_open_is_kept(self):
         item = tidy.Item("open_terminal", keep=True)
         with patch.object(tidy, "_child_of", side_effect=lambda pid, parent: pid == 11):
@@ -83,7 +196,7 @@ class TidyTests(unittest.TestCase):
             self.book.match({"0xc"}, 10, item)
         self.assertEqual(self.book.windows, {"0xa": item})
         self.assertEqual(item.window, self.term)
-        self.advance(9000)
+        self.advance(7199)
         self.book.sweep_windows(self.clients)
         self.close.assert_not_called()
 
@@ -147,7 +260,7 @@ class TidyTests(unittest.TestCase):
             self.assertTrue(tidy.keep_page(args))
         self.book.tab("page")
         self.book.finish_browser({"goal": "open YouTube"}, True)
-        self.advance(9000)
+        self.advance(7199)
         self.book.sweep_tabs(self.clients)
         self.http.assert_not_called()
 
@@ -165,14 +278,60 @@ class TidyTests(unittest.TestCase):
         self.book.sweep(True)
         self.http.assert_called_with("/json/close/page")
 
-    def test_browser_focus_then_departure_is_permanent(self):
+    def test_browser_focus_then_departure_keeps_it_for_the_users_idle_time(self):
         self.book.tab("page").window = self.browser
         self.book.focus("0xb")
         self.book.focus("0xc")
         self.book.finish_browser({"goal": "find a price"}, True)
-        self.advance(9000)
+        self.advance(7199)
         self.book.sweep_tabs(self.clients)
         self.http.assert_not_called()
+        self.advance(1)
+        self.book.sweep_tabs(self.clients)
+        self.http.assert_called_with("/json/close/page")
+
+    def test_a_visited_web_app_closes_later_even_while_locked(self):
+        self.show_app("0xe")
+        self.book.focus("0xe")
+        self.book.focus("0xc")
+        self.locked.return_value = True
+        self.advance(7199)
+        self.book.sweep_windows(self.clients)
+        self.close.assert_not_called()
+        self.advance(1)
+        self.book.sweep_windows(self.clients)
+        self.assertEqual(self.close.call_args.args[1], ["closewindow", "address:0xe"])
+        self.book.sweep_windows(self.clients)  # still open: it asked something
+        self.close.assert_called_once()
+
+    def test_what_she_opened_is_known_after_a_restart(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as folder:
+            store = tidy.Path(folder) / "open.json"
+            self.book.store = store
+            self.show_app("0xe")
+            self.book.save()
+            again = tidy.Ledger(Config(), store)
+            again.load()
+        again.connected = True
+        self.advance(600)
+        self.clients[0] = window("0xa", 77)
+        again.sweep_windows(self.clients)
+        self.assertEqual(self.close.call_args.args[1], ["closewindow", "address:0xe"])
+
+    def test_only_the_newest_window_of_a_single_window_app_stays(self):
+        book = tidy.Ledger(Config(tidy_single_windows=["forge.example"]))
+        book.connected = True
+        app = "chrome-forge.example__-Default"
+        for number, addr in enumerate(("0xd1", "0xd2", "0xd3")):
+            self.clients.append(window(addr, 12, app) | {"focusHistoryID": number})
+        book.opened = ["0xd2"]  # the others were open before the daemon started
+        with patch("omarchy_ai.execution.runner.default_runner"):
+            book.sweep(False)
+        closed = [c.args[1][1] for c in self.close.call_args_list]
+        self.assertEqual(sorted(closed), ["address:0xd1", "address:0xd3"])
+        self.assertFalse(book.single_due)
 
     def test_typing_during_auto_reveal_protects_the_tab(self):
         self.book.tab("page").window = self.browser
