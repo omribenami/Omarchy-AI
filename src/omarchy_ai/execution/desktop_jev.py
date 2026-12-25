@@ -14,7 +14,7 @@ import re
 import threading
 import time
 
-from . import app_control
+from . import app_control, screen_jev
 from .actions import ActionResult, _run, run_action
 from .os_knowledge import search
 
@@ -390,8 +390,11 @@ def _note(status, reason, verified_steps, trace):
 
 
 class DesktopLoop:
-    def __init__(self, evaluate, observe_state=observe, execute=execute, max_steps=8, timeout=25):
+    def __init__(self, evaluate, observe_state=observe, execute=execute, max_steps=8, timeout=25,
+                 screen=None, already_done=()):
         self.evaluate, self.observe, self.execute = evaluate, observe_state, execute
+        # What takes over when no native control fits: screen(goal, done, stopped).
+        self.screen, self.already_done = screen, list(already_done)
         self.max_steps, self.timeout = max_steps, timeout
 
     def run(self, goal, dry_run=False):
@@ -407,6 +410,13 @@ class DesktopLoop:
                 performed=tuple((s["action"], s["args"]) for s in verified_steps))
         def stopped():
             return generation != _generation or time.monotonic() - started >= self.timeout
+        def on_screen(why):
+            if self.screen is None or dry_run:
+                return result("handoff", why)
+            done = self.already_done + [_step(s["action"], _without_ref(s["args"])) for s in verified_steps]
+            finished, reason, steps = self.screen(goal, done, stopped)
+            verified_steps.extend(steps)
+            return result("completed" if finished else "handoff", reason)
         knowledge = search(goal, 3)
         for _ in range(self.max_steps):
             if stopped():
@@ -419,6 +429,8 @@ class DesktopLoop:
             qs = questions(before, actions)
             state = {"goal": goal, "observation": before, "verified_steps": verified_steps,
                      "reference_only": knowledge}
+            if self.already_done:
+                state["already_done"] = self.already_done
             tick = time.monotonic()
             answers = None
             try:
@@ -431,7 +443,7 @@ class DesktopLoop:
                 if stopped():
                     return result("handoff", "Cancelled or timed out while Jev was evaluating; nothing further executed.")
                 if operation in {"handoff", "stuck"}:
-                    return result("handoff", "Live model must handle the remaining goal, including vision/text if needed.")
+                    return on_screen("Live model must handle the remaining goal, including vision/text if needed.")
                 if operation == "done":
                     # An unsure "done" is a completion that was not confirmed,
                     # not a failure: the verified steps stand.
@@ -456,6 +468,8 @@ class DesktopLoop:
                           exc_info=True)
                 why = ("Jev was not sure of the next step" if isinstance(exc, UncertainChoice)
                        else "Jev was unavailable or its answer was invalid")
+                if isinstance(exc, UncertainChoice):
+                    return on_screen(why + "; nothing further was run.")
                 return result("handoff", why + "; nothing further was run.")
             trace[-1].update(action=name, args=args)
             if dry_run:
@@ -503,7 +517,8 @@ def desktop_task(args):
         from ..config import load_config
         from ..voice.omarchy import GatewayClient
         client = GatewayClient(load_config())
-        return DesktopLoop(client.evaluate_questions).run(goal)
+        done = [str(step) for step in args.get("already_done") or []]
+        return DesktopLoop(client.evaluate_questions, screen=screen_jev.hand_over, already_done=done).run(goal)
     except Exception as exc:
         log.warning("Desktop task unavailable: %s", type(exc).__name__)
         log.debug("Desktop task unavailable detail", exc_info=True)

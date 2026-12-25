@@ -50,6 +50,7 @@ CORE = frozenset(
         "terminal_read",
         "workspace_switch",
         "browser_task",
+        "web_search",
         "desktop_task",
         "start_task",
         "task_status",
@@ -1198,7 +1199,8 @@ def _direction(
     for side, words in (("a", words_a), ("b", words_b)):
         found = re.search(words.translate(_FINALS), text, re.I)
         if found:
-            before = text[: found.start()].split()[-2:]
+            # A negation in a previous clause does not apply to this command.
+            before = re.split(r"[,.;!?]", text[: found.start()])[-1].split()[-2:]
             hits[side] = any(re.fullmatch(_NEG, w.strip(",.!?"), re.I) for w in before)
     if len(hits) == 2 and wins in hits:
         return wins, hits[wins]

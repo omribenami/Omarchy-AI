@@ -94,6 +94,9 @@ class Config:
     # 2026-11-24 a pizza delivery at night: Jev scored it as a family member
     # carrying bags (0.53 both); this model 0.80 against <= 0.15 for them.
     watch_judge_model: str = "anthropic/claude-sonnet-5.5"
+    # Answers questions from the web (execution/web_search.py). Measured
+    # 2026-12-23: 1.3-1.6 s, right in Hebrew and English.
+    web_search_model: str = "perplexity/sonar"
     omarchy_stt_model: str = "openai/gpt-4o-mini-transcribe"
     omarchy_end_silence_ms: int = 650
     omarchy_max_utterance_seconds: int = 20

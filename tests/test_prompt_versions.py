@@ -64,7 +64,12 @@ GOLDEN = Path(__file__).parent / "fixtures" / "legacy_session_instructions.txt"
 # 2026-11-28: browser_task gained `files` (the harness attaches local files to
 # a page's upload field); nothing else changed.
 # 2026-12-17: phone file delivery, say_aloud and revised tool descriptions.
-LEGACY_LIVE_SHA256 = "591978b8b74a4a15f2209ec2a3dd37b8ca174cee9974e9bf0c8e8310e1221c93"
+# 2026-12-23: watch_camera gained `once` to stop after the first alert.
+# 2026-12-23: desktop_task's description covers pressing and scrolling in any
+# application (execution/screen_jev.py); nothing else changed.
+# 2026-12-23: web_search declared, and browser_task's description no longer
+# claims searching; nothing else changed.
+LEGACY_LIVE_SHA256 = "3002b4c1b7187d308508f9719305e19a5778347de57209ef19a1d3d49459913e"
 FROZEN = datetime.datetime(2026, 1, 15, 12, 0, 0)
 
 

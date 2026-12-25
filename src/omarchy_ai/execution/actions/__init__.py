@@ -339,6 +339,12 @@ def desktop_task(args: dict) -> ActionResult:
     return execute(args)
 
 
+def web_search(args: dict) -> ActionResult:
+    from ..web_search import web_search as search
+
+    return search(args)
+
+
 def search_os_knowledge(args: dict) -> ActionResult:
     from ..os_knowledge import search_os_knowledge as search
 
@@ -382,6 +388,7 @@ ACTIONS.update(
 ACTIONS.update(
     desktop_task=desktop_task,
     search_os_knowledge=search_os_knowledge,
+    web_search=web_search,
     start_task=_task_tool("start_task"),
     task_status=_task_tool("task_status"),
     task_respond=_task_tool("task_respond"),

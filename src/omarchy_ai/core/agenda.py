@@ -1130,6 +1130,7 @@ def _run_watch(job, now, jev):
         _inbox_add(job, "condition_met", f"Watch fired: {said}. Evidence: {evidence}", verdict["urgent"],
                    title=job["title"], body=verdict["evidence"] or said)
         if not job.get("repeat"):
+            _close_siblings(job)
             _finish(job, now, "fired: " + result, done=True, last_digest=digest, last_met=True, **extra)
             return
         _finish(job, now, "fired: " + result, last_digest=digest, last_met=True, fired=int(job.get("fired") or 0) + 1,
@@ -1145,6 +1146,18 @@ def _siblings(job: dict) -> list[dict]:
     found = [j for j in _load() if j.get("status") == "active" and j.get("trigger") == "motion"
              and (j.get("requester"), j.get("condition")) == key]
     return found or [job]
+
+
+def _close_siblings(job: dict) -> None:
+    """A one-time watch fired: the same request's other cameras stop too,
+    with or without sensors."""
+    if not job.get("camera"):
+        return
+    key = (job.get("requester"), job.get("condition"))
+    for other in _load():
+        if (other["id"] != job["id"] and other.get("status") == "active" and other.get("kind") == "watch"
+                and other.get("camera") and (other.get("requester"), other.get("condition")) == key):
+            _update(other["id"], status="done", next_run=None, last_result="fired on another camera")
 
 
 def _scene_look(job: dict, now: float, mode: str) -> None:
@@ -1231,9 +1244,7 @@ def _scene_look(job: dict, now: float, mode: str) -> None:
                    f"(p={verdict['p']:.2f}). Evidence: the frame saved at {frame}", verdict["urgent"],
                    title=job["title"], body=verdict["reason"] or job["condition"])
         if not job.get("repeat"):
-            for other in siblings:  # one request: its other cameras stop too
-                if other["id"] != job["id"]:
-                    _update(other["id"], status="done", next_run=None, last_result="fired on another camera")
+            _close_siblings(job)
             _finish(job, now, "fired: " + result, done=True, last_met=True, **tracking)
             return
         _finish(job, now, "fired: " + result, last_met=True, fired=int(job.get("fired") or 0) + 1, **tracking)

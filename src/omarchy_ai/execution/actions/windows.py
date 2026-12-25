@@ -39,6 +39,14 @@ def close_window(args: dict) -> ActionResult:
     return _hyprctl_dispatch("hl.dsp.window.close()", ["killactive"])
 
 
+def close_address(address: str) -> ActionResult:
+    """Close one window by its address, whichever is focused."""
+    return _hyprctl_dispatch(
+        f'hl.dsp.window.close({{ window = "address:{address}" }})',
+        ["closewindow", f"address:{address}"],
+    )
+
+
 def window_fullscreen_toggle(args: dict) -> ActionResult:
     return _hyprctl_dispatch("hl.dsp.window.fullscreen()", ["fullscreen"])
 

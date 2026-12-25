@@ -100,7 +100,7 @@ def of(name: str, args: dict | None = None) -> str:
     if name == "task_status" and str(args.get("task_id") or "").startswith("w-"):
         # A background worker's report (runtime/workers.py): what it read is untrusted.
         return f"{EXTERNAL}:worker"
-    if declared == WEB:
+    if declared == WEB and name != "web_search":
         host = _host(args.get("url"))
         return f"{WEB}:{host}" if host else f"{WEB}:browser"
     if declared == FILE and args.get("path"):
@@ -937,6 +937,7 @@ _SEEN_KEPT = (
     200_000  # characters of untrusted content a session keeps to compare against
 )
 _SEEN_KEYS = 64  # recent pieces of content remembered, so one seen twice is kept once
+PUBLIC_SEARCH = "web:search"  # web_search's results (tools.PROVENANCE)
 _OWN_WORDS_KEPT = 5000  # stems of words the user or the assistant wrote first
 
 
@@ -955,6 +956,9 @@ class Taint:
         self._seen_whole = True  # every piece of untrusted content is in _seen
         self._seen_keys: list[str] = []
         self._seen_tokens: set[str] = set()
+        # Words of content that is not public search results: the user's mail,
+        # files, screen, pages. A web search must not carry them out.
+        self._private_tokens: set[str] = set()
         # Stems of words the user said, and of words the assistant wrote in
         # its own calls before any content held them: never data from content.
         self.own_words: set[str] = set()
@@ -1014,11 +1018,26 @@ class Taint:
             return  # the same result, marked by the guard and its dispatcher
         self._seen_keys = (self._seen_keys + [key])[-_SEEN_KEYS:]
         self._seen_tokens |= _tokens(_plain(text))
+        if source != PUBLIC_SEARCH:
+            self._private_tokens |= _tokens(_plain(text))
         joined = self._seen + "\n" + text
         if len(joined) > _SEEN_KEPT:
             self._seen_whole = False  # the oldest content no longer fits
             joined = joined[-_SEEN_KEPT:]
         self._seen = joined
+
+    def search_carries(self, query: str) -> list[str]:
+        """Words a web search would take out of private content: ones the
+        user never said that are a key or an id, or distinctive words of
+        content other than public search results."""
+        if not self.tainted:
+            return []
+        return _carried(
+            query,
+            _tokens(self.said()),
+            _Seen("", frozenset(self._private_tokens)),
+            self.own_words,
+        )
 
     def seen(self) -> str | None:
         """All the untrusted content this conversation saw, or None once

@@ -149,6 +149,11 @@ def waiting_in(cid: str) -> list[dict]:
     return sorted(found, key=lambda a: float(a.get("created") or 0), reverse=True)
 
 
+def any_waiting() -> bool:
+    """Whether any conversation has a card waiting for the user's answer."""
+    return any(v.get("status") == WAITING and not expired(v) for v in _load().values())
+
+
 def get(aid) -> dict | None:
     if not isinstance(aid, str):
         return None

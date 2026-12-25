@@ -435,6 +435,18 @@ class DirectionTests(_Isolated):
             with self.subTest(tool=tool, heard=heard):
                 self.assertEqual(catalog.polarity(tool, heard, "", tools), expected)
 
+    def test_a_negation_covers_only_its_own_clause(self):
+        tools = {"unlock_screen": {}, "lock_screen": {}}
+        for heard, expected in (
+            ("לא, אל תשתפי, תפתחי את הנעילה של המסך.", "ok"),
+            ("don't share it, unlock the screen", "ok"),
+            ("אל תפתחי את הנעילה", "refuse"),
+            ("no, don't unlock it", "refuse"),
+        ):
+            self.assertEqual(
+                catalog.polarity("unlock_screen", heard, "", tools)[0], expected, heard
+            )
+
     def test_the_users_words_outrank_the_models_request(self):
         # The live model wrote the wrong direction; the user's words win.
         self.assertEqual(

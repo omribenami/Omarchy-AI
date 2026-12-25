@@ -1,6 +1,7 @@
 import json
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -291,6 +292,29 @@ class AgendaTests(unittest.TestCase):
         self.assertTrue(started.ok, started.message)
         self.assertEqual(sorted(j["camera"] for j in agenda._load()), ["driveway", "front door"])
         self.assertTrue(all(j["cues"] == ["a person carrying a bag"] for j in agenda._load()))
+
+    def test_a_one_time_camera_watch_ends_on_every_camera_at_its_first_alert(self):
+        from omarchy_ai.execution import actions
+        for sensors in (True, False):
+            with self.subTest(sensors=sensors), \
+                    patch("omarchy_ai.execution.cameras.names", return_value=["driveway", "front door"]), \
+                    patch("omarchy_ai.execution.cameras.can_wait", return_value=sensors), \
+                    patch.object(agenda, "tick"), patch.object(agenda, "_scene_said", {}), \
+                    patch.object(agenda, "_scene_frames", {}):
+                agenda._save([])
+                for camera in ("driveway", "front door"):  # one call each, as she makes them
+                    self.assertTrue(actions.watch_camera({"camera": camera, "condition": "a package arrives",
+                                                          "once": True, "for_minutes": 60}).ok)
+                first = agenda._load()[0]
+                if sensors:
+                    with patch("omarchy_ai.execution.cameras.snapshot", lambda n, c, key: Path("/frames") / key), \
+                            patch("omarchy_ai.execution.cameras.focus", return_value=None), \
+                            patch("omarchy_ai.execution.vision.judge_scene",
+                                  return_value={"p": 0.9, "reason": "package at the door", "urgent": False}):
+                        agenda._scene_look(first, time.time(), "judge")
+                else:
+                    self.look(first["id"], 0.97, now=time.time())
+                self.assertEqual([j["status"] for j in agenda._load()], ["done", "done"])
 
     def asked_on(self, source, device=""):
         from omarchy_ai.core import conversations

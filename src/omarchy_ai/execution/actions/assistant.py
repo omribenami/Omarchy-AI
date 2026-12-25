@@ -192,8 +192,8 @@ def schedule_task(args: dict) -> ActionResult:
 def watch_camera(args: dict) -> ActionResult:
     """A camera watch for the time frame the user gave (core/agenda.py judges
     each frame); a missing time frame comes back as a question for the user.
-    Several cameras are one watch each (live 2026-10-26: "the driveway and
-    the Ring" became a driveway-only watch, and the delivery went unseen)."""
+    Each camera has its own watch. With `once`, the first alert ends all
+    watches for the same request. By default they keep watching."""
     import re
 
     args = dict(args or {})
@@ -206,7 +206,8 @@ def watch_camera(args: dict) -> ActionResult:
         if len(cameras) > 1 and args.get("title"):
             title = f"{args['title']} ({camera})"
         results.append(schedule_task({"kind": "watch", "camera": camera, "condition": args.get("condition"),
-                                      "looks_like": args.get("looks_like"), "repeat": True, "title": title,
+                                      "looks_like": args.get("looks_like"), "title": title,
+                                      "repeat": args.get("once") is not True,
                                       "announce_on_speaker": args.get("announce_on_speaker"),
                                       "for_minutes": args.get("for_minutes"),
                                       "every_minutes": args.get("every_minutes")}))

@@ -25,7 +25,7 @@ def _tool(name: str, description: str, parameters: dict = _NO_ARGS) -> dict:
 TOOLS: list[dict] = [
     _tool(
         "desktop_task",
-        "Delegate a native desktop goal to the fast Jev observe/act/verify loop. Prefer this for workspace switching, window focus, output volume/mute, brightness, installed theme selection, bar panel targeting and the controls inside the focused native application (pressing a button, menu item or tab, turning a switch on or off, opening or closing an expander), including short sequences. Pass the user's complete current goal with resolved conversational references, preserving constraints and negation. Jev uses structured state, not vision or generated text. Inspect returned status, verified_steps and trace: only completed means the whole goal is verified. On handoff, continue only the remaining work using your reasoning, vision or text tools; do not repeat dispatched actions blindly. This cannot install packages, run shell commands, edit files, type text, or close application windows.",
+        "Delegate a native desktop goal to the fast Jev observe/act/verify loop. Prefer this for workspace switching, window focus, output volume/mute, brightness, installed theme selection, bar panel targeting and pressing or scrolling things on the screen in any application (button, menu, tab, switch, icon, list item), including short sequences. Pass the user's complete current goal with resolved conversational references, preserving constraints and negation. Jev reads the window's own controls, and looks at the screen where there are none. Inspect returned status, verified_steps and trace: only completed means the whole goal is verified. On handoff, continue only the remaining work using your reasoning, vision or text tools; do not repeat dispatched actions blindly. This cannot install packages, run shell commands, edit files, type text, or close application windows.",
         {
             "type": "object",
             "properties": {
@@ -269,7 +269,7 @@ TOOLS: list[dict] = [
     ),
     _tool(
         "watch_camera",
-        "Start a background watch that keeps checking a home camera for a time frame and alerts the user if something happens; never for one look at what a camera shows now. For kids playing outside, danger, a delivery, a car, an animal. Use it for 'watch', 'keep an eye on', 'monitor' or 'tell me if' on a camera; a single look with look_camera cannot keep that promise. Until the time frame ends, the camera's current frame and the condition go to the image decision model again and again, in the background, even after this conversation; the user is alerted each time the condition becomes true and told when the watch ends. `for_minutes` is the time frame the user said: when they said none, ask them how long before calling, never guess one. Stop it early with cancel_scheduled_task.",
+        "Start a background watch that keeps checking a home camera for a time frame and alerts the user if something happens; never for one look at what a camera shows now. For kids playing outside, danger, a delivery, a car, an animal. Use it for 'watch', 'keep an eye on', 'monitor' or 'tell me if' on a camera; a single look with look_camera cannot keep that promise. Until the time frame ends, the camera's current frame and the condition go to the image decision model again and again, in the background, even after this conversation; the user is alerted when the condition becomes true. `once` says whether that alert ends the watch (an arrival) or it keeps going until the time frame ends (danger). `for_minutes` is the time frame the user said: when they said none, ask them how long before calling, never guess one. Stop it early with cancel_scheduled_task.",
         {
             "type": "object",
             "properties": {
@@ -290,6 +290,10 @@ TOOLS: list[dict] = [
                     "type": "number",
                     "description": "How long to keep watching, in minutes, as the user said.",
                 },
+                "once": {
+                    "type": "boolean",
+                    "description": "true: the user waits for one event (a delivery, a guest, someone coming home); the first alert ends the watch on every camera. false: something that can happen again and matters each time (kids' safety, danger, anyone at the door tonight); every time alerts until the time frame ends.",
+                },
                 "every_minutes": {
                     "type": "number",
                     "description": "Only when the user asked for a pace: minutes between looks (1 is the fastest).",
@@ -303,7 +307,7 @@ TOOLS: list[dict] = [
                     "description": "Only when the user said where to hear it. Asked on a speaker, it is said on that speaker anyway; true: the user asked to hear it on the speaker; false: the user asked not to.",
                 },
             },
-            "required": ["camera", "condition"],
+            "required": ["camera", "condition", "once"],
         },
     ),
     _tool(
@@ -673,8 +677,22 @@ TOOLS: list[dict] = [
         "Bring the assistant's own browser, with its task tab in front, to the user's screen. Use it when the user must act there themselves, e.g. sign in to a site the assistant browser is signed out of.",
     ),
     _tool(
+        "web_search",
+        "Answer a public question from the web in two seconds, opening nothing: scores, news, weather, opening hours, prices, facts, how-to. For what the user wants to KNOW; browser_task is for what they want to SEE or DO on a site.",
+        {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "The whole question with names, place and date filled in; nothing private.",
+                }
+            },
+            "required": ["query"],
+        },
+    ),
+    _tool(
         "browser_task",
-        "REQUIRED for web navigation, searching, forms and opening links. Uses one persistent owned Chromium tab with the installed browser-use/jev-ultrafast Agent, typesafe-ai/jev policy model, structured live DOM, fresh-target checks and bounded execution. Put the complete multi-step web goal in one call, and for anything with more than one stage also pass `steps` in order (e.g. search X; open the X result; open its Y link): Jev then verifies each step on the page before starting the next, which keeps the task in order. Success is only reported when an independent Jev check confirms the page shows the whole goal done; otherwise the result says NOT verified and where it stopped. If it returns blocked or not verified after partial progress, call it at most once more with only the remaining work and resume=true; it continues on the same page. Never retry the same blocked goal repeatedly, call open_browser between attempts, or use desktop keyboard tools to drive the browser.",
+        "REQUIRED for web navigation, forms and opening links. Uses one persistent owned Chromium tab with the installed browser-use/jev-ultrafast Agent, typesafe-ai/jev policy model, structured live DOM, fresh-target checks and bounded execution. Put the complete multi-step web goal in one call, and for anything with more than one stage also pass `steps` in order (e.g. search X; open the X result; open its Y link): Jev then verifies each step on the page before starting the next, which keeps the task in order. Success is only reported when an independent Jev check confirms the page shows the whole goal done; otherwise the result says NOT verified and where it stopped. If it returns blocked or not verified after partial progress, call it at most once more with only the remaining work and resume=true; it continues on the same page. Never retry the same blocked goal repeatedly, call open_browser between attempts, or use desktop keyboard tools to drive the browser.",
         {
             "type": "object",
             "properties": {
@@ -1577,6 +1595,7 @@ EFFECT_CLASSES = {
     "show_browser": REVERSIBLE,
     "sign_in": REVERSIBLE,
     "browser_task": IRREVERSIBLE,
+    "web_search": READ,
     "open_files": REVERSIBLE,
     "open_editor": REVERSIBLE,
     "list_files": READ,
@@ -1698,6 +1717,7 @@ PROVENANCE = {
     "show_browser": _SYS,
     "sign_in": "web",
     "browser_task": "web",
+    "web_search": "web:search",
     "open_files": _SYS,
     "open_editor": _SYS,
     "list_files": "file",
@@ -1948,6 +1968,7 @@ DEADLINES = {
     "read_file": 150.0,
     # a 90 s task budget plus starting the dedicated browser
     "browser_task": 180.0,
+    "web_search": 30.0,
     # type/key/click wait up to 60 s for the page to finish (a streamed
     # reply); at 60 s the call timed out after sending, and the retry sent
     # the message twice (2026-10-20 02:39).
@@ -2068,6 +2089,7 @@ RESOURCES = {
             "delegate",
             "task_status",
             "task_respond",
+            "web_search",
             "search_os_knowledge",
             "get_release_notes",
             "say_aloud",
@@ -2129,6 +2151,7 @@ QUICK_SECONDS = 1.0
 EXPECTED = {
     "desktop_task": 25.0,
     "browser_task": 40.0,
+    "web_search": 2.0,
     "delegate": 6.0,
     "run_mission": 60.0,
     "start_task": 6.0,

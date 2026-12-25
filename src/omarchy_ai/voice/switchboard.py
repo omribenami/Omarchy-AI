@@ -64,6 +64,7 @@ READ_ONLY = frozenset(
     {
         "task_status",
         "search_os_knowledge",
+        "web_search",
         "get_release_notes",
         "list_scheduled_tasks",
         "find_skill",
@@ -141,6 +142,10 @@ ASK_P = 0.85
 # a "no, not that calendar" that was rightly sent back).
 TRANSLATED_SUPPORT = 0.85
 TRANSLATION_P = 0.4  # Jev's literal "same meaning, translated" (real 0.46-0.97, wrong calls <= 0.06)
+# browser_task for something the user only wants to know runs as web_search:
+# 2026-12-23, 44 Hebrew and English requests (live Jev): 0.93-0.99 for
+# questions, 0.02-0.14 for sites to open, use or read.
+LOOKUP_P = 0.8
 CACHE_SECONDS = 30
 TIMEOUT = 1.5  # 651 live reviews to 2026-09-28: p99 0.77s, max 0.91s
 
@@ -173,6 +178,30 @@ class Context:
     )
     assistant_said: str = (
         ""  # her reply just before the request ("try it" carries out what she offered)
+    )
+
+
+LOOKUP_QUESTION = (
+    "The assistant wants to use its web browser for the user's latest `request` (`call` is what it would do there; "
+    "`earlier_user_turns` are context). Does the user only want to be told a publicly available fact or some "
+    "information, so that a spoken answer from a web search fully satisfies them? True for scores, news, weather, "
+    "opening hours, prices, facts, how-to questions, comparisons and recommendations. False if they want a site, "
+    "page, video, map or results opened, shown or read from a page they named or already have open; want something "
+    "done on a site (sign in, fill in, order, book, buy, download, post, play); or ask about their own accounts, "
+    "orders, mail or devices. The request may be in any language and misheard: judge its meaning."
+)
+
+
+def _may_be_lookup(tool: str, args: dict | None, ctx: Context) -> bool:
+    """A new browser_task that web_search could answer: not one that goes on
+    with an open page or uploads files, and not after a search was tried."""
+    return (
+        tool == "browser_task"
+        and not (args or {}).get("resume")
+        and not (args or {}).get("files")
+        and bool(str((args or {}).get("goal") or "").strip())
+        and "web_search" not in ctx.failed_tools
+        and all(name != "web_search" for name, _ in ctx.calls)
     )
 
 
@@ -387,6 +416,8 @@ def questions(
             "another language (`languages`). Does that text say what the request says (or what it plausibly said "
             "before it was misheard), translated? Judge the meaning, not the exact words."
         )
+    if _may_be_lookup(tool, args, ctx):
+        result["lookup"] = boolean(LOOKUP_QUESTION)
     if offered and len(offered) > 1:
         result["better_tool"] = choice(
             "The user's latest `request` must be carried out where and for whom they meant (see `origin`: they "
@@ -513,6 +544,21 @@ def decide(answers: dict, tool: str, args: dict, ctx: Context) -> Verdict:
                 "reject",
                 evidence=evidence,
                 message="Forge stayed at the current stage. Ask for approval of this step only.",
+            )
+    lookup = (answers.get("lookup") or {}).get("p", 0.0)
+    if _may_be_lookup(tool, args, ctx) and "lookup" in answers:
+        evidence["lookup"] = round(lookup, 2)
+        if lookup >= LOOKUP_P:
+            # Her goal holds what the request leaves out (which team, which
+            # city); the user's own words keep it from drifting.
+            return Verdict(
+                "reroute",
+                "web_search",
+                {
+                    "query": f"{str(args['goal']).strip()} (asked: {ctx.request.strip()[-200:]})"
+                },
+                evidence=evidence,
+                message="Answered with web_search instead of the browser: tell the user this answer.",
             )
     confident_hint = bool(ctx.hint and ctx.hint.get("p", 0) >= 0.8)
     bar = DESKTOP_REROUTE_P if route == "desktop_task" and confident_hint else REROUTE_P

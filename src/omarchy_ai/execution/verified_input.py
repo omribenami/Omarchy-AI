@@ -276,6 +276,13 @@ class InputGuard:
         verdict = approvals.decide(name, args, tainted=self.taint.tainted, said=self.taint.said(),
                                    chosen=self.taint.chosen, seen=self.taint.seen(),
                                    own_words=self.taint.own_words)
+        if name == "web_search" and (words := self.taint.search_carries(str((args or {}).get("query") or ""))):
+            return ActionResult(
+                False,
+                f"NOT run: this search would send words from the user's own content to a search service "
+                f"({', '.join(words[:3])}). Search without them, or ask the user.",
+                harness=True,
+            )
         # Its words are the assistant's own where no content held them yet,
         # whether it runs or not.
         self.taint.wrote(args)
