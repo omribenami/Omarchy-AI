@@ -17,6 +17,7 @@ import json
 import logging
 import subprocess
 import threading
+import time
 
 from . import registry
 
@@ -53,9 +54,19 @@ def _push(method: str, devices: list[dict]) -> None:
     _ipc(method, json.dumps({"devices": devices}))
 
 
+POLL_SECONDS_MAX = 60.0
+
+
 def _poll_loop(stop: threading.Event, poll_interval: float) -> None:
-    while not stop.wait(poll_interval):
-        _push("update", registry.refresh())
+    # A cast that found no TV leaves the chooser open; the search then went on
+    # every few seconds for the rest of the day.
+    until = time.monotonic() + POLL_SECONDS_MAX
+    while not stop.is_set() and time.monotonic() < until:
+        devices = registry.refresh()
+        if stop.is_set():
+            return
+        _push("update", devices)
+        stop.wait(poll_interval)
 
 
 def show_and_track(poll_interval: float = 4.0) -> None:
@@ -68,8 +79,6 @@ def show_and_track(poll_interval: float = 4.0) -> None:
         # mDNS pass can take several seconds; waiting for it here made the
         # chooser invisible during the exact period when the user needs it.
         _push("show", registry.snapshot())
-        devices = registry.refresh()
-        _push("update", devices)
         _poll_stop = threading.Event()
         _poll_thread = threading.Thread(
             target=_poll_loop, args=(_poll_stop, poll_interval), daemon=True

@@ -72,8 +72,10 @@ from __future__ import annotations
 
 import logging
 import re
+import socket
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 log = logging.getLogger("omarchy_ai.display.discovery")
 
@@ -122,9 +124,13 @@ def _run_avahi_browse(service_type: str) -> list[dict]:
     except FileNotFoundError:
         log.warning("avahi-browse is not installed -- TV discovery unavailable")
         return []
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as expired:
+        # One TV that does not answer holds avahi-browse open past the limit:
+        # keep the ones that did.
         log.warning("avahi-browse timed out browsing %s", service_type)
-        return []
+        out = expired.stdout or b""
+        proc = subprocess.CompletedProcess(
+            expired.cmd, 0, out.decode(errors="replace") if isinstance(out, bytes) else out, "")
 
     if proc.stderr:
         # Real, expected noise: a "+seen" record whose resolve later times
@@ -228,6 +234,67 @@ def _resolve_adb_model_name(address: str, port: int | None, fallback: str) -> st
     return fallback
 
 
+def _shell(addr: str, command: str) -> str:
+    """One adb shell command's output, "" on any failure."""
+    try:
+        proc = subprocess.run(["adb", "-s", addr, "shell", command],
+                              capture_output=True, text=True, timeout=_ADB_MODEL_TIMEOUT, check=False)
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        return ""
+    return proc.stdout if proc.returncode == 0 else ""
+
+
+def _reachable(host: str, port: int) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=0.7):
+            return True
+    except OSError:
+        return False
+
+
+# {address:port: is it a cast target, is it a projector}: neither changes.
+_adb_kind_cache: dict[str, tuple[bool, bool]] = {}
+
+
+def _adb_kind(addr: str) -> tuple[bool, bool]:
+    kind = _adb_kind_cache.get(addr)
+    if kind is None:
+        out = _shell(addr, "pm path ai.omarchy.receiver; getprop")
+        if not out:
+            return False, False
+        kind = ("package:" in out, bool(re.search(r"\bprojector\b", out, re.IGNORECASE)))
+        if kind[0]:
+            _adb_kind_cache[addr] = kind
+    return kind
+
+
+def known_adb_devices() -> list[dict]:
+    """The TVs adb already knows: those connected now that have the receiver
+    app, and `cast_fallback_address`. No mDNS, so it is quick, and it finds a
+    device that does not announce itself. [{"name", "address", "aliases"}, ...]"""
+    try:
+        proc = subprocess.run(["adb", "devices"], capture_output=True, text=True,
+                              timeout=_ADB_MODEL_TIMEOUT, check=False)
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        return []
+    fallback = fallback_tv()
+    if fallback and ":" not in fallback:
+        fallback += ":5555"
+    addresses = re.findall(r"^(\d+(?:\.\d+){3}:\d+)\s+device\b", proc.stdout, re.MULTILINE)
+    if fallback and fallback not in addresses:
+        addresses.append(fallback)
+    devices = []
+    for addr in addresses:
+        host, _, port = addr.partition(":")
+        if not _reachable(host, int(port)):
+            continue
+        name = _resolve_adb_model_name(host, int(port), fallback=host)
+        receiver, projector = _adb_kind(addr)
+        if receiver or addr == fallback:
+            devices.append({"name": name, "address": host, "aliases": ["projector"] if projector else []})
+    return devices
+
+
 def discover_adb_tcp_devices() -> list[dict]:
     """Every plain `_adb._tcp` device currently on the network -- Android's
     classic Wireless-Debugging-on / ADB-over-network advertisement, a lower
@@ -251,13 +318,25 @@ def discover_androidtv_devices() -> list[dict]:
     *name* is resolved once via adb and cached (see
     `_resolve_adb_model_name`). Returns [] on any discovery failure or if
     nothing is found; callers decide the fallback."""
-    androidtvremote = _dedupe_prefer_ipv4(_run_avahi_browse("_androidtvremote2._tcp"))
+    with ThreadPoolExecutor(3) as pool:
+        remote = pool.submit(_run_avahi_browse, "_androidtvremote2._tcp")
+        adb_tcp = pool.submit(_run_avahi_browse, "_adb._tcp")
+        known = pool.submit(known_adb_devices)
+        androidtvremote = _dedupe_prefer_ipv4(remote.result())
+        adb_records, known_devices = adb_tcp.result(), known.result()
     devices = [{"name": r["name"], "address": r["address"]} for r in androidtvremote]
 
     known_addresses = {r["address"] for r in androidtvremote}
-    for r in _dedupe_prefer_ipv4(_run_avahi_browse("_adb._tcp")):
+    for d in known_devices:
+        same = next((x for x in devices if x["address"] == d["address"]), None)
+        if same is None:
+            devices.append(d)
+        else:
+            same["aliases"] = d["aliases"]
+    known_addresses |= {d["address"] for d in known_devices}
+    for r in _dedupe_prefer_ipv4(adb_records):
         if r["address"] in known_addresses:
-            continue  # already have a nicer androidtvremote2 name for this IP
+            continue  # already have a nicer name for this IP
         name = _resolve_adb_model_name(r["address"], r["port"], fallback=r["name"])
         devices.append({"name": name, "address": r["address"]})
 

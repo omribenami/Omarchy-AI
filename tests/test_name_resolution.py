@@ -102,8 +102,9 @@ def device(name, address, status="online", aliases=()):
 
 
 class CastTargetTests(unittest.TestCase):
-    def resolve(self, target, devices):
+    def resolve(self, target, devices, known=()):
         with (
+            patch.object(registry, "known", return_value=list(known)),
             patch.object(registry, "get_or_refresh", return_value=devices),
             patch.object(discovery, "fallback_tv", return_value=None),
         ):
@@ -141,9 +142,7 @@ class CastTargetTests(unittest.TestCase):
         ]
         address, error = self.resolve("garden", devices)
         self.assertIsNone(address)
-        self.assertIn(
-            "Available: Bedroom TV, Kids Bedroom TV, Office TV", error.message
-        )
+        self.assertIn("Others: Bedroom TV, Kids Bedroom TV, Office TV", error.message)
         self.assertEqual(
             self.resolve("Bedroom TV", devices), ("192.0.2.10:5555", None)
         )  # the exact name wins
@@ -151,6 +150,49 @@ class CastTargetTests(unittest.TestCase):
         self.assertEqual(address, "192.0.2.10:5555")  # all its words are the name
         address, error = self.resolve("192.0.2.99", devices)
         self.assertEqual(address, "192.0.2.99:5555")
+
+    def test_a_projector_that_does_not_announce_itself_is_found(self):
+        known = [
+            device("Living Room TV", "192.0.2.20"),
+            device("AB300Pro", "192.0.2.30", aliases=["projector"]),
+        ]
+        for target in ("AB300", "AB300 Pro", "the projector", "המקרן", "למקרין"):
+            with self.subTest(target=target):
+                self.assertEqual(
+                    self.resolve(target, [], known), ("192.0.2.30:5555", None)
+                )
+        address, error = self.resolve("the projector", known[:1], known[:1])
+        self.assertIsNone(address)
+        self.assertIn("Do not cast to one of the others", error.message)
+
+    def test_adb_names_a_projector_and_leaves_out_what_is_not_a_tv(self):
+        shell = {
+            "192.0.2.30:5555": "package:/data/app/base.apk\n[ro.build.id]: [eng.projector.2024]\n",
+            "192.0.2.40:5555": "[ro.build.id]: [phone]\n",
+        }
+        listed = "List of devices attached\n" + "".join(f"{a}\tdevice\n" for a in shell)
+        with (
+            patch.object(
+                discovery.subprocess, "run", return_value=SimpleNamespace(stdout=listed)
+            ),
+            patch.object(discovery, "fallback_tv", return_value=None),
+            patch.object(discovery, "_reachable", return_value=True),
+            patch.object(discovery, "_resolve_adb_model_name", return_value="AB300Pro"),
+            patch.object(
+                discovery, "_shell", side_effect=lambda addr, command: shell[addr]
+            ),
+            patch.dict(discovery._adb_kind_cache, clear=True),
+        ):
+            self.assertEqual(
+                discovery.known_adb_devices(),
+                [
+                    {
+                        "name": "AB300Pro",
+                        "address": "192.0.2.30",
+                        "aliases": ["projector"],
+                    }
+                ],
+            )
 
 
 class RegistryNameTests(unittest.TestCase):

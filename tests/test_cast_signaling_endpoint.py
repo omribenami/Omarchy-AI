@@ -64,9 +64,15 @@ class StartEndpointTests(unittest.TestCase):
             mock(session, "local_address", return_value="192.0.2.10")
             mock(session, "wait_connected", return_value=(True, "connected"))
             start = mock(session, "start")
-            mock(
-                casting, "_resolve_cast_target", return_value=("192.0.2.20:5555", None)
+            mock(session, "set_starting")
+            mock(session, "cancelled", return_value=False)
+            stack.enter_context(
+                patch(
+                    "omarchy_ai.execution.actions.desktop._screen_locked",
+                    return_value=False,
+                )
             )
+            mock(casting, "_installed_receiver_version", return_value=None)
             mock(
                 casting,
                 "_install_or_update_receiver",
@@ -83,15 +89,14 @@ class StartEndpointTests(unittest.TestCase):
             )
             launch = mock(casting.subprocess, "run")
             mock(casting.time, "sleep")
-            result = casting._start_casting({"target": "projector"})
+            result = casting._start_casting("192.0.2.20:5555")
             self.assertTrue(result.ok, result.message)
             self.assertEqual(
                 start.call_args.args[0][-2:],
                 ["--signaling-url", "ws://192.0.2.10:8765"],
             )
-            self.assertEqual(
-                run.call_args.args[0][-2:], ["signaling_host", "192.0.2.10"]
-            )
+            opened = next(c.args[0] for c in run.call_args_list if "am" in c.args[0])
+            self.assertEqual(opened[-2:], ["signaling_host", "192.0.2.10"])
             for call in probe.call_args_list:
                 self.assertEqual(call.args, ("ws://192.0.2.10:8765",))
             return launch

@@ -21,17 +21,51 @@ def runtime_dir() -> Path:
     return path
 
 
+class Busy(RuntimeError):
+    pass
+
+
 @contextlib.contextmanager
-def locked():
+def locked(wait: float = 0):
+    """The one casting operation at a time; waits up to `wait` seconds for it."""
+    deadline = time.monotonic() + wait
     with (runtime_dir() / "control.lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise RuntimeError("another casting operation is in progress; try again shortly") from None
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise Busy("another casting operation is in progress; try again shortly") from None
+                time.sleep(.1)
+        (runtime_dir() / "cancel").unlink(missing_ok=True)
         try:
             yield
         finally:
+            (runtime_dir() / "starting").unlink(missing_ok=True)
             fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def set_starting(host: str) -> None:
+    (runtime_dir() / "starting").write_text(host)
+
+
+def starting() -> str | None:
+    """The TV the cast being set up right now goes to."""
+    try:
+        return (runtime_dir() / "starting").read_text().strip() or None
+    except OSError:
+        return None
+
+
+def cancel() -> None:
+    """Asks the operation holding the lock to give up. This lets a stop or a new
+    cast interrupt a connection attempt."""
+    (runtime_dir() / "cancel").touch()
+
+
+def cancelled() -> bool:
+    return (runtime_dir() / "cancel").exists()
 
 
 def read_state() -> dict:
@@ -109,6 +143,8 @@ def start(argv: list[str], cwd: str, host: str) -> None:
 def wait_connected(timeout: float = 25) -> tuple[bool, str]:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
+        if cancelled():
+            return False, "stopped before it connected"
         state = read_state()
         if active() and state.get("state") == "connected":
             return True, "WebRTC connected"

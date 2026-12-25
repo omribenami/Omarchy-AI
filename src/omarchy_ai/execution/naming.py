@@ -75,6 +75,10 @@ _PHRASES = {
 }
 _WORDS = {
     "סלון": "living room",
+    "מקרן": "projector",
+    "מקרין": "projector",  # how speech recognition writes it
+    "מקרנת": "projector",
+    "beamer": "projector",
     "מטבח": "kitchen",
     "דלת": "door",
     "כניסה": "entrance front door",
@@ -146,6 +150,13 @@ def _covers(said: str, name: str) -> bool:
         min(len(said), len(name)) >= 3
         and (name.startswith(said) or said.startswith(name))
     )
+
+
+def covered(said: str, names: list[str]) -> bool:
+    """Every identifying word of `said` is in this one thing's names."""
+    known = [w for name in names for w in words(name)]
+    spoken = words(said)
+    return bool(spoken) and all(any(_covers(w, k) for k in known) for w in spoken)
 
 
 def match(said: str, candidates: dict[str, list[str]]) -> tuple[str | None, list[str]]:

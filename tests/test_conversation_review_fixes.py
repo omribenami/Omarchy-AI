@@ -310,20 +310,24 @@ class CaptureTests(unittest.TestCase):
             )
         )
 
-    def test_a_capture_that_closed_a_leftover_picker_runs_again(self):
+    def test_a_look_at_the_screen_is_captured_to_a_known_file(self):
         with tempfile.TemporaryDirectory() as tmp:
-            image = Path(tmp) / "shot.png"
-            image.write_bytes(b"x")
-            runs = [
-                SimpleNamespace(returncode=0, stdout=""),
-                SimpleNamespace(returncode=0, stdout=f"{image}\n"),
-            ]
+
+            def grim(argv, **_):
+                Path(argv[-1]).write_bytes(b"\x89PNG\r\n\x1a\nxxxx")
+                return SimpleNamespace(returncode=0, stderr="")
+
             with (
-                patch.object(vision.subprocess, "run", side_effect=runs) as run,
-                patch.object(vision, "_valid_image", return_value=True),
+                patch.object(
+                    vision, "desktop_env", return_value={"XDG_RUNTIME_DIR": tmp}
+                ),
+                patch.object(vision.subprocess, "run", side_effect=grim) as run,
             ):
-                self.assertEqual(vision._capture(), image)
-            self.assertEqual(run.call_count, 2)
+                path = vision._capture()
+                self.assertTrue(path.is_relative_to(tmp) and path.exists())
+                run.side_effect = None
+                run.return_value = SimpleNamespace(returncode=1, stderr="no output")
+                self.assertIsNone(vision._capture())
 
 
 class TaskFilesTests(unittest.TestCase):
@@ -370,12 +374,15 @@ class CastTests(unittest.TestCase):
             ) as wait,
             patch.object(session, "active", return_value=True),
             patch.object(session, "start"),
+            patch.object(session, "set_starting"),
+            patch(
+                "omarchy_ai.execution.actions.desktop._screen_locked",
+                return_value=False,
+            ),
+            patch.object(session, "cancelled", return_value=False),
             patch.object(session, "stop") as stop,
             patch.object(session, "local_address", return_value="10.0.0.2"),
             patch.object(session, "target", return_value=None),
-            patch.object(
-                casting, "_resolve_cast_target", return_value=("10.0.0.9:5555", None)
-            ),
             patch.object(
                 casting,
                 "_install_or_update_receiver",
@@ -396,7 +403,7 @@ class CastTests(unittest.TestCase):
             casting._run.side_effect = lambda argv, timeout=0: ActionResult(
                 True, "device" if "get-state" in argv else "connected"
             )
-            casting._start_casting({"target": "bedroom"})
+            casting._start_casting("10.0.0.9:5555")
         self.assertEqual(wait.call_count, 2)
         stop.assert_not_called()
 

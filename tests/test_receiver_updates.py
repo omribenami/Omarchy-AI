@@ -38,6 +38,19 @@ class ReceiverUpdateTests(unittest.TestCase):
         self.assertTrue(result.ok)
         self.assertEqual(calls, [])
 
+    def test_a_new_commit_with_the_same_source_does_not_install(self):
+        result, calls = self.update("new1234-digest", "old1234-digest")
+        self.assertTrue(result.ok)
+        self.assertEqual(calls, [])
+
+    def test_a_cast_does_not_wait_for_an_update(self):
+        with (
+            patch.object(casting, "_installed_receiver_version", return_value="old"),
+            patch.object(casting, "_update_receiver") as update,
+        ):
+            casting._ensure_receiver_current("192.0.2.20:5555")
+        update.assert_not_called()
+
     def test_unknown_local_version_does_not_install(self):
         result, calls = self.update(None, "abc")
         self.assertFalse(result.ok)
@@ -70,8 +83,8 @@ class ReceiverUpdateTests(unittest.TestCase):
         for local_code, expected in ((9, False), (10, True), (11, True)):
             with self.subTest(local_code=local_code):
                 result, calls = self.update(
-                    "new-source",
-                    "old-source",
+                    "abc-new",
+                    "abc-old",
                     [
                         ActionResult(True, f"versionCode='{local_code}'"),
                         ActionResult(True, "versionCode=10"),

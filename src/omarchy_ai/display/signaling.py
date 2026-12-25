@@ -74,12 +74,10 @@ class Relay:
         if self.pending_offer is not None:
             log.info("replaying buffered offer to newly-connected viewer")
             await viewer.send(json.dumps(self.pending_offer))
-            self.pending_offer = None
         if self.pending_ice:
             log.info("replaying %d buffered ICE candidate(s) to newly-connected viewer", len(self.pending_ice))
             for candidate in self.pending_ice:
                 await viewer.send(json.dumps(candidate))
-            self.pending_ice = []
 
     async def handle(self, ws: ServerConnection) -> None:
         role: str | None = None
@@ -129,6 +127,15 @@ class Relay:
                     kind = "?"
                     parsed = None
 
+                # The offer is kept until it is answered: the receiver connects
+                # twice as it launches, and the first connection may take it.
+                if role == "sender" and kind == "offer":
+                    self.pending_offer, self.pending_ice = parsed, []
+                elif role == "sender" and kind == "ice" and self.pending_offer and len(self.pending_ice) < 128:
+                    self.pending_ice.append(parsed)
+                elif role == "viewer" and kind == "answer":
+                    self.pending_offer, self.pending_ice = None, []
+
                 if other is not None:
                     log.info("relay %s -> %s: %s", role, other_role, kind)
                     try:
@@ -139,14 +146,7 @@ class Relay:
                             del self.peers[other_role]
 
                 if role == "sender" and parsed is not None and kind in ("offer", "ice"):
-                    if kind == "offer":
-                        log.info("no viewer connected yet -- buffering sender's offer")
-                        self.pending_offer = parsed
-                        self.pending_ice = []
-                    else:
-                        log.info("no viewer connected yet -- buffering sender's ICE candidate")
-                        if len(self.pending_ice) < 128:
-                            self.pending_ice.append(parsed)
+                    log.debug("no viewer connected yet -- buffered the sender's %s", kind)
                     continue
 
                 log.warning(

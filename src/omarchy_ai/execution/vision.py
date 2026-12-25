@@ -7,6 +7,8 @@ import io
 import logging
 import re
 import subprocess
+import tempfile
+import os
 import time
 from pathlib import Path
 
@@ -58,37 +60,42 @@ def _valid_image(path: Path) -> bool:
     return _image_mime(path) is not None
 
 
-def _capture() -> Path | None:
-    # "save" mode: just grim + echo the path, no clipboard copy or
-    # notification — this capture is for internal use, not the user-facing
-    # screenshot action.
-    for _ in range(2):
-        try:
-            proc = subprocess.run(
-                ["omarchy-capture-screenshot", "fullscreen", "save"],
-                capture_output=True, text=True, timeout=10, check=False, env=desktop_env(),
-            )
-        except (FileNotFoundError, subprocess.TimeoutExpired):
-            return None
-        if proc.returncode != 0:
-            return None
-        path_str = (proc.stdout or "").strip().splitlines()
-        if path_str:
-            break
-        # The script's first step is `pkill slurp && exit 0`: a region picker
-        # left open (2026-10-29 21:31) was closed and nothing was captured.
-        # It is gone now, so the second run takes the picture.
-        log.info("screenshot capture closed a leftover region picker; capturing again")
+def _capture(keep: bool = False) -> Path | None:
+    """The screen as a PNG file; None when it could not be taken. With `keep`
+    it goes to the user's pictures, else to a folder that empties itself.
+
+    grim directly: omarchy-capture-screenshot printed the file's path until
+    Omarchy 4.6 moved it to omasnap, which prints nothing, so every look at
+    the screen failed."""
+    env = desktop_env()
+    stamp = time.strftime("%Y-%m-%d_%H-%M-%S") + f"-{time.time_ns() % 1000:03d}"
+    if keep:
+        folder = Path(
+            os.environ.get("OMARCHY_SCREENSHOT_DIR")
+            or os.environ.get("XDG_PICTURES_DIR")
+            or Path.home() / "Pictures"
+        )
     else:
+        folder = Path(env.get("XDG_RUNTIME_DIR") or tempfile.gettempdir())
+        folder = folder / "omarchy-ai-screen"
+    path = folder / f"screenshot-{stamp}.png"
+    try:
+        folder.mkdir(parents=True, exist_ok=True, mode=0o755 if keep else 0o700)
+        if not keep:
+            for old in folder.glob("screenshot-*.png"):
+                if time.time() - old.stat().st_mtime > 600:
+                    old.unlink(missing_ok=True)
+        proc = subprocess.run(
+            ["grim", "-l", "1", str(path)],
+            capture_output=True, text=True, timeout=10, check=False, env=env,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        log.warning("screenshot capture failed: %s", error)
         return None
-    path = Path(path_str[0])
-    for _ in range(20):
-        if _valid_image(path):
-            return path
-        time.sleep(0.05)
-    size = path.stat().st_size if path.exists() else "missing"
-    log.warning("screenshot capture produced no valid image: path=%s size=%s", path, size)
-    return None
+    if proc.returncode != 0 or not _valid_image(path):
+        log.warning("screenshot capture failed: %s", (proc.stderr or "no valid image").strip()[:200])
+        return None
+    return path
 
 
 def _prepare_image(path: Path) -> bytes:

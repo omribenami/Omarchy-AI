@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -131,6 +132,18 @@ def _resolve_cast_target(target: str | None) -> tuple[str | None, ActionResult |
     (ambiguous match, no match, or multiple candidates needing a pick)."""
     from ...display import registry
 
+    if target and not _looks_like_address(target):
+        from .. import naming
+
+        # A TV adb already knows needs no network search (up to 8 s).
+        named = [
+            d
+            for d in registry.known()
+            if naming.covered(target, [d["name"], *d["aliases"]])
+        ]
+        if len(named) == 1:
+            return f"{named[0]['address']}:5555", None
+
     devices = registry.get_or_refresh()
     live = [d for d in devices if d["status"] in ("online", "connecting", "connected")]
 
@@ -154,8 +167,8 @@ def _resolve_cast_target(target: str | None) -> tuple[str | None, ActionResult |
                 names = ", ".join(d["name"] for d in devices)
                 return None, ActionResult(
                     False,
-                    f"no TV named '{target}' found on the network right now. Available: {names}. "
-                    "Call start_casting again with one of these names as the target.",
+                    f"no TV named '{target}' found on the network right now; it may be switched off. Others: {names}. "
+                    "Tell the user and ask. Do not cast to one of the others unless they choose it.",
                 )
             return None, ActionResult(
                 False,
@@ -202,25 +215,54 @@ def list_cast_targets(args: dict) -> ActionResult:
 
 
 def start_casting(args: dict) -> ActionResult:
-    from ...display import session
-
-    try:
-        with session.locked():
-            return _start_casting(args)
-    except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
-        log.exception("casting operation failed")
-        return ActionResult(False, f"casting failed: {exc}")
-
-
-def _start_casting(args: dict) -> ActionResult:
-    from ...display import registry, tv_overlay, session
+    from ...display import session, tv_overlay
 
     tv_overlay.show_and_track()
     tv_addr, err = _resolve_cast_target((args.get("target") or "").strip() or None)
     if err is not None:
         return err
     assert tv_addr is not None
+    try:
+        try:
+            with session.locked():
+                return _start_casting(tv_addr)
+        except session.Busy:
+            # The same TV: wait for that cast and report how it ended.
+            # Another: the newest request wins.
+            if session.starting() != tv_addr.split(":")[0]:
+                session.cancel()
+            with session.locked(wait=60):
+                return _start_casting(tv_addr)
+    except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        log.exception("casting operation failed")
+        return ActionResult(False, f"casting failed: {exc}")
+
+
+def _wake(tv_addr: str) -> str | None:
+    """Wakes a sleeping TV; what is in the way if it cannot show a picture.
+    Launched on a sleeping TV, the receiver crashed as its sound started and
+    the cast never connected."""
+    shell = ["adb", "-s", tv_addr, "shell"]
+    r = _run(
+        [*shell, "getprop sys.shutdown_backlight; dumpsys power | grep mWakefulness="],
+        timeout=8,
+    )
+    if r.ok and r.message.splitlines()[:1] == ["1"]:
+        return (
+            "its light is switched off (projector standby). Turn the projector on with the smart-home tool, "
+            "then call start_casting again"
+        )
+    if r.ok and "mWakefulness=" in r.message and "=Awake" not in r.message:
+        _run([*shell, "input", "keyevent", "KEYCODE_WAKEUP"], timeout=8)
+        time.sleep(2)
+    return None
+
+
+def _start_casting(tv_addr: str) -> ActionResult:
+    from ...display import registry, tv_overlay, session
+
     host = tv_addr.split(":")[0]
+    session.set_starting(host)
     previous = session.target()
     if (
         session.active()
@@ -246,6 +288,9 @@ def _start_casting(args: dict) -> ActionResult:
     r = _run(["adb", "-s", tv_addr, "get-state"], timeout=5)
     if not r.ok or r.message.strip() != "device":
         return failed(f"receiver ADB is not ready: {r.message}")
+
+    if blocked := _wake(tv_addr):
+        return failed(f"{tv_addr}: {blocked}")
 
     # Validate the new target before interrupting an existing mirror.
     if previous:
@@ -294,9 +339,10 @@ def _start_casting(args: dict) -> ActionResult:
             "-s",
             tv_addr,
             "shell",
+            # Not -W: it waited 6 s for the projector's first drawing, while
+            # the relay keeps the offer until the receiver is there.
             "am",
             "start",
-            "-W",
             "-n",
             "ai.omarchy.receiver/.MainActivity",
             "--es",
@@ -307,6 +353,10 @@ def _start_casting(args: dict) -> ActionResult:
     )
     if not r.ok or "Error:" in r.message or "Exception" in r.message:
         return failed(f"could not launch receiver: {r.message}")
+    if session.cancelled():
+        time.sleep(1)  # the app is still opening
+        _leave_receiver(tv_addr)
+        return failed("casting was stopped before it connected")
     try:
         session.start(
             [
@@ -320,7 +370,7 @@ def _start_casting(args: dict) -> ActionResult:
             host,
         )
         connected, detail = session.wait_connected()
-        if not connected and session.active():
+        if not connected and session.active() and not session.cancelled():
             # The sender restarts itself (Restart=on-failure) when its first
             # signaling try fails: 2026-10-29 21:14 it was reconnecting as this
             # wait ran out, the user was told mirroring failed, and a
@@ -333,6 +383,7 @@ def _start_casting(args: dict) -> ActionResult:
             connected, detail = session.wait_connected()
         if not connected:
             session.stop()
+            _leave_receiver(tv_addr)
             return failed(f"casting failed: {detail}")
     except (OSError, RuntimeError, subprocess.SubprocessError):
         session.stop()
@@ -343,18 +394,41 @@ def _start_casting(args: dict) -> ActionResult:
     tv_overlay.select(host)
     time.sleep(0.8)
     tv_overlay.hide_tracking()
-    return ActionResult(True, f"casting connected to the TV at {tv_addr}")
+    note = ""
+    from .desktop import _screen_locked
+
+    if _screen_locked():
+        note = "; this computer is locked, so the TV shows its lock screen until it is unlocked"
+    return ActionResult(True, f"casting connected to the TV at {tv_addr}{note}")
+
+
+def _leave_receiver(tv_addr: str) -> None:
+    """Back to what the TV showed before the cast, if the receiver is still in front."""
+    shell = ["adb", "-s", tv_addr, "shell"]
+    r = _run(
+        [
+            *shell,
+            "dumpsys activity activities | grep -m1 -E 'mResumedActivity|topResumedActivity'",
+        ],
+        timeout=8,
+    )
+    if r.ok and "ai.omarchy.receiver/.MainActivity" in r.message:
+        _run([*shell, "input", "keyevent", "BACK"], timeout=8)
 
 
 def stop_casting(args: dict) -> ActionResult:
     from ...display import registry, tv_overlay, session
 
     try:
-        with session.locked():
+        if session.starting():
+            session.cancel()
+        with session.locked(wait=20):
             host = session.target()
             session.stop()
             if host:
                 registry.mark_disconnected(host)
+                _leave_receiver(f"{host}:5555")
+                _in_background(_update_receiver, f"{host}:5555")
             tv_overlay.hide_tracking()
             return ActionResult(True, "casting stopped")
     except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
@@ -455,9 +529,32 @@ def _ensure_receiver_apk_built() -> ActionResult:
     # latent bug in this function since before today's changes, just
     # never exercised because the APK already existed every time this
     # ran before now.
-    build = [str(gradlew), "assembleDebug"]
+    # --no-daemon, in-process Kotlin: they stayed behind with over 1 GB.
+    build = [
+        str(gradlew),
+        "--no-daemon",
+        "-Pkotlin.compiler.execution.strategy=in-process",
+        "assembleDebug",
+    ]
     if shutil.which("mise"):
         build = ["mise", "exec", "--", *build]
+    if shutil.which("systemd-run"):
+        # Out of the assistant's own cgroup: there it ran with the CPU and
+        # memory kept for her voice, which broke up.
+        build = [
+            "systemd-run",
+            "--user",
+            "--scope",
+            "--quiet",
+            "--collect",
+            "--slice=background.slice",
+            "-p",
+            "CPUWeight=20",
+            "nice",
+            "-n",
+            "15",
+            *build,
+        ]
     r = _run(build, timeout=300, cwd=str(gradlew.parent))
     if not r.ok or not _APK_PATH.exists():
         return ActionResult(False, f"building the receiver APK failed: {r.message}")
@@ -491,7 +588,8 @@ def _install_or_update_receiver(adb_addr: str) -> ActionResult:
             return ActionResult(
                 False, "installed receiver version is unknown; skipping installation"
             )
-    if local_version == installed_version:
+    # "<commit>-<source digest>": a new commit alone is not a new receiver.
+    if local_version.split("-")[-1] == (installed_version or "").split("-")[-1]:
         return ActionResult(
             True, f"receiver on {adb_addr} is already up to date (v{installed_version})"
         )
@@ -542,13 +640,33 @@ def _install_or_update_receiver(adb_addr: str) -> ActionResult:
 
 
 def _ensure_receiver_current(adb_addr: str) -> None:
-    """Best-effort version check/update run before every cast starts, so a
-    cast never silently runs against a stale receiver build. Never blocks
-    or fails casting on its own account -- same fire-and-forget policy as
-    _discover_androidtv_devices. The common case (already up to date) stays
-    fast: a source-fingerprint hash plus one dumpsys read; the rebuild/
-    reinstall cost is only paid when something's actually stale."""
+    """Installs the receiver on a TV that lacks it, before a cast. One that
+    has it casts with what it has and is updated once the cast ends: a build
+    took two minutes and held up the cast. Never fails casting."""
+    if _installed_receiver_version(adb_addr) is None:
+        _update_receiver(adb_addr)
+
+
+_background = threading.Lock()
+
+
+def _in_background(work, *args) -> None:
+    def run() -> None:
+        with _background:
+            work(*args)
+
+    threading.Thread(target=run, daemon=True, name="receiver-update").start()
+
+
+def _update_receiver(adb_addr: str) -> None:
+    from ...display import session
+
     try:
+        built = _ensure_receiver_apk_built()
+        if built.ok and session.starting():
+            return  # a new cast began meanwhile; an install would end it
+        if built.ok and session.target():
+            return
         r = _install_or_update_receiver(adb_addr)
         if not r.ok:
             log.warning("receiver version check/update on %s: %s", adb_addr, r.message)

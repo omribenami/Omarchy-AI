@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import socket
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -28,6 +29,37 @@ class SessionTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'operation is in progress'):
                 with session.locked():
                     pass
+
+    def cast_in_progress(self, host):
+        """A cast to `host` that is still connecting, as another caller runs it."""
+        def work():
+            with session.locked():
+                session.set_starting(host)
+                held.set()
+                while not session.cancelled() and not done.is_set():
+                    time.sleep(.01)
+        held, done = threading.Event(), threading.Event()
+        thread = threading.Thread(target=work)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(done.set)
+        held.wait(2)
+
+    def test_stop_and_a_cast_to_another_tv_end_one_still_connecting(self):
+        from omarchy_ai.display import registry, tv_overlay
+        from omarchy_ai.execution.actions import casting
+        from omarchy_ai.execution.actions.base import ActionResult
+
+        with (patch.object(tv_overlay, 'show_and_track'), patch.object(tv_overlay, 'hide_tracking'),
+              patch.object(session, 'active', return_value=False), patch.object(registry, 'mark_disconnected'),
+              patch.object(casting, '_resolve_cast_target', return_value=('192.0.2.30:5555', None)),
+              patch.object(casting, '_start_casting', return_value=ActionResult(True, 'on')) as start):
+            self.cast_in_progress('192.0.2.20')
+            self.assertTrue(casting.stop_casting({}).ok)
+            self.assertFalse(session.cancelled())
+            self.cast_in_progress('192.0.2.20')
+            self.assertTrue(casting.start_casting({'target': 'projector'}).ok)
+            start.assert_called_once_with('192.0.2.30:5555')
 
     def test_alive_sender_is_not_connection_success(self):
         session.write_state('starting')
@@ -87,6 +119,15 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNotNone(relay.pending_offer)
             await asyncio.sleep(.05)
             self.assertIsNone(relay.pending_offer)
+            async with websockets.connect(url) as sender:
+                # The receiver connects twice as it launches: both get the offer.
+                await sender.send(json.dumps({'role': 'sender'}))
+                await sender.send(json.dumps({'type': 'offer', 'sdp': 'twice'}))
+                for _ in range(2):
+                    async with websockets.connect(url) as viewer:
+                        await viewer.send(json.dumps({'role': 'viewer'}))
+                        self.assertEqual(json.loads(await asyncio.wait_for(viewer.recv(), 2))['sdp'], 'twice')
+            await asyncio.sleep(.05)
             async with websockets.connect(url) as viewer, websockets.connect(url) as sender:
                 await viewer.send(json.dumps({'role': 'viewer'}))
                 await sender.send(json.dumps({'role': 'sender'}))

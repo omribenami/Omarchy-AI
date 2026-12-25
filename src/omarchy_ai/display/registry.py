@@ -77,20 +77,7 @@ def refresh() -> list[dict]:
     seen_addresses = {d["address"] for d in seen}
 
     now = time.time()
-    for d in seen:
-        existing = _devices.get(d["address"])
-        if existing is not None:
-            # Don't let a concurrent mDNS pass flicker an active
-            # connect/session back to "online" -- just refresh the name in
-            # case it changed (e.g. the user renamed the device).
-            _rename(existing, d["name"])
-            existing["last_seen"] = now
-            if existing["status"] not in _ACTIVE_STATUSES:
-                existing["status"] = "online"
-            continue
-        _devices[d["address"]] = {
-            "name": d["name"], "address": d["address"], "status": "online", "last_seen": now, "aliases": [],
-        }
+    _merge(seen, now)
 
     for addr, dev in _devices.items():
         if addr not in seen_addresses and dev["status"] not in _ACTIVE_STATUSES:
@@ -105,6 +92,36 @@ def refresh() -> list[dict]:
 
     _last_refresh = now
     return snapshot()
+
+
+def known() -> list[dict]:
+    """The TVs adb already knows, live now, without the seconds an mDNS pass
+    takes. They are merged into the registry; it stays due for a refresh."""
+    seen = discovery.known_adb_devices()
+    _merge(seen, time.time())
+    addresses = {d["address"] for d in seen}
+    return [d for d in snapshot() if d["address"] in addresses]
+
+
+def _merge(seen: list[dict], now: float) -> None:
+    for d in seen:
+        existing = _devices.get(d["address"])
+        if existing is not None:
+            # Don't let a concurrent mDNS pass flicker an active
+            # connect/session back to "online" -- just refresh the name in
+            # case it changed (e.g. the user renamed the device).
+            _rename(existing, d["name"])
+            for alias in d.get("aliases") or []:
+                if alias not in existing["aliases"]:
+                    existing["aliases"].append(alias)
+            existing["last_seen"] = now
+            if existing["status"] not in _ACTIVE_STATUSES:
+                existing["status"] = "online"
+            continue
+        _devices[d["address"]] = {
+            "name": d["name"], "address": d["address"], "status": "online", "last_seen": now,
+            "aliases": list(d.get("aliases") or []),
+        }
 
 
 def snapshot() -> list[dict]:
