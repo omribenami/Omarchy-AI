@@ -122,7 +122,7 @@ def ask_tap(name: str, args: dict, why: str, sources: list[str]) -> ActionResult
                     and time.time() - float(a.get("created") or 0) < SAME_CARD_SECONDS), None)
     if waiting is not None:
         return ActionResult(False, (
-            f"NOT run: {name} is already waiting for the user's tap on the card in the chat ({why}). Do not call "
+            f"NOT run: {name} is already waiting for the user's tap on the card in the chat{WHERE} ({why}). Do not call "
             "it again: tell the user once, briefly, that it waits for their tap, then go on."), harness=True)
     fields = [{"label": k.replace("_", " ").capitalize(),
                "value": (v if isinstance(v, str) else json.dumps(v, ensure_ascii=False))[:4000]}
@@ -139,7 +139,7 @@ def ask_tap(name: str, args: dict, why: str, sources: list[str]) -> ActionResult
                                          "text": f"{title}? {why}", "expires_at": expires,
                                          "action": {"id": aid, "title": title, "service": "tool", "method": name,
                                                     "fields": fields}})
-            how = ("A card with Send is in the chat: the user's tap on it runs this, or the owner's own clear spoken "
+            how = (f"A card with Send is in the chat{WHERE}: the user's tap on it runs this, or the owner's own clear spoken "
                    "yes while they are recognized (it is heard directly; you need not pass it on).")
         else:
             how = "There is no chat to put its card in, so it cannot run from here; the user can do it themselves."
@@ -156,7 +156,7 @@ def ask_tap(name: str, args: dict, why: str, sources: list[str]) -> ActionResult
                                      "expires_at": expires,
                                      "action": {"id": aid, "title": title, "service": "tool", "method": name,
                                                 "fields": fields}})
-        how = ("A card with Send is in the chat: the user's tap on it runs this, or the owner's own clear spoken "
+        how = (f"A card with Send is in the chat{WHERE}: the user's tap on it runs this, or the owner's own clear spoken "
                "yes while they are recognized (it is heard directly; you need not pass it on). task_respond "
                "cannot approve it.")
     else:
@@ -166,6 +166,10 @@ def ask_tap(name: str, args: dict, why: str, sources: list[str]) -> ActionResult
         f"NOT run: {name} came after untrusted content in this conversation ({came}), and {why}. {how} Tell "
         "the user in one or two sentences what it would do and why it waits for them, as given here (do not "
         "claim the content supplied a target unless this says so). Do not retry it another way."), harness=True)
+
+
+# The phone shows approval cards only in text chat.
+WHERE = " (on the phone it is under 'Text with Omarchy', not on the call screen: say so)"
 
 
 def _to_user(why: str) -> str:

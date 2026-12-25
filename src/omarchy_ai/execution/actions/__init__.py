@@ -218,6 +218,14 @@ def say_aloud(args: dict) -> ActionResult:
     if not isinstance(message, str) or not message.strip():
         return ActionResult(False, "Give the message to say aloud.")
     host = satellite.display_speaker()
+    from ...core import conversations
+
+    if host and satellite.speaking_here(host, conversations.CURRENT.get()):
+        return ActionResult(
+            False,
+            "You are already talking on that speaker: say the message yourself in your reply, "
+            "once. Do not call say_aloud again for it.",
+        )
     if not host or not satellite.reachable(host):
         return ActionResult(False, "Voice PE unavailable. No announcement queued.")
     entry = {

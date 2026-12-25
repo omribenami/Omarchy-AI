@@ -279,6 +279,13 @@ class Config:
     # volume, play/pause, fullscreen) from the transcript the moment the
     # user pauses, instead of waiting for Gemini's turn (voice/jev_fast.py).
     jev_fast_path: bool = True
+    # Early actions (voice/early.py): a second, streaming recognizer hears the
+    # user while they talk, and a clear, easily undone command runs before
+    # they finish. The models are AI Gateway transcription models; the second
+    # one takes over when the first cannot be reached.
+    early_actions: bool = True
+    early_model: str = "microsoft/mai-transcribe-2-streaming"
+    early_fallback_model: str = "google/gemini-3.5-transcribe-live"
     # Jev picks tools (execution/catalog.py): the live model is declared its
     # ~20 most used tools plus use_tool; Jev chooses from the rest. False
     # declares all tools directly again.
@@ -503,10 +510,12 @@ class Config:
     satellite_talk_channel: int = 0
     satellite_wake_channel: int = 1
     satellite_wake_gain: float = 4.0
-    # 2: the wake word is also looked for on the first channel shifted by
-    # half a frame (40 ms), by a model of its own; the word wakes her on
-    # either. One more model's CPU for words the frame boundaries cut. 1: off.
+    # N: the wake word is also looked for on the first channel cut 1/N,
+    # 2/N... of a frame (80 ms) later, each by a model of its own; the word
+    # wakes her on any. One more model's CPU each for words the frame
+    # boundaries cut (2: 40 ms; 4: 20, 40, 60 ms). 1: off.
     satellite_wake_phases: int = 1
+    satellite_wake_phases_2: int | None = None  # the second satellite's own, when set
     # Two-channel device (Voice PE): a wake word that arrived quieter than
     # this on the second channel (frame RMS, the true loudness) is ignored:
     # a video or TV far away, raised by the chip's auto gain, scored 0.84 and
@@ -537,10 +546,16 @@ class Config:
     # at the device; after the wake word the bar is satellite_near_share of
     # how loud the word itself arrived (whoever called from across the room
     # is heard from there), never under satellite_near_min. While she speaks
-    # the bar is satellite_near_barge times higher. 0: no gate.
+    # the bar is satellite_near_barge times higher. 0: no gate. Scale the threshold with
+    # the wake word's level so distant speech can pass.
     satellite_near_gate: float = 0.0
-    satellite_near_share: float = 0.3
-    satellite_near_min: float = 100.0
+    satellite_near_share: float = 0.4
+    satellite_near_min: float = 12.0
+    # The near gate's bar follows the user through a conversation (AdaptiveGate):
+    # learned from what it lets through, and opened under the bar by speech the
+    # speech detector hears right after her turn. False: the fixed bars above.
+    satellite_adaptive_gate: bool = False
+    satellite_adaptive_gate_2: bool | None = None  # the second satellite's own, when set
     satellite_near_barge: float = 2.0
     satellite_near_gate_2: float | None = None  # the second satellite's own, when set
     # A folder for recordings of the satellite's microphone, for tuning its

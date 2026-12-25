@@ -28,7 +28,7 @@ from .tv_mic import Receiver as TvMicReceiver
 from .live import build_session_config, LiveSession
 from .prompt_version import resolve_prompt_version
 from .echo_cancel import EchoCancellation
-from . import escalation, extensions, fallback, speaker_id, switchboard
+from . import early, escalation, extensions, fallback, speaker_id, switchboard
 
 log = logging.getLogger("omarchy_ai.voice.gemini")
 
@@ -69,9 +69,11 @@ class _ToolResponse(TypedDict):
 # 2.6s, start_casting 2.5s, list_commands 1.7s (Jev ranking), update check
 # ~0.9s. Fast chained steps (focus_window -> type_text) stay BLOCKING: the
 # next call depends on seeing the previous result.
+TYPED_SECONDS = 20  # an Enter this soon after type_text sends what was typed
 NON_BLOCKING_ACTIONS = {
     "desktop_task",
     "browser_task",
+    "web_search",
     "run_mission",
     "describe_screen",
     "open_browser",
@@ -117,7 +119,8 @@ _LAST_ACTED: dict[str, float] = {}
 # Output buffering for pw-play (see _play_audio). 40ms plus a lock-step
 # writer produced audible gaps/clicks on this 2-core machine under load.
 PLAYBACK_LATENCY = "100ms"
-PLAYBACK_LEAD = 0.3
+# Allow for stalls of up to 0.7 s under load.
+PLAYBACK_LEAD = 0.9
 
 # Gemini Live closes the whole session with websocket code 1007 when a
 # function response is too large. A connected service can return hundreds of
@@ -538,7 +541,19 @@ class GeminiLiveSession:
         self._requests: dict = {}
         self._call_request: dict = {}
         self._last_call_at = 0.0  # monotonic start of her latest tool call
+        self._typed_at = float("-inf")  # when type_text last typed something
         self._last_audio_at = 0.0
+        self._said_recently: dict[
+            str, float
+        ] = {}  # announcement text -> when it was said
+        self.model_heard_start_at = self.model_heard_end_at = (
+            0.0  # server voice_activity (monotonic)
+        )
+        # Speech the server detected, and how much of it it transcribed: a start with no words
+        # after it is the model not hearing (gemini-3.8-live, reported since 2026-11-20).
+        self.model_speech = {"starts": 0, "transcribed": 0}
+        self._speech_untranscribed = False
+        self._replied_at = 0.0  # monotonic: her latest reply began
         # Her latest words: output transcription with text in it. Audio alone,
         # or a turn that completes empty, is not her telling the user anything.
         self._last_words_at = 0.0
@@ -576,6 +591,8 @@ class GeminiLiveSession:
         self._escalated_tasks: list[str] = []
         self._turns_told = 0
         self._gemini_inflight = []  # (tool, args, monotonic start) of Gemini's recent calls
+        # Early actions (voice/early.py): what runs while the user still talks.
+        self._ear = early.Ear(self)
         # Unbacked-claim guard (voice/escalation.py): a reply that says it is
         # being done when no tool that acts ran for the user's latest words.
         self._executed = []  # (tool that ran, its args, monotonic time it returned)
@@ -645,6 +662,20 @@ class GeminiLiveSession:
                     from ..core import usage
 
                     usage.gemini(self._audit_session, self.config.gemini_model, used)
+                if (activity := getattr(message, "voice_activity", None)) is not None:
+                    # The server's own speech detection (sent on 3.x models): when the model
+                    # took speech to start and end, whether or not a transcript followed.
+                    kind = str(getattr(activity, "voice_activity_type", "") or "")
+                    if kind.endswith("ACTIVITY_START"):
+                        self.model_heard_start_at = time.monotonic()
+                        self.model_speech["starts"] += 1
+                        self._speech_untranscribed = True
+                        if time.monotonic() - self._last_loud_at < 3.0:
+                            self._splice_armed = (
+                                True  # its start can come after a short word ended
+                            )
+                    elif kind.endswith("ACTIVITY_END"):
+                        self.model_heard_end_at = time.monotonic()
                 if message.tool_call_cancellation:
                     self._cancelled.update(message.tool_call_cancellation.ids or [])
                     from ..execution.browser_jev import cancel_browser_tasks
@@ -692,6 +723,9 @@ class GeminiLiveSession:
                             )
                             del self._words[:-200]
                         if role == "user":
+                            if self._speech_untranscribed:
+                                self._speech_untranscribed = False
+                                self.model_speech["transcribed"] += 1
                             if not self._turn_open:
                                 self._turn_id, self._turn_open = logs.new_id(), True
                             self._last_user_speech = time.monotonic()
@@ -929,6 +963,8 @@ class GeminiLiveSession:
                 await self._check_dispute()
                 continue
             tool, args, evidence = decision
+            if self._ear.did(tool, args):
+                continue  # it ran while the user was still talking
             # Gemini sometimes gets there first (real: 00:40:40.57 Gemini vs
             # 00:40:41.14 Jev, and the window move ran twice). Never repeat it.
             recent = [
@@ -1065,13 +1101,13 @@ class GeminiLiveSession:
 
     def _jev_already(self, call):
         """A response for Gemini's call if Jev just handled this request."""
-        done = self._jev_done
-        if not done or time.monotonic() - done[2] > self.JEV_DEDUPE_SECONDS:
-            return None
         return self._jev_already_named(call.name, dict(call.args or {}))
 
     def _jev_already_named(self, name: str, given: dict):
         """_jev_already for a tool by name: a use_tool call is checked as the tool it resolved to."""
+        early_message = self._ear.take(name, given)
+        if early_message is not None:
+            return {"ok": True, "message": early_message}
         done = self._jev_done
         if not done or time.monotonic() - done[2] > self.JEV_DEDUPE_SECONDS:
             return None
@@ -1899,6 +1935,20 @@ class GeminiLiveSession:
                 self._input_guard.taint.mark(
                     source, json.dumps(entry, ensure_ascii=False, default=str)
                 )
+            if entry is not None and entry.get("proactive") == "announcement":
+                # Suppress repeated announcements to break feedback loops.
+                said = str(entry.get("detail") or "").strip()
+                now = time.monotonic()
+                self._said_recently = {
+                    k: t for k, t in self._said_recently.items() if now - t < 300
+                }
+                if said in self._said_recently:
+                    log.info(
+                        "Announcement dropped as a repeat: session=%s",
+                        self._audit_session,
+                    )
+                    continue
+                self._said_recently[said] = now
             if entry is not None and entry.get("proactive"):
                 # Something she starts herself from the house's state
                 # (core/proactive.py): a greeting, or an offer acted on only on a yes.
@@ -2578,6 +2628,7 @@ class GeminiLiveSession:
         if (
             acted
             or (self._jev_done and self._jev_done[2] >= since)
+            or self._ear.ran_since(since)
             or self._fast_judging
             or (self._proactive_task_turn and self._proactive_task_turn in groups[-1])
             or not self._escalator.claimable(time.monotonic())
@@ -3163,7 +3214,7 @@ class GeminiLiveSession:
             self,
             self._input_guard,
             name,
-            args,
+            self._ear.brief(name, args),
             execute=execute,
             tag=call_id,
             guarded=guarded,
@@ -3187,6 +3238,10 @@ class GeminiLiveSession:
                 else "the owner's recognized voice",
             )
             return unlock_screen_for_paired_phone()
+        if name == "web_search":
+            found = self._ear.searched(args)
+            if found is not None:
+                return found
         return run_action(name, args)
 
     # The focused window is only a note in the action log, so it never holds
@@ -3339,6 +3394,10 @@ class GeminiLiveSession:
         request = request or ctx.request
         if not request.strip():
             return None
+        # Repeated tool calls must not rerun the replacement for this request.
+        if (ctx.request, tool, other) == getattr(self, "_replaced_last", None):
+            return None
+        self._replaced_last = (ctx.request, tool, other)
         built = await asyncio.to_thread(
             catalog.build_args,
             target,
@@ -3392,6 +3451,23 @@ class GeminiLiveSession:
             "description", ""
         )
         verdict = await asyncio.to_thread(self._switchboard.review, name, args, ctx)
+        if (
+            verdict.evidence.get("replace_with")
+            and verdict.evidence.get("route") == "execute"
+            and verdict.evidence.get("matches", 0) >= 0.5
+            and name == "press_key"
+            and str(args.get("key") or "").casefold() in ("return", "enter")
+            and not args.get("modifiers")
+            and time.monotonic() - self._typed_at < TYPED_SECONDS
+        ):
+            # Enter should submit the field just filled in the browser.
+            verdict = switchboard.Verdict(
+                "execute",
+                name,
+                dict(args),
+                evidence={**verdict.evidence, "ends_typing": True},
+                ms=verdict.ms,
+            )
         log.info(
             "Switchboard: call=%s name=%s decision=%s%s evidence=%s (%.0fms)",
             call.id,
@@ -3656,6 +3732,8 @@ class GeminiLiveSession:
                     )
                 ) is not None:
                     ran, ran_args, result = "run_skill", {}, started
+            if ran == "type_text" and result.ok:
+                self._typed_at = time.monotonic()
             message = result.message
             response = {
                 "ok": result.ok,
@@ -3875,6 +3953,7 @@ class GeminiLiveSession:
 
     def _replied(self) -> None:
         self._input_guard.assistant_replied()
+        self._replied_at = time.monotonic()
         if self._spliced_at:
             log.info(
                 "Stuck-turn guard: reply %.1fs after the silence splice",
@@ -3893,10 +3972,19 @@ class GeminiLiveSession:
         loud = rms >= self._splice_abort_rms
         self._loud_run = self._loud_run + 1 if loud else 0
         if self._loud_run >= self.SPLICE_ABORT_FRAMES and not speaking:
-            # The user talking (again): wait for them to stop first.
+            # The user talking (again): wait for them to stop first. On a model that reports
+            # its own speech detection, loudness it did not take for speech since her last
+            # reply (a door, a cough, the room) is not a turn left unanswered: forcing one
+            # made her repeat an answer twice and reconnect.
             self._speech_levels.append(rms)
-            self._last_loud_at, self._splice_armed, self._splice_until = now, True, 0.0
+            self._last_loud_at, self._splice_until = now, 0.0
             self._force_close_at = 0.0
+            if (
+                not self.model_speech["starts"]
+                or self.model_heard_start_at > self._replied_at
+                or self._last_user_speech > self._replied_at
+            ):
+                self._splice_armed = True
             return None
         if self._splice_until:
             if now < self._splice_until:
@@ -4262,6 +4350,13 @@ class GeminiLiveSession:
             )
 
     def _gate(self, chunk: bytes, rms: float, now: float) -> list[bytes]:
+        """Chunks to send for this mic frame; the early ear hears the same ones."""
+        parts = self._gated(chunk, rms, now)
+        for part in parts:
+            self._ear.hear(part)
+        return parts
+
+    def _gated(self, chunk: bytes, rms: float, now: float) -> list[bytes]:
         """Chunks to send for this mic frame (silence while she speaks)."""
         speaking = now < self._playback_until + self.ECHO_TAIL_SECONDS
         if self._voices is not None:
@@ -4553,6 +4648,8 @@ class GeminiLiveSession:
                             workers.append(self._visuals())
                         if self.config.jev_fast_path:
                             workers.append(self._fast_path())
+                        if self.config.early_actions:
+                            workers.append(self._ear.run())
                         if catalog.routing(self.config) in catalog.SHORTLISTED:
                             from ..execution import tool_index
 

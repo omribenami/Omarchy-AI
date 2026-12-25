@@ -3,7 +3,11 @@ import unittest
 import numpy as np
 
 import no_live_desktop  # noqa: F401 -- run alone too: no real notification, push or desktop command
-from omarchy_ai.voice.satellite import TalkGain, level_summary
+import json
+import tempfile
+from pathlib import Path
+
+from omarchy_ai.voice.satellite import RoomLevels, TalkGain, level_summary
 
 
 class LevelSummaryTests(unittest.TestCase):
@@ -24,6 +28,28 @@ class LevelSummaryTests(unittest.TestCase):
 
     def test_no_frames(self):
         self.assertEqual(level_summary([], 120.0, 300.0), "frames=0")
+
+
+class RoomLevelsTests(unittest.TestCase):
+    def test_one_mean_per_second_written_when_the_second_ends(self):
+        with tempfile.TemporaryDirectory() as folder:
+            levels = RoomLevels("10.0.0.9", Path(folder))
+            for at, rms in ((100.1, 4.0), (100.6, 6.0), (101.2, 18.0), (101.7, 16.0)):
+                levels.add(rms, at)
+            data = json.loads(levels.path.read_text())
+            self.assertEqual(data["host"], "10.0.0.9")
+            self.assertEqual(data["levels"], [[100, 5.0]])   # second 101 is still open
+            levels.add(3.0, 102.0)
+            self.assertEqual(json.loads(levels.path.read_text())["levels"], [[100, 5.0], [101, 17.0]])
+
+    def test_keeps_only_the_last_minute(self):
+        with tempfile.TemporaryDirectory() as folder:
+            levels = RoomLevels("h", Path(folder))
+            for second in range(200):
+                levels.add(1.0, float(second))
+            kept = json.loads(levels.path.read_text())["levels"]
+            self.assertEqual(len(kept), 60)
+            self.assertEqual(kept[-1][0], 198)
 
 
 def _rms(samples) -> float:

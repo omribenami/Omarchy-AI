@@ -993,6 +993,8 @@ async function start() {
     }
     peer.ontrack = (e) => {
       if (pc !== peer) return;
+      // Keep a quarter second in hand: a short stall on the computer is then not heard.
+      if ('jitterBufferTarget' in e.receiver) e.receiver.jitterBufferTarget = 250;
       const stream = e.streams[0] || new MediaStream([e.track]);
       remoteAudio.srcObject = stream;
       remoteAudio.volume = 1;

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import faulthandler
+import gc
 import json
 import logging
 import signal
@@ -48,6 +49,8 @@ class OmaDaemon:
         # needed. start() itself is a no-op returning None when
         # config.phone_bridge_enabled is off.
         self._phone_server = phone_server.start(self.config)
+        if self._phone_server is not None:
+            phone_server.warm_up(self.config)
         # Heartbeat results waiting for a conversation (see _on_agenda_result).
         self._pending_announcements = []
         self._session = None
@@ -251,6 +254,12 @@ class OmaDaemon:
             if self.config.heartbeat_enabled:
                 self._heart_beat_at = time.monotonic()
                 heart = asyncio.create_task(heartbeat())
+        # What is loaded by now stays: kept out of garbage collection, whose full
+        # passes otherwise stop every thread, her voice included (70 ms idle).
+        gc.collect()
+        gc.freeze()
+        from ..voice import priority
+        priority.start()
         if health.active:
             log.warning("safe mode: scheduled actions, watches, task resume, handover and update checks are off")
         else:
@@ -455,6 +464,13 @@ def main() -> None:
     # Tools in tools.WORKER_TOOLS run in killable worker processes (execution/runner.py).
     from ..execution import runner
     runner.use_workers()
+    # What works beside a call runs outside this process, whose one Python
+    # lock her voice needs: the wake-word models and browser tasks.
+    from ..execution import browser_jev, browser_process
+    from ..voice import wake_process
+    wake_process.enabled = True
+    browser_jev.host = browser_process.Host()
+    threading.Thread(target=browser_jev.host.start, name="browser-helper-start", daemon=True).start()
     # A page the assistant's browser already shows is not data leaving it
     # (execution/provenance.py _already_open).
     from ..execution import provenance

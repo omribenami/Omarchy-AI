@@ -29,6 +29,13 @@ first conversation needs them. A file may define either of:
         works as in heard(); a chat that cannot reconnect ends its session,
         and the next message opens a new one, which asks live_connect().
 
+    early_devices()
+        What an early action (voice/early.py) may switch while the user is
+        still talking: a list of {"name": what the user calls it, "actions":
+        {"on" | "off" | "play" | "pause": (tool, arguments)}}. List only
+        what is easily undone and safe to repeat. Runs in a worker thread at
+        the first words of each request, so it must answer from memory.
+
 They are local to this machine, like user tools (~/.config/omarchy-ai/tools),
 and never part of this repository. A file that does not import, and a hook
 that raises anything but fallback.Reconnect, is logged and skipped: an
@@ -125,6 +132,20 @@ def live_session(config, model: str, live_config: dict, regular):
     else (or if that one cannot be entered) the one `regular()` gives."""
     override = live_connect(config, model, live_config)
     return regular() if override is None else _guarded(override, regular)
+
+
+def early_devices() -> list[dict]:
+    found: list[dict] = []
+    for module in modules():
+        hook = getattr(module, "early_devices", None)
+        try:
+            found += [
+                {"name": str(d["name"]), "actions": dict(d["actions"])}
+                for d in (hook() if hook else None) or []
+            ]
+        except Exception:  # noqa: BLE001
+            log.exception("Voice extension %s failed in early_devices", module.__name__)
+    return found
 
 
 async def heard(session, text: str) -> bool:

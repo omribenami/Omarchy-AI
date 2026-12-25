@@ -474,7 +474,7 @@ class OverlayStateTests(unittest.TestCase):
             if seconds > 0.01:
                 sleeps.append(round(seconds, 2))
             await real_sleep(0)
-        with patch.object(gemini_live.asyncio, "sleep", fake_sleep):
+        with patch.object(gemini_live.asyncio, "sleep", fake_sleep), patch.object(gemini_live, "PLAYBACK_LEAD", 0.3):
             asyncio.run(run())
         self.assertEqual(len(writes), 3)
         # Old code slept 0.2 s after EVERY chunk, draining the pipe to empty
@@ -850,6 +850,27 @@ class StuckTurnGuardTests(unittest.TestCase):
         s._replied()
         self.assertEqual(s._gate(self.frame(1), 1500.0, 105.0), [self.frame(1)])
         self.assertEqual(s._splices, 0)
+
+    def test_noise_the_model_did_not_take_for_speech_does_not_reopen_her_answered_turn(self):
+        # Background noise after a reply must not trigger another answer.
+        s = self.session()
+        s.model_speech["starts"], s.model_heard_start_at = 1, 99.0
+        s._replied()
+        s._replied_at = 100.5
+        for i in range(s.SPLICE_ABORT_FRAMES + 2):
+            s._gate(self.frame(i), 5000.0, 101.0 + i * .02)
+        self.assertFalse(s._splice_armed)
+        self.assertEqual(s._gate(self.frame(1), 1500.0, 101.0 + s.SPLICE_AFTER_SECONDS + 1), [self.frame(1)])
+        self.assertEqual(s._splices, 0)
+
+    def test_speech_the_model_detected_after_her_answer_still_arms_the_guard(self):
+        s = self.session()
+        s.model_speech["starts"] = 1
+        s._replied()
+        s._replied_at, s.model_heard_start_at = 100.5, 101.1
+        for i in range(s.SPLICE_ABORT_FRAMES + 2):
+            s._gate(self.frame(i), 5000.0, 101.0 + i * .02)
+        self.assertTrue(s._splice_armed)
 
     def test_the_user_talking_again_ends_the_splice_but_a_click_does_not(self):
         s = self.session()

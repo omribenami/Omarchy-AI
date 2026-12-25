@@ -45,7 +45,9 @@ from ..config import CONFIG_DIR, Config
 from . import cast_audio, flux_pairing, flux_settings, presence, wake_models
 from ..execution import runner
 from ..execution.actions import run_action, unlock_screen_for_paired_phone
-from ..execution import approval_pin, vision
+from ..execution import approval_pin
+from ..execution.desktop_env import desktop_env
+from ..voice import priority
 from ..voice.live import build_session_config
 
 log = logging.getLogger("omarchy_ai.phone.server")
@@ -60,10 +62,27 @@ _PAIR_TOKEN_PATH = _CERT_DIR / "pending_pair_token.json"
 _SESSIONS_PATH = _CERT_DIR / "paired_sessions.json"
 _SESSION_COOKIE = "omarchy_session"
 _PAIR_TOKEN_TTL_SECONDS = 300  # 5 minutes — long enough to scan, short enough that a stale QR left on screen isn't a standing risk
-_SESSION_MAX_AGE_SECONDS = 365 * 24 * 3600  # pairing should survive phone restarts; revoke explicitly instead
+_SESSION_MAX_AGE_SECONDS = (
+    365 * 24 * 3600
+)  # pairing should survive phone restarts; revoke explicitly instead
 _mirror_lock = threading.Lock()
 _mirror_on = False
 _mirror_started_at: float | None = None
+
+
+def _mirror_frame() -> bytes:
+    # Omasnap's save mode creates a file per frame and may print no path.
+    # Keep private desktop frames in memory for the entire stream.
+    result = subprocess.run(
+        ["nice", "-n", "10", "grim", "-t", "png", "-l", "2", "-"],
+        capture_output=True,
+        check=True,
+        timeout=4,
+        env=desktop_env(),
+    )
+    if not result.stdout.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError("grim did not return a PNG")
+    return result.stdout
 
 
 def _write_json_0600(path: Path, data: dict | list) -> None:
@@ -82,13 +101,17 @@ def _write_json_0600(path: Path, data: dict | list) -> None:
         raise
 
 
-def _new_session_cookie(device: str | None = None, name: str | None = None, person: str | None = None) -> str:
+def _new_session_cookie(
+    device: str | None = None, name: str | None = None, person: str | None = None
+) -> str:
     """Records a new paired session and returns its Set-Cookie value. A Flux
     pairing keeps the phone's device id (and Flux's name for it), a QR
     pairing made for someone keeps their key: core/identities.py."""
     session_id = secrets.token_urlsafe(32)
     sessions = load_sessions()
-    sessions.append({"id": session_id, "device": device, "name": name, "person": person})
+    sessions.append(
+        {"id": session_id, "device": device, "name": name, "person": person}
+    )
     _write_json_0600(_SESSIONS_PATH, sessions)
     cookie = http.cookies.SimpleCookie()
     cookie[_SESSION_COOKIE] = session_id
@@ -111,13 +134,25 @@ def mint_pairing_token(config: Config, person: str | None = None) -> dict:
     phone that scans it belongs to (core/identities.py)."""
     token = secrets.token_urlsafe(24)
     expires_at = time.time() + _PAIR_TOKEN_TTL_SECONDS
-    _write_json_0600(_PAIR_TOKEN_PATH, {"token": token, "expires_at": expires_at, "used": False, "person": person})
+    _write_json_0600(
+        _PAIR_TOKEN_PATH,
+        {"token": token, "expires_at": expires_at, "used": False, "person": person},
+    )
     ip = _primary_lan_ip() or "127.0.0.1"
     lan_url = f"https://{ip}:{config.phone_bridge_port}/pair?token={token}"
     tail_ip, _ = _tailscale_address()
-    tail_url = f"https://{tail_ip}:{config.phone_bridge_port}/pair?token={token}" if tail_ip else None
-    return {"token": token, "url": tail_url or lan_url, "lan_url": lan_url,
-            "tailscale_url": tail_url, "expires_at": expires_at}
+    tail_url = (
+        f"https://{tail_ip}:{config.phone_bridge_port}/pair?token={token}"
+        if tail_ip
+        else None
+    )
+    return {
+        "token": token,
+        "url": tail_url or lan_url,
+        "lan_url": lan_url,
+        "tailscale_url": tail_url,
+        "expires_at": expires_at,
+    }
 
 
 def load_sessions() -> list[dict]:
@@ -134,8 +169,15 @@ def load_sessions() -> list[dict]:
         if isinstance(entry, str):
             entry = {"id": entry}
         if isinstance(entry, dict) and isinstance(entry.get("id"), str) and entry["id"]:
-            out.append({"id": entry["id"], **{k: entry.get(k) if isinstance(entry.get(k), str) else None
-                                              for k in ("device", "name", "person")}})
+            out.append(
+                {
+                    "id": entry["id"],
+                    **{
+                        k: entry.get(k) if isinstance(entry.get(k), str) else None
+                        for k in ("device", "name", "person")
+                    },
+                }
+            )
     return out
 
 
@@ -149,7 +191,14 @@ def session_for_cookie(raw_cookie: str) -> dict | None:
     morsel = jar.get(_SESSION_COOKIE)
     if morsel is None:
         return None
-    return next((s for s in load_sessions() if secrets.compare_digest(s["id"].encode(), morsel.value.encode())), None)
+    return next(
+        (
+            s
+            for s in load_sessions()
+            if secrets.compare_digest(s["id"].encode(), morsel.value.encode())
+        ),
+        None,
+    )
 
 
 def session_device(raw_cookie: str) -> str | None:
@@ -162,6 +211,7 @@ def identity_for_cookie(raw_cookie: str):
     """Who a paired phone's request comes from (core/identities.py): the
     session's person is certain, for the whole session; nobody otherwise."""
     from ..core import identities
+
     person = identities.person_for_session(session_for_cookie(raw_cookie))
     return identities.Identity(person, "phone") if person else identities.Identity()
 
@@ -197,19 +247,25 @@ def _primary_lan_ip() -> str | None:
 def _tailscale_address() -> tuple[str | None, str | None]:
     """Discover a running tailnet without requiring it for LAN operation."""
     try:
-        result = subprocess.run(["tailscale", "status", "--json"],
-                                capture_output=True, text=True, timeout=3)
+        result = subprocess.run(
+            ["tailscale", "status", "--json"], capture_output=True, text=True, timeout=3
+        )
         if result.returncode:
             return None, None
         status = json.loads(result.stdout)
         if status.get("BackendState") != "Running":
             return None, None
         node = status.get("Self") or {}
-        addresses = [str(ipaddress.ip_address(ip)) for ip in node.get("TailscaleIPs", [])]
+        addresses = [
+            str(ipaddress.ip_address(ip)) for ip in node.get("TailscaleIPs", [])
+        ]
         ipv4 = next((ip for ip in addresses if ":" not in ip), None)
         dns = node.get("DNSName", "").rstrip(".")
         # Only validated hostnames go into OpenSSL's extension expression.
-        if not dns or any(c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-" for c in dns):
+        if not dns or any(
+            c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-"
+            for c in dns
+        ):
             dns = None
         return ipv4, dns
     except (OSError, subprocess.TimeoutExpired, ValueError, TypeError):
@@ -218,7 +274,9 @@ def _tailscale_address() -> tuple[str | None, str | None]:
 
 def _bridge_addresses() -> list[str]:
     """Addresses a companion should try: local Wi-Fi, then Tailscale."""
-    return list(dict.fromkeys(ip for ip in (_primary_lan_ip(), _tailscale_address()[0]) if ip))
+    return list(
+        dict.fromkeys(ip for ip in (_primary_lan_ip(), _tailscale_address()[0]) if ip)
+    )
 
 
 def _ensure_self_signed_cert() -> tuple[str, str] | None:
@@ -246,7 +304,9 @@ def _ensure_self_signed_cert() -> tuple[str, str] | None:
     and address changes.
     """
     if shutil.which("openssl") is None:
-        log.warning("phone bridge: openssl not found, cannot generate a TLS cert — staying on plain HTTP (mic access will fail)")
+        log.warning(
+            "phone bridge: openssl not found, cannot generate a TLS cert — staying on plain HTTP (mic access will fail)"
+        )
         return None
     ip = _primary_lan_ip()
     tail_ip, tail_dns = _tailscale_address()
@@ -262,17 +322,33 @@ def _ensure_self_signed_cert() -> tuple[str, str] | None:
         pass
     r = subprocess.run(
         [
-            "openssl", "req", "-x509", "-nodes",
-            *(["-key", str(_KEY_PATH)] if _KEY_PATH.is_file()
-              else ["-newkey", "rsa:2048", "-keyout", str(_KEY_PATH)]),
-            "-out", str(_CERT_PATH),
-            "-days", "3650", "-subj", "/CN=omarchy-phone-bridge",
-            "-addext", san,
+            "openssl",
+            "req",
+            "-x509",
+            "-nodes",
+            *(
+                ["-key", str(_KEY_PATH)]
+                if _KEY_PATH.is_file()
+                else ["-newkey", "rsa:2048", "-keyout", str(_KEY_PATH)]
+            ),
+            "-out",
+            str(_CERT_PATH),
+            "-days",
+            "3650",
+            "-subj",
+            "/CN=omarchy-phone-bridge",
+            "-addext",
+            san,
         ],
-        capture_output=True, text=True, timeout=15,
+        capture_output=True,
+        text=True,
+        timeout=15,
     )
     if r.returncode != 0:
-        log.warning("phone bridge: cert generation failed (%s), staying on plain HTTP", r.stderr.strip()[:300])
+        log.warning(
+            "phone bridge: cert generation failed (%s), staying on plain HTTP",
+            r.stderr.strip()[:300],
+        )
         return None
     try:
         _KEY_PATH.chmod(0o600)
@@ -289,25 +365,38 @@ def _read_api_key(config: Config) -> str:
 # The phone's own tool (execution/dispatch.py: the registry, plus each
 # surface's own), declared to the phone's OpenAI call only.
 SHARE_FILE_TOOL = {
-    "type": "function", "name": "share_file",
-    "description": ("Attach one existing desktop file to this phone chat when the user asks you to send, "
-                    "share, or give them that file in this chat. Use the exact absolute path and do not claim it was sent "
-                    "unless this tool succeeds. To their phone or device, via Flux, to Downloads, or when they "
-                    "cannot download from the chat: send_to_phone instead."),
-    "parameters": {"type": "object", "properties": {
-        "path": {"type": "string", "description": "Absolute path of the existing desktop file."},
-        "label": {"type": "string", "description": "Optional short caption."},
-    }, "required": ["path"]},
+    "type": "function",
+    "name": "share_file",
+    "description": (
+        "Attach one existing desktop file to this phone chat when the user asks you to send, "
+        "share, or give them that file in this chat. Use the exact absolute path and do not claim it was sent "
+        "unless this tool succeeds. To their phone or device, via Flux, to Downloads, or when they "
+        "cannot download from the chat: send_to_phone instead."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "path": {
+                "type": "string",
+                "description": "Absolute path of the existing desktop file.",
+            },
+            "label": {"type": "string", "description": "Optional short caption."},
+        },
+        "required": ["path"],
+    },
 }
 
 
-def _relay_offer(config: Config, offer_sdp: str, conversation: str = "", identity=None) -> str:
+def _relay_offer(
+    config: Config, offer_sdp: str, conversation: str = "", identity=None
+) -> str:
     """POSTs the browser's SDP offer to OpenAI (server-side, real key) and
     returns the answer SDP — same request shape as the desktop LiveSession,
     built from the same build_session_config so the two can't drift.
     `identity`: who the phone belongs to (identity_for_cookie)."""
     if config.provider == "gemini":
         from .gemini import relay_offer
+
         return relay_offer(config, offer_sdp, conversation, identity)
     from ..voice.prompt_version import prompt_surface
 
@@ -315,9 +404,13 @@ def _relay_offer(config: Config, offer_sdp: str, conversation: str = "", identit
         session_config = build_session_config(config)
     if identity is not None and identity.person:
         from ..core import identities
-        session_config["instructions"] += "\n\nWHO IS SPEAKING: " + identities.describe(identity)
+
+        session_config["instructions"] += "\n\nWHO IS SPEAKING: " + identities.describe(
+            identity
+        )
     # Where the user is: the phone, not at this computer (core/origin.py).
     from ..core import origin
+
     where = origin.describe({**origin.current(conversation or None), "person": None})
     if where:
         session_config["instructions"] += "\n\nWHERE THE USER IS: " + where
@@ -349,59 +442,111 @@ def pending_approvals() -> dict:
     change_preview, the same one the voice assistant explains from)."""
     from ..runtime.service import change_preview, get_runtime
     from ..runtime.task import WAITING_APPROVAL, request_text
+
     items = []
     get_runtime().tidy_approvals()  # never list one that expired or no longer needs asking
     for task in get_runtime().store.list(20):
         request = task.pending_approval
         if task.status != WAITING_APPROVAL or not request:
             continue
-        items.append({"task_id": task.id, "goal": request_text(task.goal)[:600], "fingerprint": request.get("fingerprint"),
-                      "kind": request.get("kind"), "subject": str(request.get("subject", ""))[:2000],
-                      "risk": request.get("risk"), "reasons": request.get("reasons", []),
-                      "preview": change_preview(task.workspace)})
+        items.append(
+            {
+                "task_id": task.id,
+                "goal": request_text(task.goal)[:600],
+                "fingerprint": request.get("fingerprint"),
+                "kind": request.get("kind"),
+                "subject": str(request.get("subject", ""))[:2000],
+                "risk": request.get("risk"),
+                "reasons": request.get("reasons", []),
+                "preview": change_preview(task.workspace),
+            }
+        )
     # A tool the assistant wants to install waits for the user too (2026-09-30:
     # the user looked for it on the phone and it was only on the desktop).
     from ..execution import user_tools
+
     for request in user_tools.pending_install_requests():
-        items.append({"task_id": f"{_TOOL_INSTALL}{request['id']}", "goal": f"Install the assistant tool {request['name']}",
-                      "fingerprint": request["id"], "kind": "tool-install", "subject": f"install tool {request['name']}",
-                      "risk": "ELEVATED", "reasons": [request["summary"][:300]], "preview": None})
+        items.append(
+            {
+                "task_id": f"{_TOOL_INSTALL}{request['id']}",
+                "goal": f"Install the assistant tool {request['name']}",
+                "fingerprint": request["id"],
+                "kind": "tool-install",
+                "subject": f"install tool {request['name']}",
+                "risk": "ELEVATED",
+                "reasons": [request["summary"][:300]],
+                "preview": None,
+            }
+        )
     # A worker's question often is an approval in words ("approve sending this
     # email?", 2026-09-30), so the phone lists them beside the approvals.
     from ..runtime.task import WAITING_USER, request_text
-    questions = [{"task_id": task.id, "goal": request_text(task.goal)[:600], "question": str(task.question or "")[:3000]}
-                 for task in get_runtime().store.list(20) if task.status == WAITING_USER and task.question]
+
+    questions = [
+        {
+            "task_id": task.id,
+            "goal": request_text(task.goal)[:600],
+            "question": str(task.question or "")[:3000],
+        }
+        for task in get_runtime().store.list(20)
+        if task.status == WAITING_USER and task.question
+    ]
     from ..execution import flux_approve
-    return {"approvals": items, "questions": questions, "pin": approval_pin.status(),
-            "fingerprint": bool(items) and flux_approve.available()}
+
+    return {
+        "approvals": items,
+        "questions": questions,
+        "pin": approval_pin.status(),
+        "fingerprint": bool(items) and flux_approve.available(),
+    }
 
 
 def conversation_get(path: str, query: dict) -> tuple[int, dict]:
     """The phone's conversation list, one conversation, or the one a
     notification is about (core/conversations.py)."""
     from ..core import conversations
+
     if path == "/api/conversations":
         return 200, conversations.summaries()
-    rest = path[len("/api/conversations/"):]
+    rest = path[len("/api/conversations/") :]
     if rest == "for-notification":
         cid = conversations.for_notification((query.get("title") or [""])[0])
-        return (200, {"id": cid}) if cid else (404, {"error": "no conversation for that notification"})
+        return (
+            (200, {"id": cid})
+            if cid
+            else (404, {"error": "no conversation for that notification"})
+        )
     conv = conversations.get(rest)
     if conv is None:
         return 404, {"error": "no such conversation"}
     from ..execution import flux_approve
+
     return 200, {**conv, "fingerprint": flux_approve.available()}
 
 
 def answer_question(data) -> tuple[int, dict]:
     """The paired phone answers a task's question (Yes, No, or its own words)."""
     from ..runtime.service import get_runtime
-    if (not isinstance(data, dict) or not isinstance(data.get("task_id"), str)
-            or not isinstance(data.get("answer"), str) or not data["answer"].strip()):
+
+    if (
+        not isinstance(data, dict)
+        or not isinstance(data.get("task_id"), str)
+        or not isinstance(data.get("answer"), str)
+        or not data["answer"].strip()
+    ):
         return 400, {"ok": False, "message": "expected {task_id, answer}"}
-    result = get_runtime().respond(data["task_id"], answer=data["answer"].strip()[:2000], channel="phone")
-    log.info("phone bridge: task %s answered from the phone: %s", data["task_id"], result.get("message"))
-    return (200 if result.get("ok") else 409), {"ok": bool(result.get("ok")), "message": result.get("message", "")}
+    result = get_runtime().respond(
+        data["task_id"], answer=data["answer"].strip()[:2000], channel="phone"
+    )
+    log.info(
+        "phone bridge: task %s answered from the phone: %s",
+        data["task_id"],
+        result.get("message"),
+    )
+    return (200 if result.get("ok") else 409), {
+        "ok": bool(result.get("ok")),
+        "message": result.get("message", ""),
+    }
 
 
 def respond_approval(data: dict) -> tuple[int, dict]:
@@ -411,11 +556,20 @@ def respond_approval(data: dict) -> tuple[int, dict]:
     it may approve HIGH risk too; BLOCKED never reaches approval at all."""
     from ..runtime.service import get_runtime
     from ..runtime.task import WAITING_APPROVAL
-    task_id, fingerprint, approve = data.get("task_id"), data.get("fingerprint"), data.get("approve")
+
+    task_id, fingerprint, approve = (
+        data.get("task_id"),
+        data.get("fingerprint"),
+        data.get("approve"),
+    )
     if not isinstance(task_id, str) or not task_id or not isinstance(approve, bool):
-        return 400, {"ok": False, "message": "expected {task_id, fingerprint, approve, pin}"}
+        return 400, {
+            "ok": False,
+            "message": "expected {task_id, fingerprint, approve, pin}",
+        }
     if task_id.startswith(_TOOL_INSTALL):
         from ..execution import user_tools
+
         request = _install_request(task_id)
         if request is None:
             return 409, {"ok": False, "message": "that install is no longer waiting"}
@@ -423,21 +577,43 @@ def respond_approval(data: dict) -> tuple[int, dict]:
             ok, reason = approval_pin.verify(data.get("pin") or "")
             if not ok:
                 return 403, {"ok": False, "message": reason}
-        user_tools.decide_install(request["id"], approve, f"{'approved' if approve else 'declined'} on the phone")
-        return 200, {"ok": True, "message": "Installing it." if approve else "Not installing it."}
+        user_tools.decide_install(
+            request["id"],
+            approve,
+            f"{'approved' if approve else 'declined'} on the phone",
+        )
+        return 200, {
+            "ok": True,
+            "message": "Installing it." if approve else "Not installing it.",
+        }
     runtime = get_runtime()
     task = runtime.store.load(task_id)
-    if (not task or task.status != WAITING_APPROVAL
-            or (task.pending_approval or {}).get("fingerprint") != fingerprint):
-        return 409, {"ok": False, "message": "that request is no longer waiting (already answered or changed)"}
+    if (
+        not task
+        or task.status != WAITING_APPROVAL
+        or (task.pending_approval or {}).get("fingerprint") != fingerprint
+    ):
+        return 409, {
+            "ok": False,
+            "message": "that request is no longer waiting (already answered or changed)",
+        }
     if approve:
         ok, reason = approval_pin.verify(data.get("pin") or "")
         if not ok:
-            log.warning("phone bridge: approval of task %s refused: %s", task_id, reason)
+            log.warning(
+                "phone bridge: approval of task %s refused: %s", task_id, reason
+            )
             return 403, {"ok": False, "message": reason}
-    log.info("phone bridge: task %s %s from the phone", task_id, "approved" if approve else "denied")
+    log.info(
+        "phone bridge: task %s %s from the phone",
+        task_id,
+        "approved" if approve else "denied",
+    )
     result = runtime.respond(task_id, approve=approve, channel="phone")
-    return (200 if result.get("ok") else 409), {"ok": bool(result.get("ok")), "message": result.get("message", "")}
+    return (200 if result.get("ok") else 409), {
+        "ok": bool(result.get("ok")),
+        "message": result.get("message", ""),
+    }
 
 
 _TOOL_INSTALL = "tool-install:"
@@ -445,38 +621,68 @@ _TOOL_INSTALL = "tool-install:"
 
 def _install_request(task_id: str) -> dict | None:
     from ..execution import user_tools
-    rid = task_id[len(_TOOL_INSTALL):]
-    return next((r for r in user_tools.pending_install_requests() if r["id"] == rid), None)
+
+    rid = task_id[len(_TOOL_INSTALL) :]
+    return next(
+        (r for r in user_tools.pending_install_requests() if r["id"] == rid), None
+    )
 
 
 def _fingerprint_install(request: dict) -> None:
     """The fingerprint prompt for a waiting tool install; its signed answer decides it."""
     from ..execution import flux_approve, user_tools
-    ok, reason = flux_approve.request(f"Install the assistant tool {request['name']}", by="omarchy",
-                                      why=str(request.get("description") or request.get("reason") or
-                                              "A new tool for the assistant is waiting for your approval."))
+
+    ok, reason = flux_approve.request(
+        f"Install the assistant tool {request['name']}",
+        by="omarchy",
+        why=str(
+            request.get("description")
+            or request.get("reason")
+            or "A new tool for the assistant is waiting for your approval."
+        ),
+    )
     log.info("phone bridge: tool install %s: fingerprint %s", request["name"], reason)
     if ok is not None:
-        user_tools.decide_install(request["id"], ok, f"{'approved' if ok else 'declined'} with a fingerprint on the phone")
+        user_tools.decide_install(
+            request["id"],
+            ok,
+            f"{'approved' if ok else 'declined'} with a fingerprint on the phone",
+        )
 
 
 def fingerprint_approval(data) -> tuple[int, dict]:
     """Send the Flux fingerprint prompt for the request the phone showed.
     Nothing is approved here: only the signed fingerprint answer approves."""
     from ..runtime.service import get_runtime
-    if not isinstance(data, dict) or not isinstance(data.get("task_id"), str) or not data["task_id"]:
+
+    if (
+        not isinstance(data, dict)
+        or not isinstance(data.get("task_id"), str)
+        or not data["task_id"]
+    ):
         return 400, {"ok": False, "message": "expected {task_id, fingerprint}"}
     if data["task_id"].startswith(_TOOL_INSTALL):
         from ..execution import flux_approve
+
         request = _install_request(data["task_id"])
         if request is None:
             return 409, {"ok": False, "message": "that install is no longer waiting"}
         if not flux_approve.available():
-            return 409, {"ok": False, "message": "No phone is set up for fingerprint approval (Flux)."}
-        threading.Thread(target=_fingerprint_install, args=(request,), daemon=True).start()
+            return 409, {
+                "ok": False,
+                "message": "No phone is set up for fingerprint approval (Flux).",
+            }
+        threading.Thread(
+            target=_fingerprint_install, args=(request,), daemon=True
+        ).start()
         return 200, {"ok": True, "message": "Sent the fingerprint prompt to the phone."}
-    result = get_runtime().ask_fingerprint(data["task_id"], data.get("fingerprint") or None)
-    return (200 if result.get("ok") else 409), {"ok": bool(result.get("ok")), "message": result.get("message", "")}
+    result = get_runtime().ask_fingerprint(
+        data["task_id"], data.get("fingerprint") or None
+    )
+    return (200 if result.get("ok") else 409), {
+        "ok": bool(result.get("ok")),
+        "message": result.get("message", ""),
+    }
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -488,7 +694,10 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _send_json(self, status: int, payload: dict) -> None:
         from ..execution.passwords import redact_value
-        body = json.dumps(redact_value(payload)).encode()  # no saved secret reaches the phone
+
+        body = json.dumps(
+            redact_value(payload)
+        ).encode()  # no saved secret reaches the phone
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -520,8 +729,12 @@ class _Handler(BaseHTTPRequestHandler):
             return
         filename = urllib.parse.quote(str(meta.get("name") or "file"), safe="")
         self.send_response(200)
-        self.send_header("Content-Type", str(meta.get("mime") or "application/octet-stream"))
-        self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{filename}")
+        self.send_header(
+            "Content-Type", str(meta.get("mime") or "application/octet-stream")
+        )
+        self.send_header(
+            "Content-Disposition", f"attachment; filename*=UTF-8''{filename}"
+        )
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", "private, no-store")
         self.send_header("Content-Length", str(len(body)))
@@ -539,25 +752,42 @@ class _Handler(BaseHTTPRequestHandler):
         # present but doesn't match any paired session" from "matches
         # fine" -- three different real causes, three different fixes.
         if not raw_cookie:
-            log.info("phone bridge: GET %s from %s -- no Cookie header at all (UA: %s)",
-                      self.path, self.address_string(), self.headers.get("User-Agent", "?"))
+            log.info(
+                "phone bridge: GET %s from %s -- no Cookie header at all (UA: %s)",
+                self.path,
+                self.address_string(),
+                self.headers.get("User-Agent", "?"),
+            )
         jar = http.cookies.SimpleCookie()
         try:
             jar.load(raw_cookie)
         except http.cookies.CookieError:
-            log.info("phone bridge: GET %s from %s -- Cookie header present but unparseable: %r",
-                      self.path, self.address_string(), raw_cookie)
+            log.info(
+                "phone bridge: GET %s from %s -- Cookie header present but unparseable: %r",
+                self.path,
+                self.address_string(),
+                raw_cookie,
+            )
             return False
         morsel = jar.get(_SESSION_COOKIE)
         if morsel is None:
             if raw_cookie:
-                log.info("phone bridge: GET %s from %s -- Cookie header present but no %s in it: %r",
-                          self.path, self.address_string(), _SESSION_COOKIE, raw_cookie)
+                log.info(
+                    "phone bridge: GET %s from %s -- Cookie header present but no %s in it: %r",
+                    self.path,
+                    self.address_string(),
+                    _SESSION_COOKIE,
+                    raw_cookie,
+                )
             return False
         sessions = load_sessions()
         if morsel.value not in {s["id"] for s in sessions}:
-            log.info("phone bridge: GET %s from %s -- session id present but not in paired_sessions.json (%d paired)",
-                      self.path, self.address_string(), len(sessions))
+            log.info(
+                "phone bridge: GET %s from %s -- session id present but not in paired_sessions.json (%d paired)",
+                self.path,
+                self.address_string(),
+                len(sessions),
+            )
             return False
         presence.seen()
         return True
@@ -566,8 +796,11 @@ class _Handler(BaseHTTPRequestHandler):
         """The TV voice link (voice/tv_voice.py): the TV app's microphone in, her speech out,
         on this connection until it closes."""
         from ..voice import tv_voice
+
         host = self.client_address[0]
-        if not tv_voice.authorized(self.config, host, self.headers.get("X-Omarchy-TV-Key", "")):
+        if not tv_voice.authorized(
+            self.config, host, self.headers.get("X-Omarchy-TV-Key", "")
+        ):
             log.warning("phone bridge: TV voice link refused for %s", host)
             self._send_json(403, {"error": "not allowed"})
             return
@@ -596,6 +829,7 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send_json(403, {"error": "not paired"})
                 return
             from ..core import conversations
+
             prefix, aid = path.rsplit("/attachments/", 1)
             cid = prefix.removeprefix("/api/conversations/")
             found = conversations.attachment(cid, aid)
@@ -609,7 +843,9 @@ class _Handler(BaseHTTPRequestHandler):
             if not self._is_paired():
                 self._send_json(403, {"error": "not paired"})
                 return
-            self._send_json(*conversation_get(path, urllib.parse.parse_qs(parsed.query)))
+            self._send_json(
+                *conversation_get(path, urllib.parse.parse_qs(parsed.query))
+            )
             return
 
         if path == "/api/addresses":
@@ -638,30 +874,55 @@ class _Handler(BaseHTTPRequestHandler):
 
         if path == "/mirror/status":
             if not self._is_paired():
-                self._send_json(403, {"error": "not paired"}); return
+                self._send_json(403, {"error": "not paired"})
+                return
             with _mirror_lock:
-                self._send_json(200, {"on": _mirror_on, "started_at": _mirror_started_at})
+                self._send_json(
+                    200, {"on": _mirror_on, "started_at": _mirror_started_at}
+                )
             return
 
         if path == "/mirror/stream":
             if not self._is_paired():
-                self._send_json(403, {"error": "not paired"}); return
+                self._send_json(403, {"error": "not paired"})
+                return
             self.send_response(200)
-            self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+            self.send_header(
+                "Content-Type", "multipart/x-mixed-replace; boundary=frame"
+            )
             self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+            self.send_header("Connection", "close")
+            self.close_connection = True
             self.end_headers()
+            failures = 0
             try:
                 while True:
                     with _mirror_lock:
                         if not _mirror_on:
                             break
-                    image = vision._capture()
-                    if image is None:
-                        time.sleep(.3); continue
-                    body = image.read_bytes()
-                    self.wfile.write(b"--frame\r\nContent-Type: image/png\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body + b"\r\n")
+                    try:
+                        body = _mirror_frame()
+                    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                        failures += 1
+                        if failures == 3:
+                            log.warning(
+                                "phone mirror stopped after three capture failures: %s",
+                                exc,
+                            )
+                            break
+                        time.sleep(0.3)
+                        continue
+                    failures = 0
+                    self.wfile.write(
+                        b"--frame\r\nContent-Type: image/png\r\nContent-Length: "
+                        + str(len(body)).encode()
+                        + b"\r\n\r\n"
+                        + body
+                        + b"\r\n"
+                    )
                     self.wfile.flush()
-                    time.sleep(.15)
+                    # Each picture costs most of a CPU core: fewer during a call.
+                    time.sleep(0.6 if priority.in_call() else 0.15)
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
             return
@@ -684,7 +945,9 @@ class _Handler(BaseHTTPRequestHandler):
                 if path == "/api/wake":
                     self._send_json(200, wake_models.describe(self.config))
                     return
-                target = wake_models.files(self.config).get(path.removeprefix("/api/wake/").removesuffix(".onnx"))
+                target = wake_models.files(self.config).get(
+                    path.removeprefix("/api/wake/").removesuffix(".onnx")
+                )
             except (FileNotFoundError, ValueError) as exc:
                 self._send_json(404, {"error": str(exc)})
                 return
@@ -701,7 +964,14 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send_json(403, {"error": "not paired"})
                 return
             from ..display import registry, session
-            self._send_json(200, {"tvs": registry.get_or_refresh(), "casting": session.target() if session.active() else None})
+
+            self._send_json(
+                200,
+                {
+                    "tvs": registry.get_or_refresh(),
+                    "casting": session.target() if session.active() else None,
+                },
+            )
             return
 
         if path == "/api/flux/challenge":
@@ -709,7 +979,13 @@ class _Handler(BaseHTTPRequestHandler):
             if not _CERT_PATH.is_file():
                 self._send_json(503, {"error": "no TLS certificate"})
                 return
-            self._send_json(200, {"nonce": flux_pairing.new_challenge(), "key": flux_pairing.key_pin(_CERT_PATH)})
+            self._send_json(
+                200,
+                {
+                    "nonce": flux_pairing.new_challenge(),
+                    "key": flux_pairing.key_pin(_CERT_PATH),
+                },
+            )
             return
 
         if path == "/api/paired":
@@ -725,7 +1001,9 @@ class _Handler(BaseHTTPRequestHandler):
 
         if path in ("/", "/index.html"):
             if not self._is_paired():
-                self._send_file(_STATIC_DIR / "not_paired.html", "text/html; charset=utf-8")
+                self._send_file(
+                    _STATIC_DIR / "not_paired.html", "text/html; charset=utf-8"
+                )
                 return
             self._send_file(_STATIC_DIR / "index.html", "text/html; charset=utf-8")
             return
@@ -737,8 +1015,10 @@ class _Handler(BaseHTTPRequestHandler):
         candidate = (_STATIC_DIR / path.lstrip("/")).resolve()
         if candidate.is_file() and _STATIC_DIR in candidate.parents:
             content_type = {
-                ".png": "image/png", ".svg": "image/svg+xml",
-                ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
+                ".png": "image/png",
+                ".svg": "image/svg+xml",
+                ".js": "text/javascript; charset=utf-8",
+                ".css": "text/css; charset=utf-8",
             }.get(candidate.suffix, "application/octet-stream")
             self._send_file(candidate, content_type)
             return
@@ -759,22 +1039,48 @@ class _Handler(BaseHTTPRequestHandler):
         except ValueError:
             self._send_json(400, {"error": "bad request"})
             return
-        if _CERT_PATH.is_file() and flux_pairing.verify(
-            data.get("device"), data.get("nonce"), data.get("signature"), flux_pairing.key_pin(_CERT_PATH),
+        device = data.get("device")
+        nonce = data.get("nonce")
+        signature = data.get("signature")
+        if (
+            _CERT_PATH.is_file()
+            and isinstance(device, str)
+            and isinstance(nonce, str)
+            and isinstance(signature, str)
+            and flux_pairing.verify(
+                device,
+                nonce,
+                signature,
+                flux_pairing.key_pin(_CERT_PATH),
+            )
         ):
-            device = data.get("device")
-            log.info("phone bridge: Flux-paired phone %s accepted from %s", device, self.address_string())
-            name = next((str(d.get("name") or "") or None for d in flux_pairing.devices() if d["id"] == device), None)
+            log.info(
+                "phone bridge: Flux-paired phone %s accepted from %s",
+                device,
+                self.address_string(),
+            )
+            name = next(
+                (
+                    str(d.get("name") or "") or None
+                    for d in flux_pairing.devices()
+                    if d["id"] == device
+                ),
+                None,
+            )
             body = json.dumps({"ok": True}).encode()
             self.send_response(200)
-            self.send_header("Set-Cookie", _new_session_cookie(device=device, name=name))
+            self.send_header(
+                "Set-Cookie", _new_session_cookie(device=device, name=name)
+            )
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
             return
         log.warning("phone bridge: Flux pairing refused from %s", self.address_string())
-        self._send_json(403, {"error": "not a phone that Flux paired with this computer"})
+        self._send_json(
+            403, {"error": "not a phone that Flux paired with this computer"}
+        )
 
     def _handle_pair(self, query: dict) -> None:
         token = (query.get("token") or [""])[0]
@@ -801,8 +1107,13 @@ class _Handler(BaseHTTPRequestHandler):
             and time.time() < pending.get("expires_at", 0)
         )
         if not valid:
-            log.warning("phone bridge: pairing attempt rejected (bad/expired token) from %s", self.address_string())
-            self._send_file(_STATIC_DIR / "pair_failed.html", "text/html; charset=utf-8", status=403)
+            log.warning(
+                "phone bridge: pairing attempt rejected (bad/expired token) from %s",
+                self.address_string(),
+            )
+            self._send_file(
+                _STATIC_DIR / "pair_failed.html", "text/html; charset=utf-8", status=403
+            )
             return
 
         if not pending.get("used"):
@@ -812,18 +1123,28 @@ class _Handler(BaseHTTPRequestHandler):
         log.info("phone bridge: new pairing accepted from %s", self.address_string())
         person = pending.get("person")
         self.send_response(302)
-        self.send_header("Set-Cookie", _new_session_cookie(person=person if isinstance(person, str) else None))
+        self.send_header(
+            "Set-Cookie",
+            _new_session_cookie(person=person if isinstance(person, str) else None),
+        )
         self.send_header("Location", "/")
         self.send_header("Content-Length", "0")
         self.end_headers()
 
     def do_POST(self) -> None:  # noqa: N802 — stdlib method name
+        data: dict | None
         path = self.path.split("?", 1)[0]
         if path == "/api/flux/pair":
             # Unpaired by definition: this is how a Flux phone becomes paired.
             self._handle_flux_pair()
             return
-        if path in ("/api/cast", "/api/cast/stop", "/api/ask", "/api/flux/setting", "/api/approvals/context"):
+        if path in (
+            "/api/cast",
+            "/api/cast/stop",
+            "/api/ask",
+            "/api/flux/setting",
+            "/api/approvals/context",
+        ):
             if not self._is_paired():
                 self._send_json(403, {"error": "not paired"})
                 return
@@ -840,6 +1161,7 @@ class _Handler(BaseHTTPRequestHandler):
                 # Flux's fingerprint screen asks what a `sudo` request is about
                 # (execution/approval_context.py): the command, who runs it, why.
                 from ..execution import approval_context
+
                 try:
                     found = approval_context.sudo_context()
                 except Exception:  # noqa: BLE001 -- a description must never break an approval
@@ -849,13 +1171,18 @@ class _Handler(BaseHTTPRequestHandler):
                 # (the redacting filter reads the keyring once a minute; the
                 # first two real requests, 2026-10-05 22:06 and 22:11, were lost to it).
                 self._send_json(200, found or {"found": False})
-                log.info("phone bridge: approval context: %s", {k: found[k] for k in ("by", "request")} if found else None)
+                log.info(
+                    "phone bridge: approval context: %s",
+                    {k: found[k] for k in ("by", "request")} if found else None,
+                )
                 return
             if path == "/api/flux/setting":
                 # Flux's Omarchy button beside a feature that config.toml keeps
                 # off: the press on the paired phone is the request (flux_settings.py).
                 keys = data.get("keys")
-                ok, message = flux_settings.enable(keys if isinstance(keys, list) else [])
+                ok, message = flux_settings.enable(
+                    keys if isinstance(keys, list) else []
+                )
                 log.info("phone bridge: Flux setting %s: %s", keys, message)
                 self._send_json(200 if ok else 409, {"ok": ok, "message": message})
                 return
@@ -864,35 +1191,51 @@ class _Handler(BaseHTTPRequestHandler):
                 # this computer"): the Task Runtime plans it, asks approval where
                 # its permissions say so, and reports back like any other task.
                 from ..runtime.service import start_task
+
                 request = str(data.get("request") or "").strip()
                 if not request:
                     self._send_json(400, {"ok": False, "message": "request is empty"})
                     return
                 log.info("phone bridge: Flux asks Omarchy: %s", request[:200])
                 from ..core import identities
-                token = identities.set_current(identity_for_cookie(self.headers.get("Cookie", "")))
+
+                token = identities.set_current(
+                    identity_for_cookie(self.headers.get("Cookie", ""))
+                )
                 try:
                     result = start_task({"goal": request})
                 finally:
                     identities.reset_current(token)
             else:
                 target = str(data.get("target") or "").strip()
-                result = run_action("stop_casting", {}) if path.endswith("/stop") else run_action("start_casting", {"target": target})
-            self._send_json(200 if result.ok else 409, {"ok": result.ok, "message": result.message})
+                result = (
+                    run_action("stop_casting", {})
+                    if path.endswith("/stop")
+                    else run_action("start_casting", {"target": target})
+                )
+            self._send_json(
+                200 if result.ok else 409, {"ok": result.ok, "message": result.message}
+            )
             return
         if path in ("/mirror/start", "/mirror/stop"):
             if not self._is_paired():
-                self._send_json(403, {"error": "not paired"}); return
+                self._send_json(403, {"error": "not paired"})
+                return
             if path == "/mirror/start":
-                try: data = self._read_json_body()
-                except (json.JSONDecodeError, ValueError): data = {}
-                if data.get("consent") is not True:
-                    self._send_json(400, {"error": "explicit consent is required"}); return
+                try:
+                    data = self._read_json_body()
+                except (json.JSONDecodeError, ValueError):
+                    data = {}
+                if not isinstance(data, dict) or data.get("consent") is not True:
+                    self._send_json(400, {"error": "explicit consent is required"})
+                    return
             global _mirror_on, _mirror_started_at
             with _mirror_lock:
                 _mirror_on = path == "/mirror/start"
                 _mirror_started_at = time.time() if _mirror_on else None
-                self._send_json(200, {"on": _mirror_on, "started_at": _mirror_started_at})
+                self._send_json(
+                    200, {"on": _mirror_on, "started_at": _mirror_started_at}
+                )
             return
         if path == "/api/audio/pcm":
             if not self._is_paired():
@@ -904,10 +1247,10 @@ class _Handler(BaseHTTPRequestHandler):
                 if length <= 0 or length > 8192 or length % 2:
                     raise ValueError("invalid PCM length")
                 self.connection.settimeout(3)
-                data = self.rfile.read(length)
-                if len(data) != length:
+                pcm = self.rfile.read(length)
+                if len(pcm) != length:
                     raise ValueError("incomplete PCM")
-                cast_audio.send_pcm(data)
+                cast_audio.send_pcm(pcm)
                 self._send_json(200, {"ok": True})
             except ValueError as e:
                 self.close_connection = True
@@ -938,7 +1281,10 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send_json(403, {"error": "not paired"})
                 return
             from ..core import conversations
-            ok = conversations.delete(path[len("/api/conversations/"):-len("/delete")])
+
+            ok = conversations.delete(
+                path[len("/api/conversations/") : -len("/delete")]
+            )
             self._send_json(200 if ok else 404, {"ok": ok})
             return
         if path.startswith("/api/conversations/") and path.endswith("/fork"):
@@ -947,7 +1293,8 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send_json(403, {"error": "not paired"})
                 return
             from ..core import conversations
-            new = conversations.fork(path[len("/api/conversations/"):-len("/fork")])
+
+            new = conversations.fork(path[len("/api/conversations/") : -len("/fork")])
             if new:
                 self._send_json(200, {"id": new})
             else:
@@ -958,15 +1305,24 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send_json(403, {"error": "not paired"})
                 return
             from ..core import conversations
+
             length = int(self.headers.get("Content-Length", "0") or "0")
             if length <= 0 or length > conversations.MAX_ATTACHMENT_BYTES:
-                self._send_json(413, {"error": "attachment must be between 1 byte and 20 MB"})
+                self._send_json(
+                    413, {"error": "attachment must be between 1 byte and 20 MB"}
+                )
                 return
-            cid = path[len("/api/conversations/"):-len("/attachments")]
+            cid = path[len("/api/conversations/") : -len("/attachments")]
             try:
-                name = urllib.parse.unquote(self.headers.get("X-Omarchy-Filename", "file"))
-                meta = conversations.store_attachment(cid, name, self.headers.get("Content-Type", ""),
-                                                      self.rfile.read(length))
+                name = urllib.parse.unquote(
+                    self.headers.get("X-Omarchy-Filename", "file")
+                )
+                meta = conversations.store_attachment(
+                    cid,
+                    name,
+                    self.headers.get("Content-Type", ""),
+                    self.rfile.read(length),
+                )
             except KeyError:
                 self._send_json(404, {"error": "no such conversation"})
                 return
@@ -985,13 +1341,24 @@ class _Handler(BaseHTTPRequestHandler):
             except (json.JSONDecodeError, ValueError):
                 data = None
             from ..execution import decisions
+
             # {id, go}: Send or Cancel. {id, choice}: check, resend or drop one that may have been sent.
-            if (not isinstance(data, dict) or not isinstance(data.get("id"), str)
-                    or not (isinstance(data.get("go"), bool) or data.get("choice") in decisions.CHOICES)):
-                self._send_json(400, {"ok": False, "message": "expected {id, go} or {id, choice}"})
+            if (
+                not isinstance(data, dict)
+                or not isinstance(data.get("id"), str)
+                or not (
+                    isinstance(data.get("go"), bool)
+                    or data.get("choice") in decisions.CHOICES
+                )
+            ):
+                self._send_json(
+                    400, {"ok": False, "message": "expected {id, go} or {id, choice}"}
+                )
                 return
             if data.get("choice") in decisions.CHOICES:
-                ok, message = decisions.resolve(data["id"], data["choice"], "on the phone")
+                ok, message = decisions.resolve(
+                    data["id"], data["choice"], "on the phone"
+                )
             else:
                 ok, message = decisions.decide(data["id"], data["go"], "on the phone")
             self._send_json(200 if ok else 409, {"ok": ok, "message": message})
@@ -1031,23 +1398,41 @@ class _Handler(BaseHTTPRequestHandler):
             data = self._read_json_body()
             offer_sdp = data["sdp"]
         except (json.JSONDecodeError, KeyError):
-            self._send_json(400, {"error": "expected {\"sdp\": \"...\"}"})
+            self._send_json(400, {"error": 'expected {"sdp": "..."}'})
             return
         try:
             # The call's conversation: the one the phone reopened, or a new one.
             from ..core import conversations
+
             source = "phone-text" if data.get("mode") == "text" else "phone-voice"
-            conversation = conversations.continue_or_create(data.get("conversation_id"), source)
-            log.info("phone bridge: creating %s session (conversation %s)", self.config.provider, conversation)
-            answer_sdp = _relay_offer(self.config, offer_sdp, conversation,
-                                      identity_for_cookie(self.headers.get("Cookie", "")))
+            conversation = conversations.continue_or_create(
+                data.get("conversation_id"), source
+            )
+            log.info(
+                "phone bridge: creating %s session (conversation %s)",
+                self.config.provider,
+                conversation,
+            )
+            answer_sdp = _relay_offer(
+                self.config,
+                offer_sdp,
+                conversation,
+                identity_for_cookie(self.headers.get("Cookie", "")),
+            )
         except urllib.error.HTTPError as e:
             detail = e.read().decode(errors="replace")
-            log.error("phone bridge: session creation failed: HTTP %s %s", e.code, detail)
+            log.error(
+                "phone bridge: session creation failed: HTTP %s %s", e.code, detail
+            )
             from ..core import quota
+
             if quota.is_quota_error(detail, e.code):
-                quota.report("openai", f"phone: HTTP {e.code} {detail}", user_initiated=True)
-            self._send_json(502, {"error": f"OpenAI session creation failed: HTTP {e.code}"})
+                quota.report(
+                    "openai", f"phone: HTTP {e.code} {detail}", user_initiated=True
+                )
+            self._send_json(
+                502, {"error": f"OpenAI session creation failed: HTTP {e.code}"}
+            )
             return
         except Exception:  # noqa: BLE001
             log.exception("phone bridge: offer relay failed")
@@ -1057,7 +1442,10 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _handle_tool(self) -> None:
         from ..core import logs
-        with logs.bind(session_id=None, turn_id=None):  # what it binds ends with the request
+
+        with logs.bind(
+            session_id=None, turn_id=None
+        ):  # what it binds ends with the request
             self._handle_tool_bound()
 
     def _handle_tool_bound(self) -> None:
@@ -1066,16 +1454,21 @@ class _Handler(BaseHTTPRequestHandler):
             name = data["name"]
             args = data.get("arguments") or {}
         except (json.JSONDecodeError, KeyError):
-            self._send_json(400, {"error": "expected {\"name\": \"...\", \"arguments\": {...}}"})
+            self._send_json(
+                400, {"error": 'expected {"name": "...", "arguments": {...}}'}
+            )
             return
         from ..core import logs
         from ..execution import dispatch
+
         conversation = str(data.get("conversation_id") or "")
         # This request's thread: its log lines carry the phone conversation (core/logs.py).
         logs.set_ids(session_id=conversation or "phone-bridge", turn_id=None)
         name = dispatch.tool_name(str(name))
         if not isinstance(args, dict):
-            self._send_json(200, {"ok": False, "message": "The model requested invalid arguments."})
+            self._send_json(
+                200, {"ok": False, "message": "The model requested invalid arguments."}
+            )
             return
         # The conversation's own guard, as every other conversation has one
         # (plan 4.6): what the user said and the replies since its last call
@@ -1083,13 +1476,26 @@ class _Handler(BaseHTTPRequestHandler):
         call = _phone_call(conversation)
         call.hear(data.get("events"))
         if call.heard:
-            logs.set_ids(turn_id=call.guard.turn_origin)  # one request: same-turn repeats (InputGuard)
+            logs.set_ids(
+                turn_id=call.guard.turn_origin
+            )  # one request: same-turn repeats (InputGuard)
         log.info("phone bridge tool call: %s(%s)", name, args)
         if name == dispatch.RECENT_ACTIONS:
-            self._send_json(200, {"ok": True, "message": dispatch.recent_actions(call.action_log, args.get("target"))})
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "message": dispatch.recent_actions(
+                        call.action_log, args.get("target")
+                    ),
+                },
+            )
             return
         from ..core import identities
-        token = identities.set_current(identity_for_cookie(self.headers.get("Cookie", "")))
+
+        token = identities.set_current(
+            identity_for_cookie(self.headers.get("Cookie", ""))
+        )
         try:
             # Paired phone only (checked before _handle_tool): the one caller
             # allowed to unlock; run_action refuses it for everyone else.
@@ -1097,16 +1503,25 @@ class _Handler(BaseHTTPRequestHandler):
             # deadline, the approval policy, taint and fencing.
             tool = runner.spec(name)
             with call.holding(tool.resource, exclusive=not tool.reads):
-                result = dispatch.run(call, call.guard, name, args,
-                                      execute=lambda n, a: _phone_action(conversation, n, a))
+                result = dispatch.run(
+                    call,
+                    call.guard,
+                    name,
+                    args,
+                    execute=lambda n, a: _phone_action(conversation, n, a),
+                )
         except Exception:  # noqa: BLE001
             log.exception("phone bridge: tool call %s failed", name)
-            self._send_json(200, {"ok": False, "message": f"{name} failed unexpectedly"})
+            self._send_json(
+                200, {"ok": False, "message": f"{name} failed unexpectedly"}
+            )
             return
         finally:
             identities.reset_current(token)
         call.logged(name, args, result.ok, result.message)
-        log.info("phone bridge tool result: ok=%s message=%r", result.ok, result.message)
+        log.info(
+            "phone bridge tool result: ok=%s message=%r", result.ok, result.message
+        )
         self._send_json(200, {"ok": result.ok, "message": result.message})
 
 
@@ -1114,12 +1529,16 @@ def _phone_action(conversation: str, name: str, args: dict):
     """run_action, plus the two tools only a paired phone has: unlock_screen
     and share_file (into this phone conversation)."""
     from ..execution.actions import ActionResult
+
     if name == "unlock_screen":
         return unlock_screen_for_paired_phone()
     if name == "share_file":
         from ..core import conversations
+
         try:
-            meta = conversations.share_file(conversation, str(args.get("path") or ""), str(args.get("label") or ""))
+            meta = conversations.share_file(
+                conversation, str(args.get("path") or ""), str(args.get("label") or "")
+            )
         except (KeyError, OSError, ValueError) as exc:
             return ActionResult(False, f"Could not attach file: {exc}")
         return ActionResult(True, f"Attached {meta['name']} to the chat.")
@@ -1137,6 +1556,7 @@ class _PhoneCall:
 
     def __init__(self) -> None:
         from ..execution.verified_input import InputGuard
+
         self.guard = InputGuard()
         self.heard = False
         self.action_log: list[dict] = []
@@ -1158,7 +1578,7 @@ class _PhoneCall:
                 words.clear()
 
         with self._lock:
-            for event in events[-self.MAX_EVENTS:]:
+            for event in events[-self.MAX_EVENTS :]:
                 if not isinstance(event, list) or not event:
                     continue
                 if event[0] == "heard" and len(event) > 1 and isinstance(event[1], str):
@@ -1170,6 +1590,7 @@ class _PhoneCall:
 
     def holding(self, resource: str, *, exclusive: bool):
         import contextlib
+
         if not exclusive:
             return contextlib.nullcontext()
         with self._lock:
@@ -1180,8 +1601,16 @@ class _PhoneCall:
         with self._lock:
             if name == "close_window" and ok:
                 return
-            self.action_log = [*self.action_log[-(self.MAX_LOG - 1):],
-                               {"action": name, "args": args, "ok": ok, "message": message, "window": {}}]
+            self.action_log = [
+                *self.action_log[-(self.MAX_LOG - 1) :],
+                {
+                    "action": name,
+                    "args": args,
+                    "ok": ok,
+                    "message": message,
+                    "window": {},
+                },
+            ]
 
 
 _PHONE_CALLS: dict[str, _PhoneCall] = {}
@@ -1212,7 +1641,9 @@ class PhoneHTTPServer(ThreadingHTTPServer):
         # A phone that closes the page mid-request (Flux's screen closing, a
         # dropped Wi-Fi link) resets its sockets; that is not a server fault,
         # so it gets no traceback. Anything else still does.
-        if isinstance(sys.exc_info()[1], (ConnectionResetError, BrokenPipeError, ssl.SSLEOFError)):
+        if isinstance(
+            sys.exc_info()[1], (ConnectionResetError, BrokenPipeError, ssl.SSLEOFError)
+        ):
             return
         super().handle_error(request, client_address)
 
@@ -1226,6 +1657,22 @@ class PhoneHTTPServer(ThreadingHTTPServer):
             self.shutdown_request(request)
             return
         super().process_request_thread(request, client_address)
+
+
+def warm_up(config: Config) -> None:
+    """Get the first phone call ready in the background (gemini.warm_up)."""
+    if config.provider != "gemini":
+        return
+
+    def run() -> None:
+        try:
+            from .gemini import warm_up as prepare
+
+            prepare(config)
+        except Exception:  # noqa: BLE001 -- the first call then does it itself
+            log.warning("phone calls could not be prepared ahead", exc_info=True)
+
+    threading.Thread(target=run, daemon=True, name="phone-warm-up").start()
 
 
 def start(config: Config) -> ThreadingHTTPServer | None:
@@ -1250,12 +1697,17 @@ def start(config: Config) -> ThreadingHTTPServer | None:
         scheme = "https"
 
     presence.start()
-    thread = threading.Thread(target=server.serve_forever, daemon=True, name="phone-bridge")
+    thread = threading.Thread(
+        target=server.serve_forever, daemon=True, name="phone-bridge"
+    )
     thread.start()
     ip = _primary_lan_ip() or "0.0.0.0"
     log.info(
         "phone bridge listening on %s://%s:%d (%d phone(s) currently paired)%s",
-        scheme, ip, config.phone_bridge_port, paired_count(),
+        scheme,
+        ip,
+        config.phone_bridge_port,
+        paired_count(),
         "" if cert else " -- PLAIN HTTP, mic access will not work on a phone",
     )
     return server

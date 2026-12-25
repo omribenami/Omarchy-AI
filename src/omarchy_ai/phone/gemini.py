@@ -4,6 +4,7 @@ Browser audio stays on its existing media track (and speaker routing).
 No API keys or tool execution authority are sent to the browser.
 """
 import asyncio
+import collections
 import concurrent.futures
 import fractions
 import json
@@ -15,11 +16,13 @@ from pathlib import Path
 import av
 import numpy as np
 from aiortc import AudioStreamTrack, RTCConfiguration, RTCPeerConnection, RTCSessionDescription
+from aiortc.codecs.opus import SAMPLES_PER_FRAME, OpusEncoder
+from aiortc.codecs.opus import TIME_BASE as OPUS_TIME_BASE
 from aiortc.mediastreams import MediaStreamError
 from google.genai import types
 
 from ..core.history import append_session
-from ..voice import extensions
+from ..voice import extensions, priority
 from ..voice.gemini_live import GeminiLiveSession, build_live_config, gemini_client, live_connect, origin_note
 
 log = logging.getLogger(__name__)
@@ -170,19 +173,60 @@ async def _attachment_parts(config, conversation: str, attachment_ids: list[str]
 
 
 class OutputAudio(AudioStreamTrack):
+    """Her voice to the phone, one 20 ms Opus packet at a time.
+
+    It hands aiortc packets, not raw frames: aiortc encodes a frame on another
+    thread, so every 20 ms needed two or three turns of this event loop. With
+    other threads of the daemon busy a turn takes 15-30 ms, so she was sent at
+    a third of real time and fell further behind all call long. Now all that is due leaves in one turn."""
+
+    BEHIND = 0.5  # s; from here on she goes on from now instead of catching up
+    BURST = 25  # packets (0.5 s) sent before the loop gets a turn again
+
     def __init__(self, adapter):
         super().__init__()
         self.adapter = adapter
         self.buffer = bytearray()
         self.generation = adapter._generation
         self.pts = 0
+        self.jumped = 0  # samples of time she let pass (_pace)
         self.started = None
+        self.burst = 0
+        self.packets = collections.deque()
+        self.encoder = OpusEncoder()
+        self.lateness = priority.Lateness('the phone')
 
     async def recv(self):
+        while not self.packets:
+            await self._pace()
+            payloads, timestamp = self.encoder.encode(self._frame())
+            for payload in payloads:
+                packet = av.Packet(payload)
+                packet.pts = timestamp + 2 * self.jumped  # 48 kHz
+                packet.time_base = OPUS_TIME_BASE
+                self.packets.append(packet)
+                timestamp += SAMPLES_PER_FRAME
+        return self.packets.popleft()
+
+    async def _pace(self):
         loop = asyncio.get_running_loop()
         if self.started is None:
             self.started = loop.time()
-        await asyncio.sleep(max(0, self.started + self.pts / 24000 - loop.time()))
+        early = self.started + (self.pts + self.jumped) / 24000 - loop.time()
+        if early < -self.BEHIND:
+            # The phone has already run dry. Sent as old audio, what she says
+            # next would arrive in a rush and stay late for the rest of the
+            # call; with the time moved on it plays at once, no word lost.
+            if self.buffer or not self.adapter._audio.empty():
+                self.lateness.add(-early)
+            self.jumped += int(-early / 0.02) * 480
+            early = self.started + (self.pts + self.jumped) / 24000 - loop.time()
+        self.burst = 0 if early > 0 else self.burst + 1
+        if early > 0 or self.burst >= self.BURST:
+            self.burst = 0
+            await asyncio.sleep(max(0, early))
+
+    def _frame(self):
         if self.generation != self.adapter._generation:
             self.buffer.clear()
             self.generation = self.adapter._generation
@@ -190,6 +234,8 @@ class OutputAudio(AudioStreamTrack):
             generation, data = self.adapter._audio.get_nowait()
             if generation == self.generation:
                 self.buffer.extend(data)
+        if self.buffer:
+            self.lateness.add(time.monotonic() - self.started - (self.pts + self.jumped) / 24000)
         data = bytes(self.buffer[:960])
         del self.buffer[:960]
         frame = av.AudioFrame(format='s16', layout='mono', samples=480)
@@ -201,7 +247,68 @@ class OutputAudio(AudioStreamTrack):
         return frame
 
 
+PHONE_SILENT_SECONDS = 30
+
+
+def _drain_sockets(connection) -> None:
+    """Every turn of the event loop reads all that the phone sent.
+
+    asyncio reads one datagram per turn. The microphone alone sends 50 a
+    second, so with turns of 20 ms and more they pile up in the socket: she
+    hears the user seconds late, and the answers to aioice's consent checks
+    (0.5 s each) come too late six times in a row, which ends the call. Keep
+    the call alive while packets are still arriving from the phone."""
+    loop = asyncio.get_running_loop()
+    heard = [loop.time()]
+
+    async def until_silent():
+        while loop.time() - heard[0] < PHONE_SILENT_SECONDS:
+            await asyncio.sleep(1)
+        log.info('Phone call ended: nothing from the phone for %d s', PHONE_SILENT_SECONDS)
+        connection._query_consent_task = None  # close() would wait for this task
+        await connection.close()
+
+    connection.query_consent = until_silent
+    for protocol in connection._protocols:
+        transport = getattr(protocol, 'transport', None)
+        if not hasattr(transport, '_read_ready'):
+            continue
+        received = [0]
+
+        def count(data, addr, pass_on=protocol.datagram_received, received=received):
+            received[0] += 1
+            heard[0] = loop.time()
+            pass_on(data, addr)
+
+        def drain(transport=transport, received=received):
+            for _ in range(200):
+                before = received[0]
+                transport._read_ready()
+                if received[0] == before:
+                    return
+
+        protocol.datagram_received = count
+        # add_reader() refuses a transport's own socket.
+        loop._add_reader(transport.get_extra_info('socket').fileno(), drain)
+
+
+def warm_up(config) -> None:
+    """What the first call after a start would otherwise wait for: importing
+    this module (google-genai), the user's extensions, the tools' live context
+    and the instructions. On 2026-12-23 first calls took 10-20 s to connect
+    and later ones 1-4 s; one passed the 18 s limit and failed."""
+    from ..voice.prompt_version import prompt_surface
+
+    began = time.monotonic()
+    extensions.modules()
+    gemini_client(config)
+    with prompt_surface('phone'):
+        build_live_config(config)
+    log.info('Phone calls prepared in %.1f s', time.monotonic() - began)
+
+
 async def _serve(config, sdp, answer, cancelled, conversation='', identity=None):
+    began = time.monotonic()
     # No STUN: with iceServers unset aiortc falls back to Google's STUN and
     # waits out its timeout before answering -- measured 5.01s per phone
     # session vs 0.01s without (2026-09-23). The phone reaches this machine
@@ -215,7 +322,8 @@ async def _serve(config, sdp, answer, cancelled, conversation='', identity=None)
     adapter.channel = 'phone-voice'  # core/origin.py, when there is no conversation to say it
     # The phone's person (phone/server.py identity_for_cookie) is who talks, for the whole call.
     adapter.known_identity = identity if identity is not None and identity.person else None
-    peer.addTrack(OutputAudio(adapter))
+    voice_out = OutputAudio(adapter)
+    peer.addTrack(voice_out)
     incoming = asyncio.Queue(maxsize=1)
     messages = asyncio.Queue(maxsize=32)
     channel = None
@@ -243,6 +351,7 @@ async def _serve(config, sdp, answer, cancelled, conversation='', identity=None)
     call = (asyncio.get_running_loop(), adapter, threading.Event())
     with _calls_lock:
         _calls.append(call)
+    priority.call_started()
 
     def emit(event):
         if channel is not None and channel.readyState == 'open':
@@ -408,6 +517,7 @@ async def _serve(config, sdp, answer, cancelled, conversation='', identity=None)
         # Google's side can fail mid-call (voice/fallback.py): the WebRTC call
         # stays up, only the Gemini connection moves to the next model.
         models = await adapter._start_models()
+        prepared = time.monotonic()
         peer_tasks = []
         adapter.restart_stalled = adapter.ack_silent_work = True
         index = attempt = 0
@@ -423,8 +533,10 @@ async def _serve(config, sdp, answer, cancelled, conversation='', identity=None)
                 live_config['system_instruction'] += origin_note(conversation or None, 'phone-voice')
                 live_config['tools'][0]['function_declarations'].append(dict(SHARE_FILE_DECLARATION))
                 live_config['tools'][0]['function_declarations'].append(dict(SHOW_ON_SCREEN_DECLARATION))
+                instructed = time.monotonic()
                 async with live_connect(client, config, model, live_config) as session:
                     if not answer.done():
+                        connected = time.monotonic()
                         agenda.mark_briefed()  # this prompt carried the heartbeat's pending results
                         # Task results and heartbeat results arriving mid-call are said
                         # here (2026-09-26: a task ended while the user was on the phone
@@ -432,12 +544,18 @@ async def _serve(config, sdp, answer, cancelled, conversation='', identity=None)
                         agenda.attach_call(adapter, asyncio.get_running_loop())
                         await peer.setRemoteDescription(RTCSessionDescription(sdp=sdp, type='offer'))
                         await peer.setLocalDescription(await peer.createAnswer())
+                        for sender in peer.getSenders():
+                            _drain_sockets(sender.transport.transport.iceGatherer._connection)
                         if cancelled.is_set():
                             return
                         answer.set_result(peer.localDescription.sdp)
+                        log.info('Phone call set up in %.1f s: preparing %.1f, instructions %.1f, Gemini %.1f, '
+                                 'phone link %.1f', time.monotonic() - began, prepared - began,
+                                 instructed - prepared, connected - instructed, time.monotonic() - connected)
                         peer_tasks = [asyncio.create_task(coro) for coro in (
-                            watch_offer(), adapter._hangup.wait(),
-                            *([adapter._fast_path()] if config.jev_fast_path else []))]
+                            watch_offer(), adapter._hangup.wait(), priority.StallWatch().run(),
+                            *([adapter._fast_path()] if config.jev_fast_path else []),
+                            *([adapter._ear.run()] if config.early_actions else []))]
                     if attempt:
                         await adapter._carry_over(session)
                     elif earlier:
@@ -491,6 +609,8 @@ async def _serve(config, sdp, answer, cancelled, conversation='', identity=None)
                                              else 'Gemini connection ended' + (f' ({why})' if why else '')
                                              + '. Please reconnect.'}})
     finally:
+        priority.call_ended()
+        voice_out.lateness.report()
         try:
             # Its running house actions (and an unlock under way) finish and
             # report through the outbox instead of being cancelled with this

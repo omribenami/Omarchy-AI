@@ -59,6 +59,8 @@ from pathlib import Path
 
 import numpy as np
 
+from . import priority
+
 log = logging.getLogger("omarchy_ai.voice.satellite")
 
 
@@ -88,6 +90,7 @@ def _wake_threshold(config) -> float:
 
 WAKE_FRAME_BYTES = 2560      # 1280 samples, 80 ms: openWakeWord's frame
 NEAR_MISS_SHARE = 0.4        # a wake score this share of the threshold is logged as a near miss
+WAKE_BEHIND_FRAMES = 6       # half a second of audio waiting: the extra cuts pause
 NEAR_MISS_SECONDS = 3.0      # at most one such line per word
 IDLE_STREAM_SECONDS = 3.0    # audio while no run is open: the device listens, so must we (_on_audio)
 CAPTURE_SECONDS = 30         # wake-phase audio kept for a capture (satellite_capture_dir)
@@ -97,7 +100,9 @@ CAPTURE_KEEP = 10            # captures kept; older ones are deleted
 # saying it; the word wakes no one meanwhile) or "record-room-<host>" (the
 # room as it is: what is not the word). The speakers share the folder.
 RECORD_SECONDS = {"word": 150, "room": 600}
+ROOM_LEVEL_SECONDS = 60   # room loudness history kept for the music tool (RoomLevels)
 WAKE_LEVEL_SECONDS = 1.5   # the end of the audio the wake word was found in: the word itself
+BUTTON_LEVEL_SECONDS = 3.0  # before a button press: a missed word or the room as the user hears it
 GATE_FRAME_BYTES = 640       # 20 ms: the frame the session's echo gate was tuned on
 USE_WAKE_WORD = 2            # VoiceAssistantCommandFlag.USE_WAKE_WORD
 MIC_BUFFER_CHUNKS = 600      # ~19 s of 32 ms chunks while Gemini connects
@@ -135,7 +140,7 @@ MP3_BYTES_PER_SECOND = 8000  # 64 kbit/s
 # The reply is generated faster than it is spoken. Sending it only this far
 # ahead of the speaker keeps an interruption quick: what was not sent yet is
 # never played.
-STREAM_LEAD_SECONDS = 0.5
+STREAM_LEAD_SECONDS = 1.0
 # From "play this URL" to sound: fetch, decoder start, first buffer.
 PLAY_START_SECONDS = 0.5
 # With satellite_cast: a Cast device starts a load later, and stops at once
@@ -154,7 +159,12 @@ SATELLITE_NOTE = (
     "computer. They cannot see the screen, so say what they need to know instead of pointing at it, and keep "
     "replies short. Everything else (tools, tasks, results, ending the conversation) works exactly as in a "
     "conversation at the computer. A reminder for today or a camera watch asked here is also said on this speaker "
-    "when it fires, without asking; announce_on_speaker false only if the user says not to."
+    "when it fires, without asking; announce_on_speaker false only if the user says not to. "
+    "The speaker is in a shared room: other people talk and the TV plays. Answer only what is said to you; "
+    "when words are not meant for you, or you cannot tell, stay silent instead of answering them or saying "
+    "you did not hear. Everything you say is already heard on this speaker: never call say_aloud for it, and "
+    "never speak notes about what you are doing (that something is an offer, that you are waiting for an "
+    "answer). Reply in the language the user spoke to you in."
 )
 
 
@@ -174,6 +184,8 @@ class ReplyStream:
         self._until = 0.0
         self.closed = False
         self.delivered = False              # one fetch sent all of it
+        self.timing: dict = {}              # monotonic: created, heard_end, fetched, playing (the log)
+        self.fetch_done = asyncio.Event()   # the device's fetch of it has ended
         self.cut = asyncio.Event()          # interrupted: stop sending at once
         self._codec = av.CodecContext.create("libmp3lame", "w")
         self._codec.sample_rate = 24000
@@ -234,17 +246,22 @@ class Satellite:
         self._server = None
         self._model = None
         self._clean_model = None            # the same word on a Voice PE's second channel (_wake_audio)
-        self._shift_model = None            # the first channel again, half a frame later (satellite_wake_phases)
+        self._shift_models: list = []       # the first channel again, cut later: [(name, share of a frame, model)]
         self._last_raw: np.ndarray | None = None
         self._pool = ThreadPoolExecutor(1, thread_name_prefix="satellite-wake")
+        self._scorers = ThreadPoolExecutor(5, thread_name_prefix="satellite-score")
+        self._wake_behind = False
         self._phase = "off"                 # off | idle | wake | talk
         self._wake_buffer = bytearray()
         self._clean_buffer = bytearray()
         self._wake_frames: asyncio.Queue = asyncio.Queue(maxsize=50)
         self._mic: asyncio.Queue = asyncio.Queue(maxsize=MIC_BUFFER_CHUNKS)
+        self._room_levels = RoomLevels(getattr(config, "satellite_host", "") or "satellite")
         self._near_levels: collections.deque = collections.deque(maxlen=400)  # (time, second-channel rms) while waiting for the word
         self._wake_level: float | None = None  # how loud the last wake word arrived on the second channel
         self._near: NearGate | None = None
+        self._vad = None  # the adaptive gate's speech detector, one for all its conversations
+        self._voice_heard_at = 0.0  # last frame over the near gate's bar, she silent (monotonic)
         self._two_channels = False          # the device sends a second channel (Voice PE)
         self._streams: dict[str, ReplyStream] = {}
         self._stream: ReplyStream | None = None
@@ -279,6 +296,9 @@ class Satellite:
         self._fetches: set[asyncio.Task] = set()  # reply fetches being served (_serve_reply)
         self._runs = 0                      # device runs seen: a late RUN_END must not end a newer one
         self._player = None                 # the device's media player entity key
+        self._device_playing = False        # its player is playing (its own state reports)
+        self._stopped_at = 0.0               # last stop of its player (monotonic)
+        self._stopping = None
         self._light = None                  # its LED's entity key (satellite_led_colors)
         self._lit = ""                      # the LED state last set
         self._cast = None                   # CastSpeaker saying her replies (satellite_cast), else the device
@@ -286,6 +306,7 @@ class Satellite:
         self._talk_channel = int(config.satellite_talk_channel)
         self._wake_channel = int(config.satellite_wake_channel)
         self._wake_gain = float(config.satellite_wake_gain)
+        self._shift_paused = False
         self._near_miss_at = 0.0           # last "wake word near miss" line (monotonic)
         self._diagnostics = os.environ.get("OMARCHY_AI_WAKE_DIAGNOSTICS") == "1"
         self._metrics = {"score": 0.0, "rms": 0.0}
@@ -298,22 +319,25 @@ class Satellite:
     # ------------------------------------------------------------ lifecycle
     async def start(self) -> None:
         from aioesphomeapi import APIClient, ReconnectLogic
-        from openwakeword.model import Model
         from .wake import _resolve_model_paths
+        from .wake_process import model_class
 
         self._loop = asyncio.get_running_loop()
         # Loaded together: each is ~1 s of ONNX setup that runs outside the GIL,
         # and the daemon is not ready until every satellite has started.
         paths = _resolve_model_paths(self.config)
         clean = self._wake_channel == 1  # its own state: one model's frames must not run into the other's
-        shift = int(self.config.satellite_wake_phases) >= 2
-        models = await asyncio.gather(*(asyncio.to_thread(Model, wakeword_model_paths=paths)
-                                         for _ in range(1 + clean + shift)))
+        phases = max(1, int(self.config.satellite_wake_phases))
+        models = await asyncio.gather(*(asyncio.to_thread(model_class(), wakeword_model_paths=paths)
+                                         for _ in range(clean + phases)))
         self._model = models[0]
+        if self.config.satellite_adaptive_gate:
+            from openwakeword.vad import VAD
+            self._vad = await asyncio.to_thread(VAD)
         if clean:
             self._clean_model = models[1]
-        if shift:
-            self._shift_model = models[-1]
+        self._shift_models = [(f"shift{80 * k // phases}", k / phases, model)
+                              for k, model in enumerate(models[1 + clean:], start=1)]
         self._server = await asyncio.start_server(self._serve_reply, "0.0.0.0", self.config.satellite_http_port)
         key_path = Path(self.config.satellite_key_path)
         key = key_path.read_text().strip() if key_path.is_file() else None
@@ -374,6 +398,7 @@ class Satellite:
         if self._cast is not None:
             self._cast.close()
         self._pool.shutdown(wait=False)
+        self._scorers.shutdown(wait=False)
 
     async def _connected(self) -> None:
         """ReconnectLogic's connect callback. An error here escapes into its
@@ -410,6 +435,8 @@ class Satellite:
             probe.connect((self.config.satellite_host, self.config.satellite_port))  # picks a route, sends nothing
             self._address = f"http://{probe.getsockname()[0]}:{self.config.satellite_http_port}"
         self._subscribe()
+        if self._player is not None and self._cast is None:
+            self._client.subscribe_states(self._on_state)
         self._phase = "idle"
         self._connected_at = time.monotonic()
         log.info("voice satellite connected: %s (ESPHome %s)", info.name, info.esphome_version)
@@ -515,6 +542,29 @@ class Satellite:
             self._client.send_voice_assistant_event(getattr(VoiceAssistantEventType, "VOICE_ASSISTANT_" + name), data)
         except Exception as error:  # noqa: BLE001 -- the link dropped; _disconnected ends the conversation
             log.warning("satellite event %s not sent: %s", name, error)
+
+    def _on_state(self, state) -> None:
+        """The device's own media player state: when her speech really
+        stops playing, instead of the estimate from what was sent."""
+        from aioesphomeapi import MediaPlayerEntityState, MediaPlayerState
+        if not isinstance(state, MediaPlayerEntityState) or state.key != self._player:
+            return
+        playing = state.state not in (MediaPlayerState.IDLE, MediaPlayerState.NONE)
+        stream = self._stream
+        timing = getattr(stream, "timing", None) if stream is not None else None
+        if playing and not self._device_playing and timing and "playing" not in timing:
+            # Where a reply's wait goes: the model, the device's fetch, its player's start.
+            now = timing["playing"] = time.monotonic()
+            base = timing["heard_end"] or timing["created"]
+            log.info("satellite reply timing on %s: %s her first audio %.2fs, fetched %.2fs, playing %.2fs",
+                     self.config.satellite_host, "after the user's speech end:" if timing["heard_end"] else "from her audio:",
+                     timing["created"] - base, timing.get("fetched", now) - base, now - base)
+        if self._device_playing and not playing and self._stream is None:
+            now = time.monotonic()
+            self._spoke_until = min(self._spoke_until, now)
+            if self._adapter is not None:
+                self._adapter._playback_until = min(self._adapter._playback_until, now)
+        self._device_playing = playing
 
     def _play(self, url: str) -> None:
         """Play this URL as an announcement (on the Cast speaker when one is set)."""
@@ -676,6 +726,7 @@ class Satellite:
         "cannot reuse already awaited coroutine" errors). _fetches holds it."""
         task = asyncio.current_task()
         self._fetches.add(task)
+        stream = None
         try:
             request = await asyncio.wait_for(reader.readline(), 5)
             headers = {}
@@ -699,6 +750,7 @@ class Satellite:
                 await writer.drain()
                 return
             started = time.monotonic()
+            getattr(stream, "timing", {}).setdefault("fetched", started)
             sent = 0
             writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\n"
                          b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
@@ -727,6 +779,8 @@ class Satellite:
         finally:
             self._fetches.discard(task)
             writer.close()
+            if (done := getattr(stream, "fetch_done", None)) is not None:
+                done.set()
 
     async def _serve_ask(self, method: bytes, headers: dict, reader, writer) -> None:
         """POST /question/ask {"token", "id", "speaker"?}: a display (the
@@ -827,6 +881,8 @@ class Satellite:
                 self._phase = "wake"
             return
         self._idle_audio_since = 0.0
+        if data2:
+            self._room_levels.add(_rms(data2))
         if self._capture_dir:
             self._recording(now, data, data2)
             if self._phase == "wake":
@@ -934,9 +990,10 @@ class Satellite:
         return samples
 
     def _reset_shift(self) -> None:
-        if self._shift_model is not None:
+        if self._shift_models:
             def reset() -> None:
-                self._shift_model.reset()
+                for _, _, model in self._shift_models:
+                    model.reset()
                 self._last_raw = None  # on the pool, between two predictions
             self._pool.submit(reset)
 
@@ -944,17 +1001,39 @@ class Satellite:
         """{channel: {word: score}}: "raw" always, "clean" from a Voice PE's second channel."""
         frame, second = frames
         samples = self._amplified(frame)
-        scores = {"raw": self._model.predict(samples)}
-        if self._shift_model is not None:
-            # The same channel 40 ms later. The model scores a word by where the
+        jobs = [("raw", self._model, samples)]
+        waiting = self._wake_frames.qsize()
+        if waiting >= WAKE_BEHIND_FRAMES and not self._wake_behind:
+            self._wake_behind = True
+            log.warning("wake word on %s is %.1fs behind; the extra cuts wait until it has caught up",
+                        self.config.satellite_host, waiting * 0.08)
+        elif not waiting:
+            self._wake_behind = False
+        # The extra cuts cost most of a core; a call that is open needs it for her voice.
+        shifted = bool(self._shift_models) and not self._wake_behind and not priority.in_call()
+        if not shifted:
+            self._last_raw = None
+            self._shift_paused = True
+        elif self._shift_paused:
+            self._shift_paused = False
+            for _, _, model in self._shift_models:
+                model.reset()
+        if shifted:
+            # The same channel cut later. The model scores a word by where the
             # frames cut it: a call from across the room scored 0.16 two frames in
             # a row, and 0.36 (a wake) shifted half a frame (replay 2026-11-24).
+            # Three words missed live at 0.14 scored 0.43-0.71 cut 20/40/60 ms
+            # later: four cuts caught them at any alignment.
             last, self._last_raw = self._last_raw, samples
             if last is not None and len(last) == len(samples):
-                half = len(samples) // 2
-                scores["shift"] = self._shift_model.predict(np.concatenate((last[half:], samples[:half])))
+                for name, share, model in self._shift_models:
+                    cut = int(len(samples) * share)
+                    jobs.append((name, model, np.concatenate((last[cut:], samples[:cut]))))
         if second is not None and self._clean_model is not None:
-            scores["clean"] = self._clean_model.predict(np.frombuffer(second, dtype="<i2"))
+            jobs.append(("clean", self._clean_model, np.frombuffer(second, dtype="<i2")))
+        # Side by side: five in a row took the whole 80 ms of a frame.
+        scores = dict(zip((name for name, _, _ in jobs),
+                          self._scorers.map(lambda job: job[1].predict(job[2]), jobs), strict=True))
         if self._diagnostics:
             self._metrics["score"] = max(self._metrics["score"], max(scores["raw"].values(), default=0.0))
             self._metrics["rms"] = max(self._metrics["rms"], float(np.sqrt(np.mean(samples.astype(np.float32) ** 2))))
@@ -963,7 +1042,8 @@ class Satellite:
     async def _wake_loop(self) -> None:
         loop = asyncio.get_running_loop()
         names = list(self._model.models)
-        fresh = lambda: {(channel, name): 0 for channel in ("raw", "shift", "clean") for name in names}  # noqa: E731
+        channels_ = ["raw", "clean", *(name for name, _, _ in self._shift_models)]
+        fresh = lambda: {(channel, name): 0 for channel in channels_ for name in names}  # noqa: E731
         consecutive = fresh()
         next_report = time.monotonic() + 5
         while True:
@@ -1092,6 +1172,9 @@ class Satellite:
             self._streams[stream.path] = stream
             for path in list(self._streams)[:-4]:
                 del self._streams[path]
+            adapter = self._adapter
+            heard_end = adapter.model_heard_end_at if adapter is not None else 0.0
+            stream.timing = {"created": now, "heard_end": heard_end if 0 < now - heard_end < 15 else 0.0}
             self._play(self._address + stream.path)
             self._event("TTS_START", {"text": "..."})
             self._hearing = False
@@ -1116,16 +1199,43 @@ class Satellite:
             adapter._state = "speaking"
 
     def _cut(self) -> bool:
-        """Stop her speech: nothing more is sent, so the speaker plays out
-        the lead and falls quiet. True if she was speaking."""
+        """Stop her speech: nothing more is sent, and the device's player is
+        stopped. True if she was speaking."""
         stream, self._stream = self._stream, None
-        if stream is None or stream.closed:
-            return False
-        stream.stop()
+        sending = stream is not None and not stream.closed
+        if sending:
+            stream.stop()
         if self._cast is not None:
+            if not sending:
+                return False
             self._cast.stop()
-        self._spoke_until = time.monotonic() + STREAM_LEAD_SECONDS
+            self._spoke_until = time.monotonic() + STREAM_LEAD_SECONDS
+            return True
+        # Stop the device's player too, or it plays out what it already holds (up to a
+        # second). Only once its fetch has ended on a normal end of file, and once: a stop
+        # while it still read the stream, sent twice in 70 ms with the microphone
+        # streaming, crashed the device 20 s later in its network stack. After a clean end, 8 stops in a row were safe.
+        if not sending and not self._device_playing:
+            return False
+        if self._player is not None and time.monotonic() - self._stopped_at > 1.0:
+            self._stopped_at = time.monotonic()
+            self._stopping = asyncio.ensure_future(self._stop_player(stream))
+        self._spoke_until = time.monotonic() + 0.3
         return True
+
+    async def _stop_player(self, stream) -> None:
+        from aioesphomeapi import MediaPlayerCommand
+        if stream is not None and "fetched" in stream.timing and not stream.fetch_done.is_set():
+            try:
+                await asyncio.wait_for(stream.fetch_done.wait(), 1.0)
+            except asyncio.TimeoutError:
+                log.info("satellite: its fetch did not end; not stopping the player")
+                return
+            await asyncio.sleep(0.15)
+        try:
+            self._client.media_player_command(self._player, command=MediaPlayerCommand.STOP, announcement=True)
+        except Exception as error:  # noqa: BLE001 -- the link dropped; it falls quiet with the stream
+            log.warning("satellite media player stop not sent: %s", error)
 
     def _interrupted(self) -> None:
         """The user spoke over her."""
@@ -1182,7 +1292,16 @@ class Satellite:
                 if self._near is not None:
                     level = _rms(bytes(second[:GATE_FRAME_BYTES]))
                     del second[:GATE_FRAME_BYTES]
+                    barged = self._near.barged
                     frames = self._near.apply(samples, level, speaking)
+                    if self._near.passing and not speaking:
+                        self._voice_heard_at = now  # someone near the speaker is talking
+                    if self._near.barged > barged:
+                        # The user talks over her: stop the speaker now. Gemini sends
+                        # `interrupted` only while it still generates; a reply already
+                        # sent in full played on to its end.
+                        log.info("satellite: the user spoke over her; stopping her speech")
+                        self._interrupted()
                 for samples in frames:
                     levels = samples.astype(np.float32)
                     rms = float(np.sqrt(np.mean(levels * levels)))
@@ -1200,12 +1319,30 @@ class Satellite:
         default = float(self.config.satellite_near_gate or 0.0)
         if default <= 0 or not self._two_channels:
             return None
-        if wake_level is None or proactive:
-            return NearGate(default, self.config.satellite_near_barge, "button" if not proactive else "her")
+        if proactive:
+            return self._gate_for(default, default, "her")
+        if wake_level is None:
+            # Estimate the level from speech before the button press so quiet requests pass.
+            since = time.monotonic() - BUTTON_LEVEL_SECONDS
+            recent = sorted(level for at, level in self._near_levels if at >= since)
+            voice = recent[int(len(recent) * 0.9)] if recent else default / self.config.satellite_near_share
+            bar = min(default, max(float(self.config.satellite_near_min), self.config.satellite_near_share * voice))
+            return self._gate_for(bar, default, f"button, voice at {voice:.0f}")
         # Called from wherever the user is: heard from there, not further away. Never above the
         # bar for the user at the device: a word said into it must not lock out a softer request.
         bar = min(default, max(float(self.config.satellite_near_min), self.config.satellite_near_share * wake_level))
-        return NearGate(bar, self.config.satellite_near_barge, f"wake word at {wake_level:.0f}")
+        return self._gate_for(bar, default, f"wake word at {wake_level:.0f}")
+
+    def _gate_for(self, bar: float, cap: float, origin: str) -> NearGate:
+        if not self.config.satellite_adaptive_gate:
+            return NearGate(bar, self.config.satellite_near_barge, origin)
+        if self._vad is None:
+            from openwakeword.vad import VAD
+            self._vad = VAD()  # normally loaded in start(); ~35 ms
+        self._vad.reset_states()
+        return AdaptiveGate(bar, self.config.satellite_near_barge, origin, floor=float(self.config.satellite_near_min),
+                            cap=cap, share=float(self.config.satellite_near_share), host=self.config.satellite_host,
+                            vad=self._vad)
 
     @staticmethod
     async def _drain_audio(adapter) -> None:
@@ -1225,8 +1362,10 @@ class Satellite:
             # Not only speech counts: 2026-09-30 22:23 a request took 15 s
             # (stuck turn, then a tool), and the conversation was ended one
             # second after the tool returned, before she could answer.
+            # Count local speech even if the model has yet to open a turn.
             quiet = now - max(started, adapter._last_user_speech, self._spoke_until, adapter._last_audio_at,
-                              self._last_message, adapter._awaiting_since)
+                              self._last_message, adapter._awaiting_since, self._voice_heard_at,
+                              adapter.model_heard_start_at)
             if quiet > limit:
                 log.info("satellite: nobody spoke for %ds; ending the conversation", limit)
                 return
@@ -1281,9 +1420,12 @@ class Satellite:
             conversation = await asyncio.to_thread(self._conversation_for, asked_in)
             adapter._transcript = conversations.Transcript(conversation, adapter._transcript)
             conversations.CURRENT.set(conversation)
+            self._talk_conversation = conversation
             prepared = time.monotonic()
-            live_config = build_live_config(self.config)
-            live_config["system_instruction"] += SATELLITE_NOTE + origin_note(conversation)
+            # Off the loop: building the prompt took up to 2 s, and the loop
+            # meanwhile paces every speaker's reply, runs the wake word and the device's API.
+            live_config = await asyncio.to_thread(lambda: build_live_config(self.config))
+            live_config["system_instruction"] += SATELLITE_NOTE + await asyncio.to_thread(origin_note, conversation)
             # The device cancels her voice itself, so the desktop's guard against her own echo (a
             # low start sensitivity) only costs words here: live 2026-11-14 12:58, a request said
             # across the living room, raised to the level of near speech, never opened a turn.
@@ -1314,6 +1456,8 @@ class Satellite:
                                    self._silence_watch(adapter, time.monotonic()), adapter._hangup.wait()]
                         if self.config.jev_fast_path:
                             workers.append(adapter._fast_path())
+                        if self.config.early_actions:
+                            workers.append(adapter._ear.run())
                         tasks = [asyncio.create_task(worker) for worker in workers]
                         done, _ = await asyncio.wait(tasks, timeout=self.config.max_session_seconds,
                                                      return_when=asyncio.FIRST_COMPLETED)
@@ -1374,6 +1518,10 @@ class Satellite:
             log.info("satellite talk gain: session=%s %s", adapter._audit_session, self._talk_gain.summary())
             if self._near is not None:
                 log.info("satellite near gate: session=%s %s", adapter._audit_session, self._near.summary())
+            heard = adapter.model_speech
+            log.info("satellite model speech: session=%s detected=%d transcribed=%d%s", adapter._audit_session,
+                     heard["starts"], heard["transcribed"],
+                     " (speech detected but never transcribed)" if heard["starts"] > heard["transcribed"] else "")
             self._capture("talk", self._capture_talk)
             self._capture_talk = []
             self._talk_levels = []
@@ -1388,6 +1536,46 @@ class Satellite:
 
 
 MAX_TALK_LEVELS = 200_000  # frames of one conversation kept for its level summary
+
+
+class RoomLevels:
+    """How loud the room is, second by second, from a Voice PE's second
+    (noise-suppressed, echo-cancelled) channel, in every phase: the last
+    ROOM_LEVEL_SECONDS written once a second to
+    $XDG_RUNTIME_DIR/omarchy-ai/room-levels-<host>.json as
+    {"host", "updated", "levels": [[wall time, mean rms], ...]}.
+
+    The music tool uses these levels to detect speaker playback.
+    Echo cancellation removes the assistant's own voice."""
+
+    def __init__(self, host: str, folder: Path | None = None):
+        folder = folder or Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "omarchy-ai"
+        self.path = folder / f"room-levels-{host}.json"
+        self.host = host
+        self._levels: collections.deque = collections.deque(maxlen=ROOM_LEVEL_SECONDS)
+        self._second = 0
+        self._sum = 0.0
+        self._count = 0
+
+    def add(self, rms: float, now: float | None = None) -> None:
+        now = time.time() if now is None else now
+        second = int(now)
+        if second != self._second and self._count:
+            self._levels.append([self._second, round(self._sum / self._count, 1)])
+            self._write(now)
+            self._sum, self._count = 0.0, 0
+        self._second = second
+        self._sum += rms
+        self._count += 1
+
+    def _write(self, now: float) -> None:
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"host": self.host, "updated": round(now, 1), "levels": list(self._levels)}))
+            os.replace(tmp, self.path)
+        except OSError:
+            pass  # a level file must never cost a conversation
 
 
 def _rms(data: bytes) -> float:
@@ -1415,11 +1603,20 @@ class NearGate:
         self._hold = 0
         self._pre: collections.deque = collections.deque(maxlen=self.PRE_ROLL_FRAMES)
         self.opened = self.barged = self.passed = self.frames = 0
+        self.passing = False  # this frame is over the bar
+
+    # While she speaks, a frame is the user's only if the first channel (echo
+    # cancelled) is loud too. Speaker echo can be loud on the second channel
+    # while staying below the speech threshold on the first.
+    ECHO_CLEAN_MIN = 1500.0
 
     def apply(self, samples: np.ndarray, level: float, speaking: bool) -> list[np.ndarray]:
         """Frames to send for this one (several when it opens)."""
         self.frames += 1
-        bar = self.bar * (self.barge if speaking else 1.0)
+        bar = self._over_her() * self.barge if speaking else self.bar
+        if speaking and float(np.sqrt(np.mean(samples.astype(np.float32) ** 2))) < self.ECHO_CLEAN_MIN:
+            level = 0.0  # her own voice, not the user's
+        self.passing = level >= bar
         if self._open:
             self._hold = 0 if level >= bar else self._hold + 1
             if self._hold <= self.HOLD_FRAMES:
@@ -1440,10 +1637,162 @@ class NearGate:
             return held
         return [np.zeros_like(samples)]
 
+    def _over_her(self) -> float:
+        """The bar, before barge's factor, while she speaks."""
+        return self.bar
+
     def summary(self) -> str:
         share = 100.0 * self.passed / self.frames if self.frames else 0.0
         return (f"bar={self.bar:.0f} ({self.origin}) barge_x{self.barge:g} opened={self.opened} "
                 f"over_her={self.barged} passed={share:.1f}% of {self.frames} frames")
+
+
+class AdaptiveGate(NearGate):
+    """A NearGate whose bar follows the user through the conversation
+    (satellite_adaptive_gate). A fixed threshold can lose quiet speech at a distance.
+
+    - Each stretch of speech the gate let through teaches it how loud the
+      user is now (the second channel's level over its speech frames); the
+      bar is satellite_near_share of that, so it comes down as they walk
+      away and goes back up as they come closer.
+    - Right after she stops talking (and at the start) the user is the one
+      expected to speak. There, speech the speech detector hears on the
+      first channel, louder than the room's quiet, opens the gate even
+      under the bar, from where it began, and resets the user's level to
+      it: a request said from further away than the last one is heard.
+    - Never under satellite_near_min nor over the bar for the user at the
+      device, and never under the room's quiet times NOISE_MARGIN.
+    Her own voice: the speech detector is not asked while she speaks."""
+    EXPECT_FRAMES = 400       # 8 s after her turn (or the start): the user's turn
+    RESCUE_VAD = 0.6          # speech detector probability that counts as speech
+    RESCUE_FRAMES = 12        # 240 ms of speech (gaps allowed) opens the gate under the bar
+    RESCUE_GAP_FRAMES = 10    # 200 ms without speech ends a run
+    HELD_FRAMES = 75          # at most 1.5 s from before the opening go with it
+    NOISE_FRAMES = 250        # the room's quiet: its 20th percentile over 5 s of closed frames
+    NOISE_MARGIN = 3.0
+    LEARN_RATE = 0.5          # how far one stretch of speech moves the user's level
+    VAD_SAMPLES = 480         # 30 ms: the speech detector's frame (it missed the user at 20 ms)
+
+    def __init__(self, bar: float, barge: float, origin: str, *, floor: float, cap: float, share: float,
+                 host: str = "", vad=None):
+        super().__init__(bar, barge, origin)
+        self.start_bar, self.floor, self.cap, self.share, self.host = float(bar), float(floor), float(cap), share, host
+        self.voice = self.bar / share if share else self.bar
+        self.noise = 0.0
+        self.rescued = self.learned = 0
+        if vad is None:
+            from openwakeword.vad import VAD
+            vad = VAD()
+        self._vad = vad
+        self._vad_buffer = np.zeros(0, np.float32)
+        self.prob = 0.0
+        self._expect = self.EXPECT_FRAMES
+        self._was_speaking = False
+        self._quiet: collections.deque = collections.deque(maxlen=self.NOISE_FRAMES)
+        self._held: collections.deque = collections.deque(maxlen=self.HELD_FRAMES)
+        self._run_speech = self._run_gap = 0
+        self._run_levels: list[float] = []
+        self._segment: list[float] = []
+        self._segment_rescued = False
+        self._segment_expected = False  # it began in the user's turn
+
+    def _hear(self, samples: np.ndarray) -> None:
+        self._vad_buffer = np.concatenate((self._vad_buffer, samples.astype(np.float32)))
+        while len(self._vad_buffer) >= self.VAD_SAMPLES:
+            chunk, self._vad_buffer = self._vad_buffer[:self.VAD_SAMPLES], self._vad_buffer[self.VAD_SAMPLES:]
+            self.prob = float(self._vad.predict(chunk, frame_size=self.VAD_SAMPLES))
+
+    def _set_bar(self, reason: str) -> None:
+        bar = min(self.cap, max(self.floor, self.share * self.voice, self.NOISE_MARGIN * self.noise))
+        if abs(bar - self.bar) >= 0.2 * self.bar:
+            log.info("satellite gate on %s: bar %.0f -> %.0f (%s; user at %.0f, room quiet at %.0f)",
+                     self.host, self.bar, bar, reason, self.voice, self.noise)
+        self.bar = bar
+
+    def _learn(self) -> None:
+        levels, rescued, expected = self._segment, self._segment_rescued, self._segment_expected
+        self._segment, self._segment_rescued = [], False
+        if len(levels) < self.RESCUE_FRAMES or not expected:
+            # Only what was said in the user's turn: room talk at other times taught it
+            # the room's level, and the bar sank under it (replay of a room recording).
+            return
+        heard = float(np.percentile(levels, 75))
+        self.learned += 1
+        # Heard under the bar: that is where the user is now. Otherwise a step towards it.
+        self.voice = heard if rescued else self.voice + self.LEARN_RATE * (heard - self.voice)
+        self._set_bar("heard under the bar" if rescued else "speech heard")
+
+    def _over_her(self) -> float:
+        # Use the initial threshold during playback. A lower learned value can
+        # let background sound interrupt the reply.
+        return max(self.bar, self.cap)
+
+    def apply(self, samples: np.ndarray, level: float, speaking: bool) -> list[np.ndarray]:
+        if speaking:
+            self._was_speaking = True
+            self._held.clear()
+            self._run_speech = self._run_gap = 0
+            self._run_levels = []
+            was_open = self._open
+            frames = super().apply(samples, level, True)
+            if was_open and not self._open:
+                self._learn()
+            return frames
+        if self._was_speaking:
+            self._was_speaking, self._expect = False, self.EXPECT_FRAMES
+            self._vad.reset_states()
+            self._vad_buffer = np.zeros(0, np.float32)
+            self.prob = 0.0
+        self._hear(samples)
+        speech = self.prob >= self.RESCUE_VAD
+        was_open = self._open
+        frames = super().apply(samples, level, False)
+        if self._open and not was_open:
+            self._segment_expected = self._expect > 0
+        if self._open:
+            if speech:
+                self._segment.append(level)
+            self._held.clear()
+            self._run_speech = self._run_gap = 0
+            self._run_levels = []
+        else:
+            if was_open:
+                self._learn()
+            self._quiet.append(level)
+            if len(self._quiet) >= 50:
+                self.noise = float(np.percentile(self._quiet, 20))
+            self._held.append(samples)
+            if speech and level >= max(self.floor, self.NOISE_MARGIN * self.noise):
+                self._run_speech += 1
+                self._run_gap = 0
+                self._run_levels.append(level)
+            else:
+                self._run_gap += 1
+                if self._run_gap > self.RESCUE_GAP_FRAMES:
+                    self._run_speech, self._run_levels = 0, []
+                    while len(self._held) > self.PRE_ROLL_FRAMES:
+                        self._held.popleft()
+            if self._expect > 0 and self._run_speech >= self.RESCUE_FRAMES:
+                self._open, self._hold = True, 0
+                self.opened += 1
+                self.rescued += 1
+                self.passed += 1
+                self._segment, self._segment_rescued, self._segment_expected = list(self._run_levels), True, True
+                # The rest of it is under the old bar too: hold the gate open at its level.
+                self.voice = float(np.percentile(self._run_levels, 75))
+                self._set_bar("speech under the bar")
+                frames = list(self._held)
+                self._held.clear()
+                self._pre.clear()
+                self._run_speech = self._run_gap = 0
+                self._run_levels = []
+        if self._expect > 0:
+            self._expect -= 1
+        return frames
+
+    def summary(self) -> str:
+        return (super().summary() + f" adaptive: bar {self.start_bar:.0f}->{self.bar:.0f} user_at={self.voice:.0f} "
+                f"room_quiet={self.noise:.0f} learned={self.learned} heard_under_bar={self.rescued}")
 
 
 class TalkGain:
@@ -1545,7 +1894,8 @@ async def start(config) -> Satellite | None:
         second.satellite_room = getattr(config, "satellite_room_2", "") or config.satellite_room
         second.satellite_cast = getattr(config, "satellite_cast_2", None)
         second.satellite_led_colors = getattr(config, "satellite_led_colors_2", None)
-        for name in ("satellite_barge_rms", "satellite_barge_frames", "satellite_near_gate", "satellite_wake_min_level"):
+        for name in ("satellite_barge_rms", "satellite_barge_frames", "satellite_near_gate", "satellite_wake_min_level",
+                     "satellite_wake_phases", "satellite_adaptive_gate"):
             if getattr(config, f"{name}_2", None) is not None:
                 setattr(second, name, getattr(config, f"{name}_2"))
         configs.append(second)
@@ -1632,6 +1982,15 @@ def display_speaker() -> str | None:
     first = next(iter(_running.values()), None)
     host = getattr(first.config, "satellite_display_speaker", None) if first else None
     return host if isinstance(host, str) and host else None
+
+
+def speaking_here(host: str | None, conversation: str) -> bool:
+    """`conversation` is the one open on this speaker right now: whatever she
+    says in it is already heard there. Sending say_aloud back into the same
+    conversation can cause an announcement loop."""
+    satellite = _satellite(host)
+    return bool(conversation) and satellite is not None and satellite._phase == "talk" \
+        and getattr(satellite, "_talk_conversation", "") == conversation
 
 
 def reachable(host: str | None) -> bool:

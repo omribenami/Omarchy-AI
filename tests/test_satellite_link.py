@@ -373,12 +373,39 @@ class StartModelTests(unittest.IsolatedAsyncioTestCase):
                 {
                     id(satellite._model),
                     id(satellite._clean_model),
-                    id(satellite._shift_model),
+                    id(satellite._shift_models[0][2]),
                 }
             ),
             3,
         )
         self.assertEqual(built[0].wakeword_model_paths, ["word.onnx"])
+
+    def test_four_phases_score_the_first_channel_cut_20_40_and_60_ms_later(self):
+        satellite = make()
+        seen = {}
+
+        def model(name):
+            def predict(samples):
+                seen[name] = samples.copy()
+                return {"word": 0.0}
+
+            return SimpleNamespace(predict=predict)
+
+        satellite._model = model("raw")
+        satellite._shift_models = [
+            (f"shift{20 * k}", k / 4, model(f"shift{20 * k}")) for k in (1, 2, 3)
+        ]
+        first = np.arange(1280, dtype="<i2")
+        second = np.arange(1280, 2560, dtype="<i2")
+        satellite._predict((first.tobytes(), None))
+        scores = satellite._predict((second.tobytes(), None))
+        self.assertEqual(set(scores), {"raw", "shift20", "shift40", "shift60"})
+        both = np.concatenate((first, second))
+        for k in (1, 2, 3):
+            np.testing.assert_array_equal(
+                seen[f"shift{20 * k}"], both[320 * k : 320 * k + 1280]
+            )
+        satellite._pool.shutdown(wait=False)
 
 
 class HookLoopTests(unittest.IsolatedAsyncioTestCase):
@@ -580,8 +607,9 @@ class WakeChannelTests(unittest.IsolatedAsyncioTestCase):
             (raw, None),
         )
 
-    async def wakes(self, raw_scores, clean_scores):
+    async def wakes(self, raw_scores, clean_scores, shifts=()):
         satellite = self.two_channel(wake_trigger_frames=2)
+        satellite._shift_models = list(shifts)
         satellite._model, satellite._clean_model = (
             FakeModel(raw_scores),
             FakeModel(clean_scores),
@@ -625,6 +653,19 @@ class WakeChannelTests(unittest.IsolatedAsyncioTestCase):
     async def test_one_loud_frame_on_each_channel_is_not_a_word(self):
         begun, _ = await self.wakes([0.7, 0.1, 0.1], [0.1, 0.7, 0.1])
         self.assertEqual(begun, [])
+
+    async def test_a_later_cut_alone_wakes_her(self):
+        """A wake word can be detected only at a shifted frame boundary."""
+        shifts = [
+            ("shift20", 0.25, FakeModel([0.1, 0.1, 0.1])),
+            ("shift40", 0.5, FakeModel([0.1, 0.1, 0.1])),
+            ("shift60", 0.75, FakeModel([0.6, 0.7, 0.1])),
+        ]
+        begun, output = await self.wakes(
+            [0.1, 0.1, 0.1, 0.1], [0.0, 0.0, 0.0, 0.0], shifts
+        )
+        self.assertEqual(begun, [True])
+        self.assertTrue(any("on shift60" in line for line in output), output)
 
 
 class IdleStreamTests(unittest.IsolatedAsyncioTestCase):

@@ -841,7 +841,8 @@ class Escalator:
             gave_up, asks_why = self._judge(last_reply, latest)
             # Her "I can't" after a guard held a call back is about the guard
             # (a confirmation, focus, a refused route), not the failure.
-            held = self._refused_at >= max(f.at for f in self._failures)
+            # _judge takes a while, and the list can be emptied meanwhile.
+            held = self._refused_at >= max((f.at for f in self._failures), default=0.0)
             if gave_up and not held:
                 reason = "she told the user she could not do it"
             elif asks_why:
