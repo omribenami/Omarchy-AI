@@ -2,31 +2,31 @@
 
 Save a Vercel AI Gateway key before the first conversation. Omarchy AI uses
 that one key for speech, replies, and Jev's desktop, browser, and image
-decisions. This page matches Omarchy AI 0.15.0 and the current `main`
-branch.
+decisions.
 
 OpenAI Live and Gemini Live are optional. They are at the end of this page.
 
 ## 1. Install
 
-Pick one route. The package pull request notes that OmaStore refuses an
-install that would shadow `/usr/bin/omarchy-ai`.
+For a source checkout, follow the [README quick start](../README.md#1-install-from-source).
+For a packaged install, pick one route. OmaStore skips an install that would
+shadow `/usr/bin/omarchy-ai`.
 
 | Route | What you run | What it does |
 | --- | --- | --- |
 | Omarchy package | `omarchy pkg add omarchy-ai` | Installs a system copy under `/opt/omarchy-ai`, puts the commands on `PATH`, and installs a disabled user service. It does not run `install.sh`. |
 | OmaStore | Open **Omarchy AI** in the store | Unpacks the latest stable GitHub Release into your account. The first launch runs `install.sh`, enables the user service, and opens a conversation. |
-| Release archive | `bash install.sh` | Unpacks a GitHub Release in a folder you keep. You enable the user service yourself. |
+| Release archive | `bash install.sh` | Run it inside the extracted release folder you plan to keep. You enable the user service yourself. |
 
 All three need an x86-64 Omarchy desktop and a network connection during
 install. None of them ships an API key.
 
 ### Omarchy package
 
-This package is proposed in
+See the package proposal in
 [omacom/omarchy-pkgs#1196](https://github.com/omacom/omarchy-pkgs/pull/1196).
-`omarchy pkg add omarchy-ai` works after that pull request is merged and
-published. Until then, use OmaStore or the release archive.
+`omarchy pkg add omarchy-ai` requires a repository that publishes
+this package. If unavailable, use OmaStore or the release archive.
 
 ```bash
 omarchy pkg add omarchy-ai
@@ -69,17 +69,18 @@ Keep the unpacked directory. The service runs from it.
 
 On an Omarchy desktop, the copy-paste block in the
 [README fast install](../README.md#fast-install-copy-and-paste) downloads
-the newest stable `vX.Y.Z` release, checks its `.sha256`, unpacks it, runs
+the highest numbered `vX.Y.Z` release, checks its `.sha256`, unpacks it, runs
 `install.sh`, and enables the user service.
 
 To install a file you already downloaded:
 
 ```bash
-sha256sum -c omarchy-ai-<version>-linux-x86_64.tar.gz.sha256
-tar -xzf omarchy-ai-<version>-linux-x86_64.tar.gz
-cd omarchy-ai-<version>-linux-x86_64
-bash install.sh
-systemctl --user enable --now omarchy-ai.service
+# Run in a folder containing just one release archive and its checksum.
+sha256sum -c omarchy-ai-*-linux-x86_64.tar.gz.sha256 &&
+  tar -xzf omarchy-ai-*-linux-x86_64.tar.gz &&
+  cd omarchy-ai-*-linux-x86_64/ &&
+  bash install.sh &&
+  systemctl --user enable --now omarchy-ai.service
 ```
 
 `install.sh` installs missing runtime packages, creates the Python
@@ -150,24 +151,22 @@ In the panel, under **AI PROVIDER & ACCESS**:
 1. Set **Conversation model** to **Gateway voice**.
 2. Paste the key into the password field whose placeholder is **Vercel AI
    Gateway key**. You can also click **Paste**.
-3. Click **Save key**. The line under the field changes to "Vercel AI
-   Gateway key saved." The status line says "Gateway key saved — restart
-   to apply."
-4. Click **Apply saved changes**. If the service is stopped, that button
-   says **Start assistant**.
+3. Click **Save & restart**. To change a saved key, select **Replace key**.
+   If you already saved the key and only changed the model, select **Apply
+   changes now**. A stopped assistant can be started with **Start assistant**.
 
-A saved key changes the button to **Edit key**.
+Older releases may show **Save key** followed by **Apply saved changes**.
 
 ### From the terminal
 
-The same two writes, without the panel. Pipe the key on stdin. Do not pass
-it as an argument.
+The hidden prompt pipes the key to the settings helper on standard input.
+This keeps it out of your command history.
 
 Release archive, OmaStore tree, or a git checkout (run this inside that
 directory):
 
 ```bash
-printf '%s' 'YOUR_KEY' | .venv/bin/omarchy-ai-settings set-vercel-gateway-api-key
+systemd-ask-password "Vercel AI Gateway key" | .venv/bin/omarchy-ai-settings set-vercel-gateway-api-key
 .venv/bin/omarchy-ai-settings set provider omarchy
 .venv/bin/omarchy-ai-settings restart
 ```
@@ -175,7 +174,7 @@ printf '%s' 'YOUR_KEY' | .venv/bin/omarchy-ai-settings set-vercel-gateway-api-ke
 Omarchy package (`omarchy-ai-settings` is on `PATH`):
 
 ```bash
-printf '%s' 'YOUR_KEY' | omarchy-ai-settings set-vercel-gateway-api-key
+systemd-ask-password "Vercel AI Gateway key" | omarchy-ai-settings set-vercel-gateway-api-key
 omarchy-ai-settings set provider omarchy
 omarchy-ai-settings restart
 ```
@@ -226,7 +225,7 @@ wake-word process is up.
 
 On the Omarchy package, run `omarchy-ai` once before that spoken check.
 That command copies the `omachy` wake model into your config, starts the
-service, and opens a conversation. **Apply saved changes** restarts the
+service, and opens a conversation. **Apply changes now** restarts the
 service and does not copy the model. If the service was already started,
 run `omarchy-ai`, then `systemctl --user restart omarchy-ai.service`.
 Then enable it for later logins:
@@ -240,8 +239,9 @@ OmaStore and the README fast install already enable the service.
 ## 5. Wake word, voice, and typing
 
 The wake word is **omachy** (oh-MAH-chee). The model file is
-`~/.config/omarchy-ai/wake_models/omachy.onnx`. The daemon listens locally
-and connects to Vercel only after you wake it.
+`~/.config/omarchy-ai/wake_models/omachy.onnx`. Wake-word detection runs locally. During a Gemini Live conversation,
+early actions also stream audio to the Gateway for transcription. Set
+`early_actions: false` in `config.yaml` and restart to turn off that stream.
 
 - Say **omachy**, wait for the chime, then speak. Say **bye**, **goodbye**,
   **stop**, or **that's all** to hang up.
@@ -262,8 +262,8 @@ Click the **Omarchy-AI** bar icon, or run `omarchy-ai-settings get` to read
 the current settings as JSON.
 
 The panel sections are **Voice**, **Connections**, **People**, and
-**Appearance**. **AI PROVIDER & ACCESS** stays at the top. **Apply saved
-changes** restarts the user service. The panel refuses that restart while
+**Appearance**. **AI PROVIDER & ACCESS** stays at the top. **Apply changes
+now** restarts the user service. The panel refuses that restart while
 a conversation is still open. Say **bye**, then click it again.
 
 ## 7. Pair a phone
@@ -272,7 +272,7 @@ Phone access is off until you turn it on.
 
 1. Open settings → **Connections** → **PHONE BRIDGE**.
 2. Turn on **Enable phone access**.
-3. Click **Apply saved changes**.
+3. Click **Apply changes now**.
 4. Click **Pair a phone**.
 5. Scan the QR code with the phone's camera. The code expires in 5
    minutes. The panel says "Scan with the phone's camera — expires in 5
@@ -341,8 +341,7 @@ says `wake word 'omachy' not found`, that copy has not happened yet.
 **You say omachy and the conversation ends immediately.** The default
 conversation model is still **OpenAI Live**, and
 `~/.config/omarchy-ai/key` is missing. Set **Conversation model** to
-**Gateway voice**, save the Gateway key, and click **Apply saved
-changes**. The journal line is `live session crashed`.
+**Gateway voice**, enter the Gateway key and click **Save & restart**. The journal line is `live session crashed`.
 
 **The journal says `Vercel AI Gateway key is not configured`.** The key
 file is missing. Repeat [step 3](#3-enter-the-key-in-settings).
@@ -354,9 +353,9 @@ words "credits used up", means the credit balance is empty. The screen
 shows red dollar signs and a notification. Add AI Gateway Credits. See
 [pricing](https://vercel.com/docs/ai-gateway/pricing).
 
-**Apply saved changes does nothing useful.** A conversation is still open.
+**The assistant will not restart.** A conversation is still open.
 The panel says a conversation appears to be in progress. Say **bye**, then
-click **Apply saved changes** again.
+click **Apply changes now** again.
 
 **The bar icon is missing.** Archive and OmaStore installs put it on the
 right. Move it back with
@@ -378,7 +377,7 @@ package.
 
 **The settings command says `no valid Vercel AI Gateway key provided`.**
 The pipe was empty, the key is shorter than 12 characters, or a space was
-pasted with it. Paste the key again with `printf`.
+pasted with it. Run the hidden prompt again and paste only the key.
 
 ## 11. Uninstall
 
@@ -401,8 +400,9 @@ and `/usr/lib/systemd/user/omarchy-ai.service`.
 bash scripts/uninstall.sh
 ```
 
-This disables the user service and deletes
-`~/.config/systemd/user/omarchy-ai.service`. The Python environment stays
+This disables the user service and removes the service and
+`omarchyai.slice` from `~/.config/systemd/user/`. It also removes the terminal
+context hooks from Bash and Zsh. The Python environment stays
 in that directory's `.venv/`. Delete the directory when you want the
 program files gone.
 
@@ -432,12 +432,12 @@ the only key you have.
 - **OpenAI Live** talks to OpenAI directly. The field placeholder is
   **OpenAI key**. The key normally starts with `sk-`. It is stored at
   `~/.config/omarchy-ai/key`. From a terminal:
-  `printf '%s' 'sk-...' | .venv/bin/omarchy-ai-settings set-api-key`
+  `systemd-ask-password "OpenAI key" | .venv/bin/omarchy-ai-settings set-api-key`
   (or `omarchy-ai-settings` on the package).
 - **Gemini Live** talks to Google directly. The field placeholder is
   **Google AI Studio key**. It is stored at
   `~/.config/omarchy-ai/gemini-key`. From a terminal:
-  `printf '%s' 'YOUR_KEY' | .venv/bin/omarchy-ai-settings set-gemini-api-key`.
+  `systemd-ask-password "Google AI Studio key" | .venv/bin/omarchy-ai-settings set-gemini-api-key`.
 
 Jev still uses the Vercel AI Gateway key when either of those models is
-selected. Save that key too, then click **Apply saved changes**.
+selected. Enter the Gateway key and click **Save & restart**.

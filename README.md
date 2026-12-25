@@ -1,107 +1,109 @@
-<div align="center">
+# Omarchy AI
 
-```
-                    ██████╗ ███╗   ███╗ █████╗  ██████╗██╗  ██╗██╗   ██╗
-                   ██╔═══██╗████╗ ████║██╔══██╗██╔════╝██║  ██║╚██╗ ██╔╝
-                   ██║   ██║██╔████╔██║███████║██║     ███████║ ╚████╔╝ 
-                   ██║   ██║██║╚██╔╝██║██╔══██║██║     ██╔══██║  ╚██╔╝  
-                   ╚██████╔╝██║ ╚═╝ ██║██║  ██║╚██████╗██║  ██║   ██║   
-                    ╚═════╝ ╚═╝     ╚═╝╚═╝  ╚═╝ ╚═════╝╚═╝  ╚═╝   ╚═╝   
-
-             A I  —  a n   a g e n t   t h a t   r u n s   y o u r   d e s k t o p
-
-```
-
-</div>
-<div align="center">
+Control your [Omarchy](https://omarchy.org) desktop by voice or text.
+Move a window, find out why a service failed, or ask for a test run and
+keep working until the assistant reports back. You can also pair a phone
+to see the desktop and control it from another room.
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-39ff88.svg)](LICENSE)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-39ff88.svg)](pyproject.toml)
 [![Built for Omarchy](https://img.shields.io/badge/built%20for-Omarchy%20%2F%20Hyprland-39ff88.svg)](https://omarchy.org)
-[![Status: pre-alpha](https://img.shields.io/badge/status-pre--alpha%2C%20daily%20driver-39ff88.svg)](CHANGELOG.md)
+[![Status: pre-alpha](https://img.shields.io/badge/status-pre--alpha-39ff88.svg)](CHANGELOG.md)
 
-</div>
-
----
+[Get started](#getting-started) · [Demos](#gallery) · [Installation options](#installation) · [How it works](#how-it-works) · [Updates](#updates)
 
 ## Getting started
 
-Save a Vercel AI Gateway key before the first conversation. The full
-install, phone, log, and uninstall steps are in
-[Getting Started](docs/getting-started.md).
+Use an **x86-64 Omarchy desktop** with Hyprland, PipeWire, Git and
+internet access. Wake-word detection runs locally. Conversations and some tool
+decisions use remote models, which can incur [usage charges](https://vercel.com/docs/ai-gateway/pricing).
 
-1. **Install** one way:
-   - **Omarchy package** (after
-     [omacom/omarchy-pkgs#1196](https://github.com/omacom/omarchy-pkgs/pull/1196)
-     is merged): `omarchy pkg add omarchy-ai`. This puts the app in
-     `/opt/omarchy-ai` and leaves the user service disabled.
-   - **OmaStore:** open **Omarchy AI**. The first launch runs setup and
-     enables `omarchy-ai.service`.
-   - **Release archive:** check the `.sha256`, unpack, run
-     `bash install.sh`, then
-     `systemctl --user enable --now omarchy-ai.service`. The
-     [fast install](#fast-install-copy-and-paste) block does that for the
-     newest stable release.
-2. **Create a Gateway key.** Sign up at
-   [vercel.com/signup](https://vercel.com/signup). Open
-   [AI Gateway → API Keys](https://vercel.com/d?to=%2F%5Bteam%5D%2F%7E%2Fai-gateway%2Fapi-keys&title=AI+Gateway+API+Keys)
-   and click **Create key**
-   ([the dialog](https://vercel.com/d?to=%2F%5Bteam%5D%2F%7E%2Fai-gateway%2Fapi-keys%3FshowCreateKeyModal%3Dtrue&title=AI+Gateway+API+Keys)).
-   Copy the key. Vercel shows it once. Add a
-   [payment method](https://vercel.com/d?to=%2F%5Bteam%5D%2F%7E%2Fai%3Fmodal%3Dadd-credit-card)
-   to use free AI Gateway Credits. Details are in the
-   [pricing docs](https://vercel.com/docs/ai-gateway/pricing).
-3. **Save it in Omarchy AI.** Open the **Omarchy-AI** icon on the right of
-   the bar. Set **Conversation model** to **Gateway voice**. Paste into
-   the **Vercel AI Gateway key** field and click **Save key**, then
-   **Apply saved changes**. The key is stored mode `0600` at
-   `~/.config/omarchy-ai/vercel-ai-gateway-key`. From the unpacked
-   install directory:
+### 1. Install from source
 
-   ```bash
-   printf '%s' 'YOUR_KEY' | .venv/bin/omarchy-ai-settings set-vercel-gateway-api-key
-   .venv/bin/omarchy-ai-settings set provider omarchy
-   .venv/bin/omarchy-ai-settings restart
-   ```
+Run these commands as your normal desktop user in a folder you plan to
+keep. The service runs from the checkout. The installer may ask for sudo
+to install missing Arch packages and restarts the Omarchy shell to load
+the plugins.
 
-   On the Omarchy package, `omarchy-ai-settings` is on `PATH`. Drop the
-   `.venv/bin/` prefix.
+```bash
+git clone https://github.com/omribenami/Omarchy-AI.git
+cd Omarchy-AI
+bash install.sh
+systemctl --user enable --now omarchy-ai.service
+```
 
-4. **Check it.** Say **omachy** and ask it to turn the volume up.
-   `install.sh` and OmaStore also bind **Super + `**. Logs:
-   `journalctl --user -u omarchy-ai.service -f`.
+Prefer a packaged install? Use the [release installer](#fast-install-copy-and-paste)
+or [OmaStore](#omastore). If your package repository offers
+`omarchy pkg add omarchy-ai`, follow the [package setup](#omarchy-package)
+for its separate activation steps ([package proposal](https://github.com/omacom/omarchy-pkgs/pull/1196)).
 
-OpenAI Live and Gemini Live are optional. They each need their own key.
-The Gateway key is still required for Jev.
+### 2. Set up voice with one key
 
----
+1. Open [Vercel AI Gateway → API Keys](https://vercel.com/d?to=%2F%5Bteam%5D%2F%7E%2Fai-gateway%2Fapi-keys&title=AI+Gateway+API+Keys)
+   and select **Create key**. Copy the key when it appears.
+2. Open **Omarchy AI** on the right of the bar. Change **Conversation model**
+   from **OpenAI Live** to **Gateway voice**.
+3. Paste the **Vercel AI Gateway key** and select **Save & restart**.
+   If your release has separate buttons, select **Save key**, then apply
+   the pending changes.
 
-**Omarchy AI** is an agentic AI harness built specifically for
-[Omarchy](https://omarchy.org), the Arch-based Hyprland desktop. It lives
-directly in your session, with deep Omarchy integration and full control of
-the system. You talk or type to it, from the desk, from your phone, or from
-the TV across the room, and it does the work: it plans, uses real tools on
-your machine, and marks a job complete only from evidence.
+Gateway voice uses the key for speech, replies and Jev, the model that
+chooses desktop and browser actions. Direct OpenAI Live and Gemini Live
+connections use their own provider keys. Jev still needs the Gateway key.
 
-- **It operates the whole machine.** Desktop, windows and workspaces, its
-  own terminals and yours, a real browser, files, system administration,
-  and code through Claude Code or Codex, with about 90 typed tools and all
-  of Omarchy's ~230 commands behind one voice.
-- **Whole jobs, not single commands.** "Find what's using port 8080", "why
-  does my Bluetooth keep disconnecting?", "fix this bug and test it". A
-  background Task Runtime plans the job, routes each step to the right
-  worker, and certifies the result from evidence, not from its own claims.
-- **Doesn't give up quietly.** When something keeps failing it hands the job
-  to a background worker that digs deeper, and tells you it did.
-- **Works alongside you.** Its commands run in its own terminals, so it
-  never takes your keyboard, and you can keep talking while it works.
-- **Keeps its promises.** "Tell me when the build finishes" sets up a real
-  watch. When it fires, the assistant wakes up, tells you, and does the next
-  step you asked for.
-- **Asks before anything risky, and tells you it's waiting.** Installs,
-  pushes, service restarts, deletes and root need your OK. A waiting
-  approval is announced out loud and floats as an envelope on screen with
-  Approve / Deny; root needs a click, not just a spoken yes.
+<details>
+<summary>Set the key from a terminal instead</summary>
+
+From the checkout or unpacked release, use a hidden prompt to keep the
+key out of shell history. For a system package, omit `.venv/bin/`.
+
+```bash
+systemd-ask-password "Vercel AI Gateway key" | .venv/bin/omarchy-ai-settings set-vercel-gateway-api-key
+.venv/bin/omarchy-ai-settings set provider omarchy
+.venv/bin/omarchy-ai-settings restart
+```
+
+The settings helper stores the key in
+`~/.config/omarchy-ai/vercel-ai-gateway-key` with owner-only permissions
+(`0600`). Keep this file private.
+
+</details>
+
+### 3. Try a request
+
+Say **omachy** (oh-MAH-chee), wait for the chime, then ask *“What time is
+it?”* Say **bye** to end the conversation. Press **Super + backtick** to
+start without the wake word or **Super + Ctrl + backtick** to type silently.
+
+If you get no reply, run `systemctl --user is-active omarchy-ai.service`
+and check the [first-run troubleshooting guide](docs/getting-started.md#10-when-the-first-run-fails).
+An active service confirms that the daemon started. A reply also tests your
+provider connection.
+
+## What it does
+
+**Omarchy AI** is an agentic assistant that runs as a systemd user service.
+It can act directly in your session or run longer jobs in its own terminals.
+The Task Runtime records the steps and checks results against evidence
+such as command output and test results.
+
+| Try asking | What happens |
+| --- | --- |
+| “Move this terminal to workspace 4.” | Targets the window and checks where it landed. |
+| “What’s listening on port 8080?” | Inspects local processes and reports what it finds. |
+| “When the build finishes, tell me whether it passed.” | Watches the terminal and reports back after the conversation ends. |
+| “What’s the latest stable Linux kernel?” | Searches the web through the Gateway. Ask to see the page to open it in the browser. |
+| “Run this project’s tests and fix the failure.” | Can hand coding work to Codex or Claude Code and run checks locally. |
+| “Cast my desktop to the projector.” | Finds a paired Android receiver and streams the desktop and audio. |
+
+Review approval requests for sensitive actions such as installs, deletes
+and pushes. Root actions require a click. Read about [approvals and
+untrusted content](#11-approvals-untrusted-content-and-memory) and
+[known gaps](#known-gaps) before granting access to your accounts.
+
+The optional [Forge integration](https://github.com/omribenami/forge/tree/main/integrations/omarchy#install)
+adds 3D design and fit checks. You can inspect an assembly in Playground,
+request a revision and send the STL to a paired phone through Flux.
 
 <div align="center">
 
@@ -109,101 +111,9 @@ https://github.com/user-attachments/assets/ea736181-9cf3-423a-b7d5-91a895fe6589
 
 </div>
 
----
-
-## What it does
-
-Say the wake word ("omachy"), press **Super + `**, or type with
-**Super + Ctrl + `**, then talk normally. Real requests from daily use:
-
-**Diagnose and fix, verified**
-- *"The nginx service keeps failing to start. Find out why from the journal
-  and fix it."* / *"Find what is holding port 8080."* / *"Bluetooth
-  headphones keep disconnecting; investigate."* — the Task Runtime plans
-  acceptance criteria, investigates read-only first, asks before changing
-  anything, and reports **verified done** only when the harness's own
-  evidence proves it.
-- *"Install and configure `restic`, then verify a test backup restores."* —
-  installs through `pacman`/`yay` in its own terminal, answers the sudo
-  prompt from your keyring, and checks the result instead of assuming it.
-- *"Convert this recording to H.265 under 20 MB."* / *"Set up a systemd timer
-  that backs up ~/Projects every night."* — the System agent combines the
-  tools installed here, reading their local `--help` for the exact version.
-
-**Code and repositories**
-- *"Run this project's tests and fix the failing one."* — hands the change to
-  Claude Code or Codex, has a different agent review it, re-runs the tests
-  itself, and keeps a git checkpoint to roll back to.
-- *"Open an issue on the Omarchy repository about the Wi-Fi driver freezing
-  the system."* — drafts it, reads the title back, and files it with your
-  GitHub login after you agree. Pushes and other public actions always wait
-  for approval.
-- *"In the focused terminal, tell Claude: …"* — relays a prompt to Claude
-  Code, Codex or aider word for word, multi-line text included, and checks
-  it arrived.
-
-**3D design and printing with [Forge](https://github.com/omribenami/forge#readme)**
-- *"Design a desk mount for my controller. Show it on the projector with
-  the controller seated."* With the optional [Forge integration](https://github.com/omribenami/forge/tree/main/integrations/omarchy#install),
-  you can inspect the assembly in Playground, revise the mount and send the
-  STL to your phone through Flux.
-- *"Keep the mounting holes, tighten the grip and show me the new version."*
-  [Codex modeling briefs](https://github.com/omribenami/forge/tree/main/integrations/omarchy#optional-codex-modeling)
-  let Omarchy AI delegate designs, revisions and fit checks to your configured
-  Codex model, including Astra 6.3. Review the slice before you print.
-  Starting the printer requires separate confirmation.
-
-**Long-running work**
-- *"Watch the kernel build and tell me when it finishes; if it succeeds,
-  install it."* — a real watch judged by Jev from the terminal's output,
-  with the next step attached. It reports back even after the conversation
-  ended.
-- *"Check free disk space every morning at 8 and warn me if the root
-  partition drops below 15%."* — a recurring background command with an
-  alert condition, running whether or not a conversation is open.
-
-**Terminals and remote machines**
-- *"SSH to the staging server and check which containers are unhealthy."* —
-  works on that machine through the terminal, labels which machine each
-  result came from, and never closes a session on its own.
-- *"What did that build end up doing?"* — reads the terminal's real text,
-  not a screenshot.
-
-**The web**
-- *"Fill in the conference registration form: name, company, and the
-  workshop track."* / *"Search the Arch Wiki for PipeWire echo cancellation
-  and open the page."* — a dedicated, signed-in Chromium driven by a
-  DOM-level agent, verified by an independent check of the final page; it
-  asks for anything missing rather than inventing personal details.
-- *"Sign in to GitHub with Google."* — clicks the provider button and picks
-  the offered account; passwords and 2FA codes are always left to you.
-- *"Why did that fail?"* — reads the page (signed out, disabled button,
-  error banner) and names the cause.
-
-**Meeting rooms, phones and TVs**
-- *"Cast my screen to the meeting-room TV."* — mirrors screen and audio to a
-  paired Android TV or projector, and guides pairing a new one. While
-  casting, the TV's microphone can carry the conversation.
-- From a paired phone on your LAN or tailnet: talk or type to the assistant,
-  watch the desktop live, unlock the screen, or send the output to the TV.
-- *"Find the signed contract in my email and save the attachment."* — reads
-  Gmail and the other services you connect through Composio instead of
-  screen-scraping.
-
-**Instant desktop control**
-- *"Move this terminal to workspace 4"*, *"mute the mic"*, *"fullscreen the
-  terminal, not the browser"* — Jev handles simple commands the moment you
-  stop talking (about 0.4s), verifies them, and the reply is just "done".
-- *"Start a full-screen recording with system audio"*, *"switch to the
-  Tokyo Night theme"*, *"remind me at 15:00 to review the deploy"* —
-  straight through Omarchy's own ~230 commands and its reminder popups.
-- *"Show my current tasks and scheduled routines."* — on-screen HUDs.
-
----
-
 ## Gallery
 
-**Phone session**: mirror the screen to your phone and operate the PC by talking to Omarchy.
+**Phone session** — Mirror the screen to your phone and operate the PC by talking to Omarchy.
 
 <div align="center">
 
@@ -211,7 +121,7 @@ https://github.com/user-attachments/assets/7abed3fa-ed55-4835-b77a-4d0a1ab85f1f
 
 </div>
 
-**Phone bridge**: talk from a paired phone to Omarchy while mirroring the PC to Android TVs in your network.
+**Phone bridge** — Talk from a paired phone to Omarchy while mirroring the PC to Android TVs in your network.
 
 <div align="center">
 
@@ -219,7 +129,7 @@ https://github.com/user-attachments/assets/6d20a7b9-3806-4248-be12-83bdddf63f66
 
 </div>
 
-**TV screen mirroring**: WebRTC cast to a paired Android TV / projector.
+**TV screen mirroring** — WebRTC cast to a paired Android TV / projector.
 
 <div align="center">
 <img src="docs/media/tv-mirroring-1.jpg" alt="TV screen mirroring 1" width="420" />
@@ -228,12 +138,113 @@ https://github.com/user-attachments/assets/6d20a7b9-3806-4248-be12-83bdddf63f66
 
 ---
 
+## Installation
+
+For the latest code, follow [Install from source](#1-install-from-source).
+For a published version, choose one of the routes below. After installing,
+[configure voice](#2-set-up-voice-with-one-key) and try a request.
+
+### Fast install (copy and paste)
+
+Run this Bash block on Omarchy to download the highest numbered
+`vX.Y.Z` archive from [GitHub Releases](https://github.com/omribenami/Omarchy-AI/releases).
+It checks the published SHA-256 checksum before extracting the archive.
+
+```bash
+(
+set -euo pipefail
+mkdir -p "$HOME/.local/share/omarchy-ai-releases"
+cd "$HOME/.local/share/omarchy-ai-releases"
+# Highest numbered vX.Y.Z GitHub Release (skips demo-media and non-version tags).
+version="$(curl -fsSL "https://api.github.com/repos/omribenami/Omarchy-AI/releases?per_page=100" \
+  | grep -o '"tag_name": *"v[0-9]*\.[0-9]*\.[0-9]*"' | grep -o '[0-9]*\.[0-9]*\.[0-9]*' \
+  | sort -V | tail -1)"
+[ -n "$version" ] || { echo "Could not find an Omarchy AI release" >&2; exit 1; }
+echo "Installing Omarchy AI $version"
+package="omarchy-ai-${version}-linux-x86_64.tar.gz"
+base="https://github.com/omribenami/Omarchy-AI/releases/download/v${version}"
+curl -fL "$base/$package" -o "$package"
+curl -fL "$base/$package.sha256" -o "$package.sha256"
+sha256sum -c "$package.sha256"
+tar -xzf "$package"
+cd "omarchy-ai-${version}-linux-x86_64"
+bash install.sh
+systemctl --user enable omarchy-ai.service
+systemctl --user restart omarchy-ai.service
+)
+```
+
+Keep the extracted folder under `~/.local/share/omarchy-ai-releases/`.
+For a manual install, download the matching `.tar.gz` and `.sha256` assets
+from the same release and follow the [archive steps](docs/getting-started.md#release-archive).
+
+### OmaStore
+
+Open **Omarchy AI** in [OmaStore](https://github.com/KitsuneSemCalda/OmaStore).
+On first launch, [the launcher](bin/omarchy-ai) runs setup in the extracted
+release, enables the user service and opens a conversation. Leave the
+terminal open until setup finishes.
+
+### Omarchy package
+
+If the package is available in your repository, run
+`omarchy pkg add omarchy-ai`. This route installs under `/opt/omarchy-ai`
+and leaves the service disabled. Follow the [package instructions](docs/getting-started.md#omarchy-package)
+to install the panel and shortcuts, save the key, run `omarchy-ai` once
+to copy the wake model and enable the service.
+
+### What the installer changes
+
+[install.sh](install.sh) checks [native dependencies](docs/DEPENDENCIES.md)
+and runs [setup](scripts/setup.sh). Setup creates a `.venv` with access to
+the system GStreamer bindings, syncs the locked Python dependencies with
+`uv` and installs the wake models, command launchers, desktop plugins,
+terminal integration and shortcuts. It preserves existing settings and keys
+in `~/.config/omarchy-ai/`. Let setup create the environment on a fresh clone.
+
+If `npm` is available, setup also installs `agent-desktop` for in-app controls.
+The installer writes the user service and its resource slice. The
+`systemctl --user enable --now` step starts the service and enables it at
+login. Check its health and recent logs from the install directory.
+
+```bash
+.venv/bin/omarchy-ai-doctor --quick
+journalctl --user -u omarchy-ai.service -n 80 --no-pager
+```
+
+### Optional devices and services
+
+- **Phone** — In **Connections**, enable phone access, apply the change
+  and choose **Pair a phone**. The [pairing guide](docs/getting-started.md#7-pair-a-phone)
+  covers LAN and Tailscale access over TCP 8766.
+- **TV or projector** — Casting uses TCP 8765 for signaling. The Android
+  build tools are only needed to build the receiver. CI releases include
+  its source. To build manually, run `mise install` in `android-receiver/`,
+  then `mise exec -- ./gradlew :app:assembleDebug`.
+- **Connected accounts** — Add [Composio](docs/COMPOSIO.md) in **Connections**.
+  To store a token for a custom tool, run `.venv/bin/omarchy-ai-vault set "example service"`
+  and enter it at the prompt.
+
+The installer leaves firewall rules alone. Limit network access to trusted
+devices. For a desktop-only setup you can skip all three options.
+
+### Uninstall
+
+For a checkout, release archive or OmaStore install, run
+`bash scripts/uninstall.sh` from the install directory. It stops and disables
+the user service and removes the user unit, resource slice and terminal
+hooks. Your settings, keys, plugins, shortcuts and project files remain.
+See [complete removal instructions](docs/getting-started.md#11-uninstall)
+for desktop cleanup and system package removal.
+
+---
+
 ## How it works
 
-**Jev is the switchboard.** Every request goes through two passes: a fast
-one the moment you stop talking, and an accurate one before anything runs.
-The live model (Gemini) generates the payload, the concrete tool call, and
-Jev makes the final routing decision on every call.
+**Jev routes Gemini Live requests.** During speech, the assistant can
+act on clear instructions as they arrive. When you pause, a fast check
+looks for simple commands. For more involved requests, Gemini proposes
+tool calls and Jev checks whether each one matches your request.
 
 ```mermaid
 flowchart TB
@@ -245,7 +256,7 @@ flowchart TB
         RT[Route: instant · desktop · web · whole task<br/>terminal · files · info · conversation]
     end
     subgraph Voice["Payload (live model)"]
-        L[Gemini Live · OpenAI Live<br/>or Omarchi-ai]
+        L[Gemini Live]
         G[Echo gate + stuck-turn guard]
     end
     subgraph Pass2["Pass 2: accurate (Jev switchboard, every call, ~0.3s)"]
@@ -283,11 +294,10 @@ flowchart TB
   play/pause, fullscreen) runs at once and is verified, typically in about
   0.4s. The same call classifies the request into a route, which pass 2
   uses as a hint.
-- **The live model generates the payload.** It talks, reasons, plans and
-  writes the tool call: OpenAI Live (`gpt-live-1`, delegating to `gpt-5`),
-  Google Gemini Live, or Omarchi-ai. It is the only part that generates
-  words. Slow tools run in the background, so you can always keep talking.
-- **Pass 2, accurate: Jev decides every call.** Before a call runs, Jev
+- **The conversation model** generates replies and proposes tool calls.
+  Slow tools can run in the background while you keep talking. OpenAI
+  Live and Gateway voice each use their own dispatch logic.
+- **Pass 2, tool review.** Before a call runs, Jev
   judges it against your latest words, the earlier turns, the pass-1 route
   and the calls already made. Code then applies a fixed policy: **execute**
   it; **send it back** with the reason when the target or values are wrong
@@ -328,7 +338,7 @@ src/omarchy_ai/
               memory, Jev client, agenda/heartbeat and schedules, skills,
               updates, GitHub issue reporting
   voice/      wake word, OpenAI Live (aiortc), Gemini Live (echo gate,
-              stuck-turn guard, missions), Omarchi-ai provider, the Jev
+              stuck-turn guard, missions), Gateway voice provider, the Jev
               switchboard (fast pass + per-call review), echo
               cancellation, TV microphone, HUD/status IPC
   runtime/    Task Runtime: task records, Jev control, permissions, shell,
@@ -349,7 +359,7 @@ android-receiver/  Kotlin/Compose Android TV receiver app
 quickshell/        Quickshell/QML plugins: watchdog HUD, task/routine HUDs and
                    approval envelope, text chat, window labels, settings,
                    TV picker, quota alert
-systemd/           omarchy-ai.service template
+systemd/           omarchy-ai.service template and omarchyai.slice
 docs/              getting-started, ADR-0001 (architecture),
                    ADR-0002 (Task Runtime), ADR-0003 (Jev switchboard),
                    JEV-DESKTOP, gemini-live, DEPENDENCIES, media
@@ -468,6 +478,9 @@ request, or automatically when the assistant keeps failing at something.
 
 ### 3. The web: a real, signed-in browser
 
+- **Public questions.** `web_search` requests a short answer through the
+  AI Gateway. For navigation, forms and pages you want to see, use the
+  browser. Its worker runs in a separate process to keep voice responsive.
 - **Jev browser agent.** `browser_task` drives the assistant's own dedicated
   Chromium over DevTools with
   [`browser-use/jev-ultrafast`](https://github.com/browser-use/jev-ultrafast):
@@ -492,7 +505,11 @@ request, or automatically when the assistant keeps failing at something.
 
 ### 4. The desktop
 
-About 90 typed tools plus Omarchy's full command set:
+For native applications, the assistant can use the accessibility tree.
+When controls are unavailable there, it can locate a button in a screenshot,
+zoom in and click or scroll with a Wayland virtual pointer. In its own
+terminals, it reads the tmux pane and can navigate menus with a limited
+set of keys. These actions can send screen content or terminal text to Jev.
 
 - Volume/mute, mic mute, brightness, night light, Bluetooth, battery, media
   playback, screenshots, screen recording, lock (and unlock from a paired
@@ -573,20 +590,20 @@ About 90 typed tools plus Omarchy's full command set:
 
 ### 7. Voice and conversation
 
-- **Wake word, keybinding or text.** A local wake word (`openWakeWord`)
-  listens continuously and connects to a provider only when triggered: no
-  connection and no per-second billing outside a conversation. "omachy"
-  ships; add your own `.onnx` models. **Super + `** starts
-  a voice conversation, **Super + Ctrl + `** a typed one in the chat HUD
-  (it answers in text, silently).
-- **Three providers.** **Gemini Live** (full duplex, desktop and phone),
-  **OpenAI Live** (`gpt-live-1` over WebRTC, delegating to `gpt-5`), and
-  **Omarchi-ai** (turn-based: Jev decisions, Gateway transcription and TTS).
-- **Jev switchboard** ([ADR-0003](docs/ADR-0003-jev-switchboard.md)): simple
-  commands run the moment you stop talking; every tool call the live model
-  makes is reviewed first, sent back with the reason when it's wrong, asked
-  about when the request is ambiguous, and rerouted to the desktop loop or
-  the Task Runtime when that's the right executor.
+- **Wake word, shortcut or text.** A local `openWakeWord` worker listens
+  for “omachy”. Put additional `.onnx` models in
+  `~/.config/omarchy-ai/wake_models/` and select them in Settings.
+- **Conversation modes.** Choose Gateway voice for turn-based speech or
+  use a direct connection to OpenAI Live or Gemini Live.
+- **Early actions on Gemini Live.** By default a second recognizer
+  transcribes live microphone audio through the AI Gateway. This lets
+  a clear command such as “switch to workspace four” run while you
+  continue speaking. Set `early_actions: false` in
+  `~/.config/omarchy-ai/config.yaml` and restart the service to disable
+  that extra stream.
+- **Jev switchboard** ([ADR-0003](docs/ADR-0003-jev-switchboard.md)).
+  Jev reviews Gemini tool calls, flags ambiguous requests and can route
+  work to desktop tools or the Task Runtime.
 - **Natural talking.** Private PipeWire echo cancellation, so its own voice
   can't cut it off (you still can); a stuck-turn guard answers within about
   two seconds even with a TV on; slow tools run in the background so you can
@@ -824,8 +841,8 @@ the Task Runtime and scheduled jobs.
 
   Active rules are in `~/.local/state/omarchy-ai/learned_preferences.yaml`,
   with their metadata and open proposals in `memory.json` beside it.
-- **Notes are recalled, not injected.** Facts ("the spare key is in the
-  blue drawer") and procedures are saved through the same ask-first flow
+- **Memory notes.** Facts ("the test fixture is in the
+  examples folder") and procedures are saved through the same ask-first flow
   and the same untrusted-content rule, but only standing rules are in every
   prompt: the catalog tool `recall` finds a note when it is needed (a local
   SQLite FTS5 index; optional Gateway embeddings, off by default). A new
@@ -834,8 +851,8 @@ the Task Runtime and scheduled jobs.
   notes unused for 90 days are listed for review (nothing is dropped):
 
   ```bash
-  .venv/bin/omarchy-ai-settings memory-add --kind fact "the spare key is in the blue drawer"
-  .venv/bin/omarchy-ai-settings memory-recall "spare key"
+  .venv/bin/omarchy-ai-settings memory-add --kind fact "the test fixture is in the examples folder"
+  .venv/bin/omarchy-ai-settings memory-recall "test fixture"
   .venv/bin/omarchy-ai-settings memory-stale --days 90
   .venv/bin/omarchy-ai-settings memory-confirm --keep-both <id>
   .venv/bin/omarchy-ai-settings memory-embeddings on|off
@@ -898,188 +915,6 @@ the Task Runtime and scheduled jobs.
 
 ---
 
-## Installation
-
-New installs start with [Getting Started](docs/getting-started.md): a
-Vercel AI Gateway key, then **Gateway voice**. The three routes are
-below.
-
-### Omarchy package
-
-`omarchy pkg add omarchy-ai` is the Omarchy package proposed in
-[omacom/omarchy-pkgs#1196](https://github.com/omacom/omarchy-pkgs/pull/1196).
-It installs under `/opt/omarchy-ai`, puts `omarchy-ai` and
-`omarchy-ai-settings` on `PATH`, and leaves the user service disabled.
-It does not run `install.sh`. What it installs, how to start it, and how
-to remove it are in [Getting Started](docs/getting-started.md#1-install).
-
-### OmaStore
-
-[OmaStore](https://github.com/KitsuneSemCalda/OmaStore) lists this app once
-`omastore.toml` is on the default branch. The store installs the latest
-stable release archive. It extracts that archive and runs `bin/omarchy-ai`;
-it does not run `install.sh` during install. The launcher runs `install.sh`
-the first time this tree is not already the active install, then starts
-`omarchy-ai.service` and opens a conversation.
-
-OmaStore installs `v0.12.1` or newer, which includes `bin/omarchy-ai`.
-`v0.12.0` predates that launcher, so the store does not install it.
-
-### Fast install (copy and paste)
-
-On an x86-64 Omarchy desktop, paste this whole block into a terminal.
-Internet access is required; missing system packages ask for sudo approval.
-Existing API keys and settings are preserved.
-
-```bash
-(
-set -euo pipefail
-mkdir -p "$HOME/.local/share/omachy-ai-releases"
-cd "$HOME/.local/share/omachy-ai-releases"
-# Newest stable vX.Y.Z GitHub Release (skips demo-media and non-version tags).
-version="$(curl -fsSL "https://api.github.com/repos/omribenami/Omarchy-AI/releases?per_page=100" \
-  | grep -o '"tag_name": *"v[0-9]*\.[0-9]*\.[0-9]*"' | grep -o '[0-9]*\.[0-9]*\.[0-9]*' \
-  | sort -V | tail -1)"
-[ -n "$version" ] || { echo "Could not find an Omarchy AI release" >&2; exit 1; }
-echo "Installing Omarchy AI $version"
-package="omarchy-ai-${version}-linux-x86_64.tar.gz"
-base="https://github.com/omribenami/Omarchy-AI/releases/download/v${version}"
-curl -fL "$base/$package" -o "$package"
-curl -fL "$base/$package.sha256" -o "$package.sha256"
-sha256sum -c "$package.sha256"
-tar -xzf "$package"
-cd "omarchy-ai-${version}-linux-x86_64"
-bash install.sh
-systemctl --user enable --now omarchy-ai.service
-systemctl --user restart omarchy-ai.service
-)
-```
-
-The block finds the newest stable `vX.Y.Z` release itself (the non-package
-`demo-media` release is skipped), so it never needs editing. To install a
-specific version, replace the `version=...` lines with, for example,
-`version=0.5.0`. The `.sha256` file is checked before the archive is unpacked.
-
-Keep the extracted directory: the service runs from it. The installer
-installs missing native packages, creates the locked Python environment,
-installs the desktop plugins, copies the wake-word models, creates the user
-config and installs the systemd service. It never guesses or overwrites your
-API key.
-
-Then open the **Omarchy AI** settings panel on the right side of the bar.
-Set **Conversation model** to **Gateway voice** and save the
-**Vercel AI Gateway key**: the one key for Jev's desktop, browser, image and
-Task Runtime decisions (no separate TypeSafe token), Gateway speech, and
-Gateway text. OpenAI Live and Gemini Live are optional. Each connects to
-that provider with its own key. The steps are in
-[Getting Started](docs/getting-started.md).
-
-With Gemini selected, a failing voice model is replaced mid-conversation in
-this order: Gemini 3.8 Live, GPT Realtime 2 through the Gateway key, then
-the older Gemini Live models; a step whose key is missing is skipped. Press
-**Apply saved changes** when done. Keys are saved
-owner-only in `~/.config/omarchy-ai/key`, `gemini-key` and
-`vercel-ai-gateway-key`. To let it answer sudo prompts, enable **Sudo
-Access**; the password is kept in GNOME Keyring. New installs default to the
-`omachy` wake word and the ASCII visualizer. Refresh paired phone pages after
-upgrading.
-
-For an existing source checkout: `git pull --ff-only`, `bash install.sh`,
-then restart `omarchy-ai.service`.
-
-### Release package
-
-Download `omarchy-ai-<version>-linux-x86_64.tar.gz` and its `.sha256` from the
-GitHub Release `v<version>`, then:
-
-```bash
-sha256sum -c omarchy-ai-<version>-linux-x86_64.tar.gz.sha256
-tar -xzf omarchy-ai-<version>-linux-x86_64.tar.gz
-cd omarchy-ai-<version>-linux-x86_64
-./install.sh
-```
-
-The bundle contains the app wheel and source, the dependency lockfile,
-plugins, wake models, a pinned Jev Ultrafast wheel (the installer checks its
-`Agent` imports) and the Android receiver at `android/omarchy-ai-receiver.apk`.
-It does not change firewall rules, and prints the `adb install -r` command
-for the receiver. Python dependencies and native packages are downloaded
-during installation, so it is not an offline installer.
-
-### From source
-
-**1. Native dependencies** (see [`docs/DEPENDENCIES.md`](docs/DEPENDENCIES.md)):
-
-```bash
-sudo pacman -S --needed android-tools gst-plugins-bad gst-plugins-good \
-  gradle qrencode python-gobject pipewire-audio pipewire-pulse libpulse uv
-yay -S android-sdk-cmdline-tools-latest
-```
-
-GStreamer, PipeWire, `xdg-desktop-portal-hyprland`, `avahi-daemon` and
-`python-gobject` ship with Omarchy; `install.sh` installs missing runtime
-packages. The Android SDK and Gradle are only needed to rebuild the receiver.
-
-**2. Clone and install:**
-
-```bash
-git clone https://github.com/omribenami/Omarchy-AI.git ~/Git/omarchy-ai
-cd ~/Git/omarchy-ai
-bash install.sh
-```
-
-`setup.sh` creates a `uv` venv **with `--system-site-packages`** (a plain
-`uv venv` can't see the system GStreamer bindings), runs `uv sync`, writes a
-starter `~/.config/omarchy-ai/config.yaml` and installs the systemd user unit.
-
-**3. API key.** Use the settings panel, which writes the key `0600` and never
-echoes it back. Without the panel, pipe it on stdin (never as an argument,
-since argv is readable through `/proc/<pid>/cmdline`):
-
-```bash
-echo -n "sk-..." | .venv/bin/omarchy-ai-settings set-api-key
-```
-
-**4. Wake word:** "omachy" ships in
-[`wake_models/`](wake_models/) and is installed to
-`~/.config/omarchy-ai/wake_models/`. Add or remove `.onnx` models there.
-
-**5. Enable and start the service:**
-
-```bash
-systemctl --user enable --now omarchy-ai
-journalctl --user -u omarchy-ai -f
-```
-
-**6. Firewall**, if casting or the phone bridge should be reachable on your
-LAN (adjust the subnet):
-
-```bash
-sudo ufw allow from 192.168.1.0/24 to any port 8765 proto tcp  # casting signaling
-sudo ufw allow from 192.168.1.0/24 to any port 8766 proto tcp  # phone bridge
-```
-
-For the phone bridge over Tailscale, both devices must be on the tailnet and
-its rules must allow TCP 8766. Restart the service if Tailscale connects after
-it started, to refresh the certificate, and pair again after a hostname or IP
-change.
-
-**7. Android receiver** (casting only): locally built release packages include
-the APK. Otherwise (CI-built releases, source checkouts) it is built on the
-first `install_receiver_on_tv` call, or with
-`cd android-receiver && mise exec -- ./gradlew :app:assembleDebug` (run
-`mise install` there first for the pinned JDK/SDK).
-
-**8. Connected services** (optional): sign in with Composio from the
-settings panel's Connections section ([docs/COMPOSIO.md](docs/COMPOSIO.md)).
-Tokens your own tools need go in the local vault:
-
-```bash
-.venv/bin/omarchy-ai-vault set "home assistant"   # asks for the value, no echo
-```
-
----
-
 ## Updates
 
 Omarchy AI checks GitHub Releases at startup and every 15 minutes. A release
@@ -1120,7 +955,13 @@ receiver updates are separate.
 
 **Source checkouts are never self-updated.** When the service runs from a
 git checkout (`install.sh` from a clone), "update yourself" says so and
-leaves it alone; use `git pull --ff-only` and `bash install.sh`.
+leaves it alone. To update a checkout, run the following commands there.
+
+```bash
+git pull --ff-only
+bash install.sh
+systemctl --user restart omarchy-ai.service
+```
 
 **Older installs.** An install unpacked before `versions/` existed moves to
 it on its first update, once: the new version goes into `versions/`, the unit
@@ -1141,8 +982,7 @@ was filed. Opt-in, per machine, stored `0600` at
 `~/.config/omarchy-ai/github-issue-token`:
 
 ```bash
-GITHUB_ISSUE_TOKEN=<a fine-grained PAT, Issues: write only on omribenami/Omarchy-AI> \
-  .venv/bin/python -m omarchy_ai.cli.settings set-github-issue-token
+systemd-ask-password "GitHub token (Issues write access for this repository)" | .venv/bin/omarchy-ai-settings set-github-issue-token
 ```
 
 `forget-github-issue-token` removes it.
@@ -1258,8 +1098,6 @@ gh release view v<version> --repo omribenami/Omarchy-AI --json assets \
 
 ## Known gaps
 
-Documented honestly rather than papered over:
-
 - **The risk classifier covers Task Runtime commands, not every live
   tool.** Live tools go through the approval policy by effect class (sends,
   destructive actions and taint), but a live tool's own arguments are not
@@ -1269,7 +1107,7 @@ Documented honestly rather than papered over:
   scripted terminals, and still depend on the model following them; it can
   still call a job done before reading the final check.
 - **The switchboard covers Gemini (desktop and phone).** OpenAI Live and
-  Omarchi-ai keep their own dispatch, and mission sub-steps are judged as
+  Gateway voice keep their own dispatch, and mission sub-steps are judged as
   one `run_mission` call. Each state-changing call pays about 0.3s for the
   review; a focus → type → Enter chain pays it three times.
 - **The phone bridge** has no per-phone action history and doesn't drive the
@@ -1288,10 +1126,9 @@ Documented honestly rather than papered over:
   External writes additionally wait on a confirm card. Disconnecting in the
   panel only removes this machine's credential; revoke grants in Composio or
   at the provider.
-- The settings panel's path to the settings CLI is hardcoded to the original
-  checkout location; see [`quickshell/README.md`](quickshell/README.md) if you
-  cloned elsewhere. The daemon runs fine without the plugins (IPC calls just
-  log a warning).
+- If you move the checkout, rerun `bash install.sh` from the new location
+  and restart the service. Setup writes the install path into the user
+  service and [desktop plugins](quickshell/README.md).
 
 See [`docs/`](docs/) for the architecture decisions.
 

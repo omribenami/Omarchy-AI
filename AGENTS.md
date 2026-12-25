@@ -2,21 +2,23 @@
 
 ## Project Structure & Module Organization
 
-Core Python code lives under `src/omarchy_ai/`. Keep features within the existing domains: `voice/` for realtime audio, `execution/` for desktop actions, `display/` for casting, `phone/` for the mobile bridge, and `core/` for daemon state. Tests are in `tests/` and generally mirror behavior rather than package paths. Quickshell/QML plugins live in `quickshell/plugins/`; the Kotlin Android receiver is in `android-receiver/`. Operational assets and documentation belong in `systemd/`, `wake_models/`, `scripts/`, and `docs/`. Read `docs/ADR-0001-architecture.md` before changing architecture or hardware integrations.
+Core Python code lives under `src/omarchy_ai/`. Keep features within the existing domains: `voice/` for realtime audio, `runtime/` for the Task Runtime, `execution/` for desktop actions, `display/` for casting, `phone/` for the mobile bridge, and `core/` for daemon state. Tests are in `tests/` and generally mirror behavior rather than package paths. Quickshell/QML plugins live in `quickshell/plugins/`; the Kotlin Android receiver is in `android-receiver/`. Operational assets and documentation belong in `systemd/`, `wake_models/`, `scripts/`, and `docs/`. Read `docs/ADR-0001-architecture.md` before changing architecture or hardware integrations.
+
+QML changes do not reach the live shell until the plugins are (re)installed: `bash scripts/install-plugins.sh` copies them into `~/.config/omarchy/plugins/` and `scripts/setup.sh` runs it during install. See `quickshell/README.md`.
 
 ## Build, Test, and Development Commands
 
 - `bash install.sh` installs native dependencies, creates the project environment, and configures the user service.
 - `uv sync --locked` synchronizes Python dependencies from `uv.lock` (the installed environment requires the setup script's system-site-packages configuration).
 - `uv sync --frozen --group dev` installs the dev tools (pytest, ruff, mypy, coverage) that the CI gates use.
-- Run the CI gates (`.github/workflows/ci.yml`) before a pull request: `uv lock --check`, `uv run --frozen ruff check`, `uv run --frozen ruff format --check`, `uv run --frozen mypy`, `CI=1 uv run --frozen pytest -q`. `CI=1` skips tests marked `live` or `hardware`; pytest also collects `evals/`.
+- Run the CI gates (`.github/workflows/ci.yml`, on Python 3.12 and 3.13) before a pull request: `uv lock --check`, `uv run --frozen ruff check`, `uv run --frozen ruff format --check`, `uv run --frozen mypy`, `CI=1 uv run --frozen pytest -q`. `CI=1` skips tests marked `live` or `hardware`; pytest also collects `evals/`.
 - `.venv/bin/python -m unittest discover -s tests` still runs the Python test suite (the XDG isolation in `tests/conftest.py` applies only under pytest).
 - `node --test tests/phone_text.test.cjs` runs the phone-page JavaScript tests.
-- `uv run --frozen pytest tests/chaos -m chaos` runs the fault-injection tests (`core/crashpoints.py`, `tests/chaos/harness.py`). `OMARCHY_CHAOS_RUNS=<n>` lengthens the randomized crash loop (CI runs 9).
+- `uv run --frozen pytest tests/chaos -m chaos` runs the fault-injection tests: `tests/chaos/harness.py` executes targets in a child process with a crashpoint from `core/crashpoints.py` armed (`OMARCHY_CRASHPOINTS`), kills it, and restarts against the same state. They run in the regular CI suite.
 - `uv run --frozen python -m evals compare` scores the behavior evals for the legacy prompt and prompt v2 against `evals/baselines/deterministic.json` (`--update` rewrites it). The injection suite is `evals/injection/`. See `evals/README.md`.
 - `uv build` creates Python distributions.
 - `cd android-receiver && mise exec -- ./gradlew :app:assembleDebug` builds the debug APK with the pinned JDK/SDK environment.
-- `bash scripts/build-install-package.sh` creates a release bundle; use a clean, committed checkout.
+- `bash scripts/build-install-package.sh` creates a release bundle; it refuses an uncommitted tree, a stale `uv.lock`, and a `CHANGELOG.md` without a `## [<version>]` section with `### Highlights` bullets. A release publishes when a `vX.Y.Z` tag is pushed (`.github/workflows/release.yml`); bumping the version in `pyproject.toml` requires `uv lock` and the CHANGELOG section in the same change.
 
 ## Coding Style & Naming Conventions
 
@@ -26,7 +28,7 @@ Use four-space indentation and standard Python conventions: `snake_case` for fun
 
 Python tests use `unittest`, including `unittest.mock`; name files `test_*.py` and methods `test_<behavior>`. Add regression coverage for fixes, especially subprocess, configuration, and session-state changes. Mock external services and desktop commands; document any validation requiring real PipeWire, Hyprland, phone, or TV hardware. Mark tests that need a real network service `live` and tests that need real hardware `hardware`.
 
-Tests never touch the live desktop or the user's state. `tests/conftest.py` points the XDG directories at a throwaway directory before `omarchy_ai` is imported. `tests/no_live_desktop.py` raises `LiveDesktopCall` when a test starts a desktop or device binary (`hyprctl`, `omarchy*`, `wtype`, `wl-copy`, `wpctl`, `pactl`, `notify-send`, `systemctl`, `tmux`, `secret-tool`, `adb` and others) and stands in for the keyring; a fake binary inside a temp dir or the repo still runs. When a test trips the guard, mock the call at its patch target. Generate test secrets at run time; never commit a secret-looking literal.
+Tests never touch the live desktop or the user's state. `tests/conftest.py` points the XDG directories at a throwaway directory before `omarchy_ai` is imported. `tests/no_live_desktop.py` raises `LiveDesktopCall` when a test starts a desktop or device binary (`hyprctl`, `omarchy*`, `wtype`, `wl-copy`, `wpctl`, `pactl`, `notify-send`, `systemctl`, `tmux`, `secret-tool`, `adb` and others) and stands in for the keyring; a fake binary inside a temp dir or the repo still runs. It also refuses every non-loopback socket connection (`LiveNetworkCall`) and starts the user's keyring, Composio project and household identities empty, so mock outbound calls too. When a test trips a guard, mock the call at its patch target. Generate test secrets at run time; never commit a secret-looking literal.
 
 ## Commit & Pull Request Guidelines
 
