@@ -581,7 +581,10 @@ Panel {
     text: ""
     iconComponent: Component {
       Item {
-        anchors.fill: parent
+        // The bar's loader takes its size from this item: filling the loader
+        // makes both 0 wide, and only the status dot is drawn.
+        width: Style.bar.iconCanvas
+        height: Style.bar.iconCanvas
 
         Image {
           anchors.fill: parent
