@@ -600,6 +600,10 @@ def _snapshot(directory):
              Path.home() / ".bashrc", Path.home() / ".zshrc"]
     records = []
     for i, path in enumerate(paths):
+        # Dotfile managers make these links: what they point at is saved and
+        # put back, and the link stays. (rmtree refuses a link, which ended
+        # the rollback with the assistant stopped.)
+        path = path.resolve()
         backup = directory / str(i)
         exists = path.exists()
         if exists:

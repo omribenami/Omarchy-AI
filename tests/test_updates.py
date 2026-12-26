@@ -599,6 +599,28 @@ class SideBySideUpdateTests(_UpdateIsolation):
         self.assertIn('rolled back', status['message'])
         self.assertNotIn('api_keys', status['message'])  # already red before: not the update's doing
 
+    def test_a_rollback_restores_files_kept_in_a_dotfiles_folder(self):
+        home, dots = self.base / 'home', self.base / 'dots'
+        (dots / 'omarchy').mkdir(parents=True)
+        (dots / 'omarchy/shell.json').write_text('old')
+        (dots / 'bashrc').write_text('old')
+        (home / '.config').mkdir(parents=True)
+        (home / '.config/omarchy').symlink_to(dots / 'omarchy')
+        (home / '.bashrc').symlink_to(dots / 'bashrc')
+        backup = self.base / 'backup'
+        backup.mkdir()
+        with patch.object(updates, 'CONFIG', home / '.config'), patch.object(updates.Path, 'home', return_value=home):
+            records = updates._snapshot(backup)
+        (home / '.config/omarchy/shell.json').write_text('new')
+        (home / '.bashrc').write_text('new')
+        (home / '.zshrc').write_text('new')
+        updates._restore(records)
+        self.assertEqual((home / '.config/omarchy/shell.json').read_text(), 'old')
+        self.assertEqual((home / '.bashrc').read_text(), 'old')
+        self.assertTrue((home / '.config/omarchy').is_symlink())
+        self.assertTrue((home / '.bashrc').is_symlink())
+        self.assertFalse((home / '.zshrc').exists())
+
     def test_reds_that_were_already_there_do_not_roll_back(self):
         old = self._old_tree(updates.VERSIONS / '0.3.0')
         updates.CURRENT.symlink_to(old)
