@@ -423,10 +423,9 @@ class ScopedApprovalTests(unittest.TestCase):
         with patch("omarchy_ai.execution.flux_approve.available", return_value=True), \
                 patch("omarchy_ai.phone.server._fingerprint_install") as prompt:
             result = self.respond(system, approve=True)
-            import threading
-            for thread in threading.enumerate():
-                if thread is not threading.current_thread() and thread.daemon:
-                    thread.join(1)
+            deadline = time.monotonic() + 5  # it is sent from a thread of its own
+            while not prompt.called and time.monotonic() < deadline:
+                time.sleep(0.01)
         self.assertTrue(result.ok)
         self.assertIn("fingerprint prompt", result.message)
         prompt.assert_called_once()

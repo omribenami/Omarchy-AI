@@ -29,7 +29,9 @@ class SpeakerReminderTests(unittest.TestCase):
         base = Path(temp.name)
         patch.object(agenda, "JOBS_PATH", base / "agenda.json").start()
         patch.object(agenda, "INBOX_PATH", base / "inbox.jsonl").start()
-        self.notify = patch.object(outbox, "_desktop").start()  # the desktop notice (presence unknown in tests)
+        self.notify = patch.object(outbox, "_desktop").start()  # the desktop notice
+        # Not where an earlier test left the user: test_phone_flux_pairing's phone counts as connected for a while.
+        patch.object(outbox, "presence", return_value=outbox.UNKNOWN).start()
         patch.object(agenda, "_refresh_routines_hud").start()
         patch.object(agenda, "tick").start()
         patch("time.time", return_value=local_noon()).start()  # "later today" never crosses midnight
