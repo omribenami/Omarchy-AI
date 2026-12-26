@@ -90,6 +90,21 @@ class UserToolTests(unittest.TestCase):
             self.assertEqual(user_tools.context_texts(), {"wifi_health": "Lights: Hall light.hall"})
         user_tools._context.clear()
 
+    def test_read_operations_check_only_the_asked_tool_and_need_its_approval(self):
+        self.contextual()
+        self.assertTrue(user_tools.propose(self.src)[0])
+        self.assertTrue(user_tools.install("wifi_health")[0])
+        other = make_tool(self.src.parent / "disk_health", name="disk_health")
+        self.assertTrue(user_tools.propose(other)[0])
+        self.assertTrue(user_tools.install("disk_health")[0])
+        with patch.object(user_tools, "_hashes", wraps=user_tools._hashes) as hashed:
+            self.assertEqual(user_tools.read_operations("wifi_health"), {"devices"})
+        self.assertEqual([call.args[0].name for call in hashed.call_args_list], ["wifi_health"])
+        self.assertEqual(user_tools.read_operations("unknown_tool"), frozenset())
+        # Changed since it was approved: nothing of it passes as a read.
+        (user_tools.TOOLS_DIR / "wifi_health" / "run").write_text("#!/bin/sh\necho other\n")
+        self.assertEqual(user_tools.read_operations("wifi_health"), frozenset())
+
     def test_a_failed_action_names_what_the_tool_can_act_on(self):
         # Journal to 2026-11-24: 32 smart-home calls failed with the tool's own parser
         # ("not aware of any area called ..."); she rephrased instead of calling the exact id.
