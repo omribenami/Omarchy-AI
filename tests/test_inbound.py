@@ -156,11 +156,12 @@ class InboundTests(unittest.TestCase):
     def test_speaker_only_notice_is_said_on_the_speaker(self):
         from omarchy_ai.voice import satellite
 
-        with patch.object(satellite, "announce", lambda e: True):
-            used = inbound.deliver(
-                self.notice(speaker=True, channels=["voice"], chat="", image=None)
-            )
-        self.assertEqual(used, (outbox.SPEAKER,))
+        announced = []
+        notice = self.notice(speaker=True, channels=["voice"], chat="", image=None)
+        with patch.object(satellite, "announce", lambda e: announced.append(e) or True):
+            self.assertEqual(inbound.deliver(notice), (outbox.SPEAKER,))
+            self.assertEqual(inbound.deliver(notice), ())  # its key: said once
+        self.assertEqual(len(announced), 1)
 
     def test_what_a_program_may_send(self):
         bad = [

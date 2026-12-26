@@ -263,6 +263,8 @@ def _deliver(notice: dict, key: str) -> tuple[str, ...]:
             c for c in wanted if c != "voice"
         ]  # said aloud already: not again in a conversation
         if not wanted:
+            if key:  # the outbox, which remembers the key, never sees this one
+                outbox.claim(key, outbox.ALERT)
             log.info(
                 "inbound: %s notice %r -> speaker",
                 notice["source"],
