@@ -70,7 +70,7 @@ import time
 
 import yaml
 
-from ..core import issues
+from ..core import issues, statefile
 from ..voice import control
 from ..config import (
     CONFIG_DIR,
@@ -674,23 +674,25 @@ def cmd_set(args: argparse.Namespace) -> dict:
     except ValidationError as e:
         return {"error": str(e)}
 
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    data: dict = {}
-    if USER_CONFIG_PATH.exists():
-        with open(USER_CONFIG_PATH) as f:
-            data = yaml.safe_load(f) or {}
+    # The daemon reads this file all the time: replaced whole (a link keeps
+    # pointing where it did), or a read during the save got every default.
+    path = USER_CONFIG_PATH.resolve()
+    with statefile.locked(path):
+        data: dict = {}
+        if path.exists():
+            with open(path) as f:
+                data = yaml.safe_load(f) or {}
 
-    default_value = getattr(Config(), args.key)
-    if value == default_value:
-        # Keep the file minimal — only list what differs from the
-        # dataclass defaults, matching config.py's own module docstring
-        # ("Defaults live here; config.yaml overrides them").
-        data.pop(args.key, None)
-    else:
-        data[args.key] = value
+        default_value = getattr(Config(), args.key)
+        if value == default_value:
+            # Keep the file minimal — only list what differs from the
+            # dataclass defaults, matching config.py's own module docstring
+            # ("Defaults live here; config.yaml overrides them").
+            data.pop(args.key, None)
+        else:
+            data[args.key] = value
 
-    with open(USER_CONFIG_PATH, "w") as f:
-        f.write(
+        text = (
             "# Overrides for src/omarchy_ai/config.py's defaults — only list "
             "what you want to change, it's merged over the defaults.\n"
             "# Written by the Omarchy AI settings panel "
@@ -698,7 +700,8 @@ def cmd_set(args: argparse.Namespace) -> dict:
             "# read the same way.\n"
         )
         if data:
-            yaml.safe_dump(data, f, default_flow_style=False, sort_keys=True)
+            text += yaml.safe_dump(data, default_flow_style=False, sort_keys=True)
+        statefile.atomic_write_text(path, text)
 
     if args.key == "text_chat_mode":  # applies at once, no restart
         _chat_hud("setPinned", "true" if value == "always" else "false")

@@ -4,12 +4,14 @@ Before it, pending_actions.json had a thread lock only, learned_preferences
 was written in place, and every loader turned a file it could not parse into
 an empty one, which the next save made permanent."""
 
+import argparse
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -17,7 +19,8 @@ from unittest.mock import patch
 
 import yaml
 
-from omarchy_ai.core import memory, pending_actions, statefile
+from omarchy_ai.cli import settings
+from omarchy_ai.core import history, memory, pending_actions, statefile
 
 SRC = str(Path(__file__).resolve().parents[1] / "src")
 
@@ -251,6 +254,51 @@ class LearnedPreferencesStateTests(unittest.TestCase):
         self.assertEqual(
             statefile.corrupt_files(self.path.parent)[0].read_text(),
             "- one\n- [unclosed\n",
+        )
+
+
+class SavedByManyTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def test_conversations_ending_together_all_stay_in_the_history(self):
+        with patch.object(history, "HISTORY_PATH", self.root / "history.jsonl"):
+            together = threading.Barrier(4)
+
+            def end(name):
+                for turn in range(5):
+                    together.wait(10)
+                    history.append_session(
+                        [{"role": "user", "text": f"{name}-{turn}"}], 24
+                    )
+
+            threads = [threading.Thread(target=end, args=(n,)) for n in "abcd"]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(20)
+            self.assertEqual(len(history._load_raw()), 20)
+
+    def test_a_setting_is_saved_whole_and_a_linked_config_stays_a_link(self):
+        kept, config = self.root / "dotfiles.yaml", self.root / "config.yaml"
+        kept.write_text("text_chat_idle_minutes: 25\n")
+        config.symlink_to(kept)
+        before = kept.stat().st_ino
+        with (
+            patch.object(settings, "USER_CONFIG_PATH", config),
+            patch.object(settings, "CONFIG_DIR", self.root),
+            patch.object(settings, "_snapshot", return_value={}),
+            patch.object(settings, "_chat_hud"),
+        ):
+            args = argparse.Namespace(key="text_chat_mode", value='"always"')
+            self.assertEqual(settings.cmd_set(args), {})
+        self.assertTrue(config.is_symlink())
+        self.assertNotEqual(kept.stat().st_ino, before)  # replaced, never truncated
+        self.assertEqual(
+            yaml.safe_load(kept.read_text()),
+            {"text_chat_idle_minutes": 25, "text_chat_mode": "always"},
         )
 
 

@@ -22,6 +22,7 @@ import logging
 import time
 
 from ..config import STATE_DIR
+from . import statefile
 
 log = logging.getLogger("omarchy_ai.core.history")
 
@@ -68,15 +69,15 @@ def append_session(turns: list[dict], retention_hours: float) -> None:
     if not turns:
         return
     now = time.time()
-    records = _load_raw()
-    records.append({"ts": now, "turns": _redacted(turns)})
+    added = {"ts": now, "turns": _redacted(turns)}
     cutoff = now - retention_hours * 3600
-    records = [r for r in records if r.get("ts", 0) >= cutoff]
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
     try:
-        with open(HISTORY_PATH, "w") as f:
-            for r in records:
-                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        # A call, the chat and the speaker can end together: each keeps what
+        # the others wrote, and no session starting then reads half a file.
+        with statefile.locked(HISTORY_PATH):
+            records = [r for r in [*_load_raw(), added] if r.get("ts", 0) >= cutoff]
+            statefile.atomic_write_text(HISTORY_PATH, "".join(
+                json.dumps(r, ensure_ascii=False) + "\n" for r in records))
     except Exception:  # noqa: BLE001
         log.warning("failed to save conversation history", exc_info=True)
 
