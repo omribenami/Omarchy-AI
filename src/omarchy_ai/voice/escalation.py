@@ -714,6 +714,12 @@ class Escalator:
         about it (that it is down) is the right answer, not giving up untried."""
         return self._outage_at >= since
 
+    def _overtaken(self, now: float) -> bool:
+        """The job was handed over while Jev was asked about it (the checks
+        run beside the conversation): by her own start_task, or by another
+        check. A second hand-over would do the job twice."""
+        return max(self._own_task_at, self._last_escalation) > now
+
     def pending(self, now: float) -> bool:
         """A recent failure that could escalate (cheap; due() may call Jev)."""
         return (
@@ -743,6 +749,7 @@ class Escalator:
             or not latest
             or not self.reviewable(now)
             or not self._disputes(last_reply, latest)
+            or self._overtaken(now)
         ):
             return None
         if self._reviewed_at is not None and now - self._reviewed_at <= REVIEW_WINDOW:
@@ -795,6 +802,8 @@ class Escalator:
             return None, evidence
         if work and self._already(latest, last_reply, list(work)):
             return None, {**evidence, "already": True}
+        if self._overtaken(now):
+            return None, evidence
         goal = brief(
             user_turns,
             [s for s in self._steps if s.at >= since],
@@ -841,8 +850,9 @@ class Escalator:
             gave_up, asks_why = self._judge(last_reply, latest)
             # Her "I can't" after a guard held a call back is about the guard
             # (a confirmation, focus, a refused route), not the failure.
-            # _judge takes a while, and the list can be emptied meanwhile.
-            held = self._refused_at >= max((f.at for f in self._failures), default=0.0)
+            if self._overtaken(now) or not self._failures:
+                return None
+            held = self._refused_at >= max(f.at for f in self._failures)
             if gave_up and not held:
                 reason = "she told the user she could not do it"
             elif asks_why:

@@ -203,6 +203,27 @@ class EscalatorTests(unittest.TestCase):
         self.assertIn("resume this SAME task", goal)
         self.assertIn("finish the original goal", goal)
 
+    def test_a_task_she_starts_while_jev_is_asked_is_not_started_twice(self):
+        def starts_a_task(answer):
+            def decide(*_):
+                e.observe_call("start_task", {}, True, "started", 9.0)
+                return answer
+
+            return decide
+
+        turns, reply = ["open an issue"], "I can't do that"
+        e = Escalator(starts_a_task((True, False)))
+        e.observe_call("browser_task", {}, False, "stopped", 5.0)
+        self.assertIsNone(e.due(8.0, turns, reply))
+
+        e = Escalator(judge(), disputes=starts_a_task(True))
+        e.observe_call("browser_task", {}, True, "done", 5.0)
+        e._reviewed_at = 6.0
+        self.assertIsNone(e.disputed(8.0, turns, reply))
+
+        e = Escalator(judge(), unbacked=starts_a_task((True, {"p": 0.9})))
+        self.assertEqual(e.unbacked(8.0, turns, "On it"), (None, {"p": 0.9}))
+
     def test_nothing_failed_nothing_escalates_and_jev_is_not_asked(self):
         decide = judge(gave_up=True)
         e = Escalator(decide)
