@@ -142,6 +142,14 @@ class CatchUpTests(Case):
         self.assertEqual(self.outcomes(), ["reminded"])
         self.assertEqual(self.job(job["id"])["next_run"], at(21, 30))
 
+    def test_a_run_ahead_of_time_does_not_silence_the_next_one(self):
+        job = agenda.create({"title": "t", "kind": "remind", "cron": "30 18 * * *"})
+        agenda.run_now(job["id"])
+        self.assertEqual(self.notify.call_count, 1)
+        self.tick(self.job(job["id"])["next_run"])
+        self.assertEqual(self.outcomes(), ["reminded", "reminded"])
+        self.assertEqual(self.notify.call_count, 2)
+
     def test_on_time_runs_are_not_late(self):
         self.make(kind="remind")
         self.tick(at(18, 30))

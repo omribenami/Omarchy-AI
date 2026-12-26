@@ -220,8 +220,11 @@ def _inbox_add(job: dict, outcome: str, detail: str, urgent: bool = False, *, ti
     entry = _redact_entry(entry)
     statefile.append_jsonl(INBOX_PATH, _redact(json.dumps(entry, ensure_ascii=False)))
     loud = urgent if notify_urgent is None else notify_urgent
-    # One occurrence of one job: its due time, else this entry.
-    run = job.get("next_run") or entry["id"]
+    # One occurrence of one job: its due time, else this entry. A run ahead of
+    # that time (run_now: a camera's sensor fired) is an occurrence of its own:
+    # near the end of a watch every next look is the end itself, and a second
+    # event then was taken for the first one again and never said.
+    run = entry["id"] if job.get("_ahead") else job.get("next_run") or entry["id"]
     outbox.send(outbox.Message(
         outbox.ALERT if outcome in _ALERT_OUTCOMES else outbox.RESULT, title[:120], body[:400],
         origin_id=f"agenda:{job['id']}", dedupe_key=f"agenda:{job['id']}:{run}:{outcome}",
@@ -1554,5 +1557,6 @@ def run_now(job_id: str) -> dict | None:
     job = _claim(job_id)
     if job is None:  # not active, or a run of it is going on now
         return next((j for j in _load() if j["id"] == job_id and j.get("status") == "active"), None)
+    job["_ahead"] = True
     run_job(job)
     return next((j for j in _load() if j["id"] == job_id), None)
