@@ -1,3 +1,5 @@
+import os
+import time
 import unittest
 from datetime import datetime
 from unittest.mock import patch
@@ -167,6 +169,17 @@ class CronTests(unittest.TestCase):
         for bad in ("* * * *", "60 * * * *", "* 24 * * *", "5-1 * * * *", "*/0 * * * *", "a * * * *"):
             with self.assertRaises(ValueError):
                 schedule.Cron(bad)
+
+    def test_the_hour_that_comes_twice_never_gives_a_time_that_is_past(self):
+        self.addCleanup(time.tzset)  # runs last, with the real zone back
+        zone = patch.dict(os.environ, {"TZ": "America/Chicago"})
+        zone.start()
+        self.addCleanup(zone.stop)
+        time.tzset()
+        # 01:10 for the second time, on the night the clocks go back.
+        after = datetime(2027, 11, 7, 1, 10, fold=1).timestamp()
+        self.assertEqual(schedule.next_run({"cron": "*/15 * * * *"}, after), after + 300)
+        self.assertEqual(schedule.next_run({"cron": "0 9 * * *"}, after), datetime(2027, 11, 7, 9, 0).timestamp())
 
     def test_next_run_and_parse_at(self):
         now = self.now.timestamp()

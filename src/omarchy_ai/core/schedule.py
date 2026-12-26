@@ -101,7 +101,13 @@ def next_run(schedule: dict, after: float) -> float | None:
     if "every_minutes" in schedule:
         return after + 60 * float(schedule["every_minutes"])
     if "cron" in schedule:
-        return Cron(schedule["cron"]).next_after(datetime.fromtimestamp(after)).timestamp()
+        moment = Cron(schedule["cron"]).next_after(datetime.fromtimestamp(after))
+        if moment.timestamp() <= after:
+            # The clocks went back: this hour comes twice, and `after` is in
+            # the second one. A time in the first is past, so the job was due
+            # again at once, on every tick until the hour was over.
+            moment = moment.replace(fold=1)
+        return moment.timestamp()
     raise ValueError("Schedule needs at, every_minutes or cron")
 
 
