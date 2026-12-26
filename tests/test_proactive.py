@@ -7,6 +7,7 @@ import asyncio
 import datetime
 import json
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -613,6 +614,88 @@ class StreamTests(unittest.TestCase):
         self.assertEqual(
             house.titles(), ["w"], "30 s after arriving, whichever home zone"
         )
+
+    def test_the_timer_and_the_stream_do_not_both_say_a_line(self):
+        rules = {
+            "presence": [],
+            "rules": [
+                {
+                    "id": "door_open",
+                    "when": {"entity": "door", "to": "on", "for_minutes": 1},
+                    "say": "the door is open",
+                }
+            ],
+        }
+        engine = self.engine(House(), rules)
+        said, saying, go_on = [], threading.Event(), threading.Event()
+
+        def deliver(entry, channel, rule):
+            said.append(entry["title"])
+            saying.set()
+            go_on.wait(5)
+            return True
+
+        engine._deliver = deliver
+        engine.apply({"door": {"state": "off"}}, *at(0))
+        engine.apply({"door": {"state": "on"}}, *at(1))
+        timer = threading.Thread(target=engine.apply, args=({}, *at(3)))
+        stream = threading.Thread(
+            target=engine.apply, args=({"lamp": {"state": "on"}}, *at(3))
+        )
+        timer.start()
+        self.assertTrue(saying.wait(5))
+        stream.start()
+        stream.join(0.2)  # it waits for the timer's delivery
+        go_on.set()
+        timer.join(5)
+        stream.join(5)
+        self.assertEqual(said, ["door_open"])
+
+    def test_a_state_line_that_fails_does_not_end_the_engine(self):
+        base = Path(self.dir.name)
+        rules = base / "rules.yaml"
+        rules.write_text("rules: []\n")
+        command = base / "states"
+        command.write_text(
+            """#!/bin/sh
+echo '{"lamp": {"state": "bad"}}'
+echo '{"lamp": {"state": "on"}}'
+exec sleep 30
+"""
+        )
+        command.chmod(0o755)
+        config = Config()
+        config.proactive_rules_path = str(rules)
+        config.proactive_state_command = str(command)
+        lines = []
+
+        async def scenario():
+            applied = asyncio.Event()
+            loop = asyncio.get_running_loop()
+
+            def apply(engine, updates, *_):
+                if not updates:
+                    return
+                lines.append(updates["lamp"]["state"])
+                if lines == ["bad"]:
+                    raise RuntimeError("dictionary changed size during iteration")
+                loop.call_soon_threadsafe(applied.set)
+
+            with patch.object(proactive.Engine, "apply", apply):
+                running = asyncio.create_task(proactive.run(config))
+                try:
+                    await asyncio.wait_for(applied.wait(), 10)
+                finally:
+                    running.cancel()
+                    await asyncio.gather(running, return_exceptions=True)
+
+        with (
+            patch.object(proactive, "STATE_PATH", base / "run.json"),
+            patch.object(proactive, "_engine", None),
+            self.assertLogs(proactive.log, "WARNING"),
+        ):
+            asyncio.run(scenario())
+        self.assertEqual(lines, ["bad", "on"])
 
     def test_the_timer_knows_when_a_hold_matures(self):
         rules = {

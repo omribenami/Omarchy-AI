@@ -45,6 +45,7 @@ import datetime
 import hashlib
 import json
 import logging
+import threading
 import time
 from pathlib import Path
 
@@ -148,6 +149,10 @@ class Engine:
         self._attrs: dict[str, dict] = {}
         self._before: dict[str, float] = {}
         self._first = True
+        # The state stream and the timer apply from threads of their own: a
+        # rule still being delivered by one (a greeting waits seconds for its
+        # briefing) must not be fired again by the other.
+        self._lock = threading.Lock()
         self._load()
 
     # ------------------------------------------------------------ persistence
@@ -705,6 +710,15 @@ class Engine:
     ) -> None:
         """New states from the stream ({} from the minute timer: only time
         windows and how long things have lasted move on)."""
+        with self._lock:
+            self._apply(updates, now, at)
+
+    def _apply(
+        self,
+        updates: dict,
+        now: float | None,
+        at: datetime.datetime | None,
+    ) -> None:
         now = time.time() if now is None else now
         at = at or datetime.datetime.fromtimestamp(now)
         updates = {k: v for k, v in (updates or {}).items() if isinstance(v, dict)}
@@ -883,8 +897,11 @@ async def run(config) -> None:
                 proc = None
             if proc is not None:
                 assert proc.stdin and proc.stdout and proc.stderr  # all three are PIPEs
-                proc.stdin.write((json.dumps({"entities": asked}) + "\n").encode())
-                await proc.stdin.drain()
+                try:
+                    proc.stdin.write((json.dumps({"entities": asked}) + "\n").encode())
+                    await proc.stdin.drain()
+                except OSError:
+                    pass  # it ended at once: its output below says why
                 proc.stdin.close()
                 try:
                     while engine.entities() == asked:
@@ -901,7 +918,12 @@ async def run(config) -> None:
                         except ValueError:
                             continue
                         if isinstance(line, dict):
-                            await asyncio.to_thread(engine.apply, line)
+                            try:
+                                await asyncio.to_thread(engine.apply, line)
+                            except Exception:  # noqa: BLE001 -- the next line still counts
+                                log.warning(
+                                    "proactive: state line failed", exc_info=True
+                                )
                     else:
                         log.info(
                             "proactive: rules name other entities; starting the state stream again"
