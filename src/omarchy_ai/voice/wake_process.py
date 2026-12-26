@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -216,6 +217,11 @@ def _connection(link: socket.socket) -> None:
 
 
 def main(fd: int) -> None:
+    # A stop of the service signals every process in it at once. Ending on it
+    # lost each model's link while the daemon was still closing: it logged
+    # them all and started a new helper for its last second (2026-12-25). This process ends when the daemon's end of the
+    # socket closes, however the daemon ends.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
     from . import wake  # noqa: F401 -- keeps openwakeword's trainer unloaded
 
     os.nice(NICE)

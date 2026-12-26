@@ -52,6 +52,23 @@ class WakeProcessTests(unittest.TestCase):
         self.assertIsNotNone(self.model._socket)
         self.assertNotEqual(wake_process.helper.pid, first)
 
+    def test_a_service_stop_leaves_it_to_the_daemon_to_end_it(self):
+        self.assertTrue(self.model.predict(FRAME))
+        first = wake_process.helper.pid
+        os.kill(first, signal.SIGTERM)
+        time.sleep(0.2)
+        with self.assertNoLogs(wake_process.log, "WARNING"):
+            self.assertTrue(self.model.predict(FRAME))
+        self.assertEqual(wake_process.helper.pid, first)
+
+    def test_it_ends_when_the_daemon_is_gone(self):
+        helper = wake_process._Helper()
+        helper._start()
+        process = helper._proc
+        os.kill(process.pid, signal.SIGTERM)
+        helper._control.close()  # as the kernel does for a daemon that died
+        self.assertIsNotNone(process.wait(10))
+
     def test_a_model_that_cannot_load_is_an_error(self):
         with self.assertRaises(RuntimeError):
             wake_process.RemoteModel(wakeword_model_paths=["/nonexistent.onnx"])
