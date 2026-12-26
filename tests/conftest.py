@@ -85,3 +85,11 @@ def no_background_summaries(monkeypatch):
     tests call summarize.refresh() themselves."""
     from omarchy_ai.core import summarize
     monkeypatch.setattr(summarize, "AUTO", False)
+
+
+@pytest.fixture(autouse=True)
+def no_phone_left_connected(monkeypatch):
+    """A test that acts as a paired phone counts as connected for 20 seconds, which
+    sends the notices of the tests after it to that phone (core/outbox.py presence())."""
+    from omarchy_ai.phone import presence
+    monkeypatch.setattr(presence, "_last_seen", 0.0)
