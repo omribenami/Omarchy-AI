@@ -59,6 +59,7 @@ import time
 from pathlib import Path
 
 from ..config import CONFIG_DIR, STATE_DIR
+from ..core.statefile import atomic_write_text
 
 log = logging.getLogger(__name__)
 
@@ -96,6 +97,12 @@ def _ledger() -> dict:
         return json.loads(LEDGER.read_text())
     except (OSError, ValueError):
         return {}
+
+
+def _save_ledger(ledger: dict) -> None:
+    # Whole or not at all: a half-written ledger reads as no tool approved,
+    # and the next install would have saved it that way.
+    atomic_write_text(LEDGER, json.dumps(ledger, indent=1))
 
 
 def validate(folder: Path) -> tuple[dict | None, list[str]]:
@@ -444,7 +451,7 @@ def install(name: str) -> tuple[bool, str]:
     shutil.move(str(folder), str(target))
     ledger = _ledger()
     ledger[name] = {"approved_at": time.strftime("%Y-%m-%d %H:%M"), "sha256": _hashes(target)}
-    LEDGER.write_text(json.dumps(ledger, indent=1))
+    _save_ledger(ledger)
     log.info("Tool installed: %s", name)
     return True, (f"Installed {name}. The voice assistant can use it now (use_tool), and this task can run it with "
                   f"`run {name} '<json args>'`.")
@@ -456,7 +463,7 @@ def remove(name: str) -> tuple[bool, str]:
     if name not in ledger and not target.exists():
         return False, f"no installed tool named {name}"
     ledger.pop(name, None)
-    LEDGER.write_text(json.dumps(ledger, indent=1))
+    _save_ledger(ledger)
     if target.exists():
         shutil.rmtree(target)
     return True, f"Removed {name}."

@@ -64,6 +64,14 @@ class UserToolTests(unittest.TestCase):
         self.assertTrue(result.ok)
         self.assertIn('errors=0 args={"boot": 0}', result.message)
 
+    def test_an_install_cut_short_keeps_the_approvals_already_given(self):
+        user_tools._save_ledger({"other_tool": {"approved_at": "2026-01-01 10:00", "sha256": {}}})
+        make_tool(self.src)
+        self.assertTrue(user_tools.propose(self.src)[0])
+        with patch("os.replace", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            user_tools.install("wifi_health")
+        self.assertEqual(list(user_tools._ledger()), ["other_tool"])
+
     def contextual(self, operation="devices", reads=("devices",)):
         make_tool(self.src)
         spec = json.loads((self.src / "tool.json").read_text())
