@@ -3395,9 +3395,34 @@ class GeminiLiveSession:
         if not request.strip():
             return None
         # Repeated tool calls must not rerun the replacement for this request.
-        if (ctx.request, tool, other) == getattr(self, "_replaced_last", None):
+        key: tuple | None = (ctx.request, tool, other)
+        if key == getattr(self, "_replaced_last", None):
             return None
-        self._replaced_last = (ctx.request, tool, other)
+        self._replaced_last = key
+        swapped = None
+        try:
+            swapped = await self._replacement(
+                call, tool, args, verdict, other, target, request, ctx
+            )
+        finally:
+            # Nothing ran: a corrected call for the same request may still
+            # be replaced.
+            if swapped is None and self._replaced_last == key:
+                self._replaced_last = None
+        return swapped
+
+    async def _replacement(
+        self,
+        call,
+        tool: str,
+        args: dict,
+        verdict: switchboard.Verdict,
+        other: str,
+        target: dict,
+        request: str,
+        ctx,
+    ) -> switchboard.Verdict | None:
+        """_replace's call: built for `other`'s schema, and reviewed again."""
         built = await asyncio.to_thread(
             catalog.build_args,
             target,

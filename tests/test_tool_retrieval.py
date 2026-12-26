@@ -354,6 +354,25 @@ class ReplaceTests(unittest.TestCase):
         self.assertIsNone(out)
         reviewed.assert_not_called()
 
+    def test_a_corrected_call_is_replaced_after_one_with_missing_arguments(self):
+        pool = {"volume_set": catalog.catalog()["volume_set"]}
+        verdict = switchboard.Verdict("reject", evidence={"replace_with": "volume_set"})
+
+        def run(t, a, c):
+            return switchboard.Verdict("execute", t, a)
+
+        with (
+            patch.object(switchboard, "_pool", return_value=pool),
+            patch.object(
+                catalog, "build_args", side_effect=[None, {"percent": 40}, {}]
+            ) as build,
+        ):
+            self.assertIsNone(self.replace(verdict, run)[0])
+            self.assertEqual(self.replace(verdict, run)[0].args, {"percent": 40})
+            # It ran: the same call again does not run it twice.
+            self.assertIsNone(self.replace(verdict, run)[0])
+            self.assertEqual(build.call_count, 2)
+
     def test_writes_and_start_task_are_never_automatic(self):
         for other, writes in (("start_task", False), ("composio", True)):
             pool = {
