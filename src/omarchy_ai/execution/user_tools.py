@@ -569,7 +569,11 @@ _CONTEXT_ON_FAILURE = (
 def read_operations(name: str) -> frozenset[str]:
     """`operation` values of an approved tool that change nothing (its
     tool.json "read_operations"): the switchboard lets those through as reads."""
-    return frozenset(next((t.get("read_operations") or [] for t in installed() if t["name"] == name), []))
+    # Only this tool is hashed and checked: with every installed tool read for
+    # each one, a conversation's start and each tool call went over them all.
+    folder = _approved(name)
+    spec, problems = validate(folder) if folder is not None else (None, [])
+    return frozenset(spec.get("read_operations") or []) if spec and not problems else frozenset()
 
 
 def exists(name: str) -> bool:
