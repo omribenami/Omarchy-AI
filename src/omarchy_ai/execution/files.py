@@ -20,6 +20,7 @@ from pathlib import Path
 from ..config import Config
 
 _MAX_LIST_ITEMS = 200
+_MAX_SCAN_ITEMS = 20_000  # looked at in a folder (tree) to find its newest
 _MAX_READ_CHARS = 12_000
 
 
@@ -67,7 +68,7 @@ def list_files(value: object, config: Config, recursive: bool = False) -> list[d
     iterator = root.rglob("*") if recursive else root.iterdir()
     try:
         for path in iterator:
-            if len(entries) >= _MAX_LIST_ITEMS:
+            if len(entries) >= _MAX_SCAN_ITEMS:
                 break
             # Never follow directory links while enumerating a tree.
             if path.is_symlink():
@@ -86,8 +87,16 @@ def list_files(value: object, config: Config, recursive: bool = False) -> list[d
         raise FileAccessError(f"couldn't list that folder: {exc}") from exc
     # Newest first, with the time. 2026-11-05 22:29: asked for the zip just sent
     # from the phone, she had names in disk order and no dates to tell which was new.
+    # Cut after sorting: a folder of more than 200 files is read in no useful
+    # order, and the file that just arrived could be the one left out.
     entries.sort(key=lambda entry: mtimes[entry["path"]], reverse=True)
-    return entries
+    return entries[:_MAX_LIST_ITEMS]
+
+
+def _read_exact(path: Path) -> str:
+    """The text with its own line endings (read_text turns \\r\\n into \\n)."""
+    with path.open(encoding="utf-8", newline="") as stream:
+        return stream.read()
 
 
 def _resolve_etc_path(value: object) -> Path:
@@ -190,17 +199,24 @@ def edit_file(
         raise FileAccessError("that path is not a regular file")
 
     try:
-        original = path.read_text(encoding="utf-8")
+        original = _read_exact(path)
     except UnicodeDecodeError as exc:
         raise FileAccessError("that looks like a binary file, so it can't be edited as text") from exc
     except OSError as exc:
         raise FileAccessError(f"couldn't read that file: {exc}") from exc
+    # A Windows file is shown to the model with plain line ends: its edit is
+    # matched that way, and the file keeps its own.
+    windows = "\r\n" in original and original.count("\n") == original.count("\r\n")
+    if windows:
+        original, old_text, new_text = (t.replace("\r\n", "\n") for t in (original, old_text, new_text))
     matches = original.count(old_text)
     if matches != expected:
         raise FileAccessError(
             f"edit aborted: expected {expected} exact match(es), found {matches}; read the current file and retry"
         )
     updated = original.replace(old_text, new_text)
+    if windows:
+        updated = updated.replace("\n", "\r\n")
 
     if not privileged:
         write_file(str(path), updated, config, overwrite=True)
@@ -208,7 +224,7 @@ def edit_file(
         stat = path.stat()
         temporary_name = None
         try:
-            with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as temporary:
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", newline="", delete=False) as temporary:
                 temporary.write(updated)
                 temporary.flush()
                 os.fsync(temporary.fileno())
@@ -238,7 +254,7 @@ def edit_file(
                 Path(temporary_name).unlink(missing_ok=True)
 
     try:
-        verified = path.read_text(encoding="utf-8")
+        verified = _read_exact(path)
     except OSError as exc:
         raise FileAccessError(f"file was written but could not be verified: {exc}") from exc
     if verified != updated:

@@ -69,6 +69,28 @@ class LocalFileToolTests(unittest.TestCase):
                 files.list_files(str(root / "minecraft"), config)
             self.assertIn("minecraft_new", str(caught.exception))
 
+    def test_the_newest_of_many_files_is_listed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for number in range(251):
+                path = root / f"file-{number}"
+                path.touch()
+                # The order they are read in says nothing about their age.
+                age = number * 37 % 251
+                os.utime(path, (1_700_000_000 - age, 1_700_000_000 - age))
+            listed = files.list_files(str(root), SimpleNamespace(file_access_roots=[str(root)]))
+        newest = sorted(range(251), key=lambda number: number * 37 % 251)[:200]
+        self.assertEqual([Path(e["path"]).name for e in listed], [f"file-{n}" for n in newest])
+
+    def test_an_edit_keeps_windows_line_ends(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / "settings.ini"
+            target.write_bytes(b"a=1\r\nb=2\r\nc=3\r\n")
+            config = SimpleNamespace(file_access_roots=[str(root)])
+            files.edit_file(str(target), "a=1\nb=2", "a=1\nb=5\nx=9", config)
+            self.assertEqual(target.read_bytes(), b"a=1\r\nb=5\r\nx=9\r\nc=3\r\n")
+
     def test_a_listing_is_newest_first_with_its_time(self):
         # 2026-11-05 22:29: the zip just sent from the phone was not told apart from older files.
         with tempfile.TemporaryDirectory() as directory:
