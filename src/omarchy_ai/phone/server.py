@@ -42,6 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from ..config import CONFIG_DIR, Config
+from ..core import statefile
 from . import cast_audio, flux_pairing, flux_settings, presence, wake_models
 from ..execution import runner
 from ..execution.actions import run_action, unlock_screen_for_paired_phone
@@ -88,17 +89,12 @@ def _mirror_frame() -> bytes:
 def _write_json_0600(path: Path, data: dict | list) -> None:
     """Same 0600-from-creation pattern as cli/settings.py's API key write
     — no window where a pairing token or session id sits on disk
-    world-readable."""
+    world-readable. Replaced whole: a reader never sees half a file."""
     import os
 
     _CERT_DIR.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        with os.fdopen(fd, "w") as f:
-            json.dump(data, f)
-    except Exception:
-        os.close(fd)
-        raise
+    os.close(os.open(path, os.O_WRONLY | os.O_CREAT, 0o600))
+    statefile.atomic_write_text(path, json.dumps(data))  # keeps the mode
 
 
 def _new_session_cookie(
@@ -108,11 +104,15 @@ def _new_session_cookie(
     pairing keeps the phone's device id (and Flux's name for it), a QR
     pairing made for someone keeps their key: core/identities.py."""
     session_id = secrets.token_urlsafe(32)
-    sessions = load_sessions()
-    sessions.append(
-        {"id": session_id, "device": device, "name": name, "person": person}
-    )
-    _write_json_0600(_SESSIONS_PATH, sessions)
+    # A phone may open the pairing link several times at once (_handle_pair):
+    # unlocked, one request read the file another was writing as empty, and
+    # every paired phone was forgotten.
+    with statefile.locked(_SESSIONS_PATH):
+        sessions = load_sessions()
+        sessions.append(
+            {"id": session_id, "device": device, "name": name, "person": person}
+        )
+        _write_json_0600(_SESSIONS_PATH, sessions)
     cookie = http.cookies.SimpleCookie()
     cookie[_SESSION_COOKIE] = session_id
     cookie[_SESSION_COOKIE]["path"] = "/"
@@ -220,7 +220,8 @@ def revoke_all_sessions() -> None:
     """Called from cli/settings.py's `revoke-phones` command — kicks
     every currently-paired phone out at once (each one's cookie stops
     matching anything in this file on its next request)."""
-    _write_json_0600(_SESSIONS_PATH, [])
+    with statefile.locked(_SESSIONS_PATH):
+        _write_json_0600(_SESSIONS_PATH, [])
 
 
 def paired_count() -> int:

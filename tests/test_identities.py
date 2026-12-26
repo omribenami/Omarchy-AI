@@ -1,6 +1,7 @@
 import json
 import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -48,6 +49,25 @@ class IdentitiesTests(unittest.TestCase):
         identities.remove("person-b")
         self.assertEqual([p["key"] for p in identities.people()], ["person-a"])
         self.assertEqual(os.stat(identities.PATH).st_mode & 0o777, 0o600)
+
+    def test_pairing_requests_at_once_forget_no_phone(self):
+        paired = [{"id": f"old-{n}", "device": None, "name": None, "person": None} for n in range(5)]
+        for _ in range(10):
+            server._write_json_0600(self.sessions, paired)
+            start = threading.Barrier(3)
+
+            def pair():
+                start.wait(5)
+                server._new_session_cookie()
+
+            threads = [threading.Thread(target=pair) for _ in range(3)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(5)
+            self.assertEqual(len(server.load_sessions()), 8)
+            self.assertEqual([s["id"] for s in server.load_sessions()[:5]], [s["id"] for s in paired])
+        self.assertEqual(os.stat(self.sessions).st_mode & 0o777, 0o600)
 
     def test_one_owner(self):
         identities.add("person-a")
