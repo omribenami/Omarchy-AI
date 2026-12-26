@@ -26,7 +26,8 @@ has been idle IDLE_MINUTES and keeps the keyword index current itself; vectors
 for new chunks are made by a separate process at nice 10 (python -m
 omarchy_ai.core.conversation_index --embed), stopped as soon as a voice
 conversation opens and gone (with its ~0.5 GB) when done. Nothing seen is
-embedded again (vectors are kept by text digest and model).
+embedded again (vectors are kept by text digest and model). A deleted chat is not
+found from that moment on, and the next pass removes its text.
 Without the local model a search is keywords only.
 """
 
@@ -102,6 +103,24 @@ def _connect() -> sqlite3.Connection:
         "CREATE TABLE IF NOT EXISTS conv_state (conv TEXT PRIMARY KEY, updated REAL)"
     )
     return conn
+
+
+def _forget_deleted(conn: sqlite3.Connection, kept: set[str]) -> None:
+    """Remove what the index holds of chats the user deleted."""
+    indexed = {r[0] for r in conn.execute("SELECT conv FROM conv_state")}
+    gone = [(cid,) for cid in indexed - kept]
+    if not gone:
+        return
+    with conn:
+        conn.executemany(
+            "DELETE FROM conv_fts WHERE id IN (SELECT id FROM conv_chunks WHERE conv = ?)",
+            gone,
+        )
+        conn.executemany("DELETE FROM conv_chunks WHERE conv = ?", gone)
+        conn.executemany("DELETE FROM conv_state WHERE conv = ?", gone)
+        conn.execute(
+            "DELETE FROM conv_vectors WHERE digest NOT IN (SELECT digest FROM conv_chunks)"
+        )
 
 
 def _digest(text: str) -> str:
@@ -220,6 +239,7 @@ def index_pending(
     with _lock:
         conn = _connect()
         try:
+            _forget_deleted(conn, {path.stem for path in folder.glob("*.json")})
             seen = dict(conn.execute("SELECT conv, updated FROM conv_state").fetchall())
             for path in sorted(folder.glob("*.json")):
                 try:
@@ -362,10 +382,13 @@ def search(query: str, limit: int = LIMIT) -> list[dict[str, Any]]:
         finally:
             conn.close()
     out, convs = [], set()
+    folder = _conversations_dir()
     for chunk_id in ranked:
         row = rows.get(chunk_id)
         if row is None or row[1] in convs:
             continue
+        if not (folder / f"{row[1]}.json").exists():
+            continue  # deleted since the last pass
         convs.add(row[1])
         out.append(
             dict(

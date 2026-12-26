@@ -84,6 +84,35 @@ class ConversationIndexTests(unittest.TestCase):
         self.assertEqual(ci.search("איפה המפתח הרזרבי")[0]["conv"], "c1")
         self.assertEqual(ci.search("which Coldplay songs did I play")[0]["conv"], "c2")
 
+    def test_a_deleted_conversation_is_not_found_and_leaves_the_index(self):
+        for cid, thing in (("c1", "garage"), ("c2", "garden")):
+            self.write(
+                conv(
+                    cid,
+                    [
+                        ("user", f"Remember where I put the spare {thing} key please"),
+                        ("assistant", f"The spare {thing} key is in the blue drawer"),
+                    ],
+                )
+            )
+        ci.index_pending(embed=False, idle_minutes=0)
+        self.assertEqual(ci.search("spare garage key")[0]["conv"], "c1")
+        (self.tmp / "conversations" / "c1.json").unlink()
+        self.assertEqual([h["conv"] for h in ci.search("spare garage key")], ["c2"])
+        ci.index_pending(embed=False, idle_minutes=0)
+        conn = ci._connect()
+        self.addCleanup(conn.close)
+        for table in ("conv_chunks", "conv_state"):
+            self.assertEqual(
+                conn.execute(f"SELECT DISTINCT conv FROM {table}").fetchall(), [("c2",)]
+            )
+        self.assertEqual(
+            conn.execute(
+                "SELECT id FROM conv_fts WHERE body LIKE '%garage%'"
+            ).fetchall(),
+            [],
+        )
+
     def test_only_changed_and_idle_conversations_are_indexed_again(self):
         self.write(
             conv(
