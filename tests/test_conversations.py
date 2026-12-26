@@ -292,6 +292,14 @@ class ConversationTests(unittest.TestCase):
             self.assertTrue(conversations.delete(cid))
             self.assertFalse(path.exists())
 
+    def test_an_attachment_with_a_long_name_outside_ascii_is_kept(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(conversations, "ATTACHMENTS_DIR", Path(tmp) / "files"):
+            cid = conversations.create("phone-text")
+            meta = conversations.store_attachment(cid, "א" * 170 + ".pdf", "application/pdf", b"document")
+            path, found = conversations.attachment(cid, meta["id"])
+            self.assertEqual(path.read_bytes(), b"document")
+            self.assertRegex(found["name"], r"^א{100,}\.pdf$")
+
     def test_desktop_sessions_close_together_share_a_conversation(self):
         first = conversations.desktop()
         conversations.add_line(first, "user", "hi")
@@ -345,6 +353,22 @@ class TitleTests(unittest.TestCase):
                 client.return_value.complete_json.return_value = {"title": '"Flooring quote reply to Chris."'}
                 conversations._title(cid)
             self.assertEqual(conversations.get(cid, lambda _: None)["title"], "Flooring quote reply to Chris")
+
+    def test_a_title_made_too_late_does_not_bring_a_deleted_chat_back(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(conversations, "DIR", Path(tmp)), \
+                patch.object(conversations, "ATTACHMENTS_DIR", Path(tmp) / "files"), \
+                patch.object(conversations, "_cache", {}), patch.object(conversations, "_dirty", {}):
+            cid = conversations.create("phone-text")
+
+            def deleted_meanwhile(*_args, **_kwargs):
+                conversations.delete(cid)
+                return {"title": "Flooring quote"}
+
+            with patch("omarchy_ai.voice.omarchy.GatewayClient") as client, \
+                    patch("omarchy_ai.config.load_config"):
+                client.return_value.complete_json.side_effect = deleted_meanwhile
+                conversations._title(cid)
+            self.assertFalse(conversations.exists(cid))
 
 
 if __name__ == "__main__":

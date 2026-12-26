@@ -47,6 +47,7 @@ TITLE_AFTER = (2, 12, 40)  # (re)name at these line counts
 _SAVE_EVERY = 1.0
 MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
 MAX_ATTACHMENTS_PER_TURN = 6
+MAX_NAME_BYTES = 230
 
 # The conversation of the call whose tool is running (asyncio.to_thread copies it).
 CURRENT: contextvars.ContextVar[str] = contextvars.ContextVar("omarchy_conversation", default="")
@@ -273,8 +274,13 @@ def add_note(cid: str, text: str) -> None:
 
 
 def _safe_name(name: str) -> str:
-    name = Path(str(name or "file").replace("\0", "")).name.strip()
-    return name[:180] or "file"
+    name = Path(str(name or "file").replace("\0", "")).name.strip()[:180]
+    # The disk's limit is 255 bytes with the id before the name, and a letter
+    # outside ASCII takes two or more: cut the stem, keep the file type.
+    kind = Path(name).suffix
+    kind = kind if len(kind.encode()) <= 20 else ""
+    stem = name.removesuffix(kind).encode()[:MAX_NAME_BYTES - len(kind.encode())].decode(errors="ignore")
+    return stem + kind or "file"
 
 
 def store_attachment(cid: str, name: str, mime: str, body: bytes, *, role: str | None = None,
@@ -853,5 +859,7 @@ def _title(cid: str) -> None:
         return
     if title:
         with _lock:
+            if _load(cid) is not conv:
+                return  # deleted while the title was made: saving would bring it back
             conv["title"] = title
             _save(conv, force=True)
