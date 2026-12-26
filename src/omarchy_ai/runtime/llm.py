@@ -117,6 +117,12 @@ _UNAVAILABLE = re.compile(
     re.I | re.S,
 )
 
+# 2026-12-25: a reasoning model refused `temperature` (HTTP 400) although the
+# catalog says it takes one, failed its exam for it, and on the ladder would
+# have been dropped as retired: _UNAVAILABLE matches that message too.
+_NO_TEMPERATURE = re.compile(r"HTTP 400\b.*\btemperature\b", re.I | re.S)
+_refuses_temperature: set[str] = set()
+
 
 class WorkerModel:
     """complete(system, user) -> dict. `transport(payload, timeout) -> raw
@@ -336,12 +342,15 @@ class WorkerModel:
                 "response_format": {"type": "json_object"},
                 "messages": messages,
             }
-            if self._temperature_ok(model):
+            if model not in _refuses_temperature and self._temperature_ok(model):
                 payload["temperature"] = 0
             try:
                 raw = transport(payload, remaining)
             except Exception as exc:  # noqa: BLE001
                 last_error = str(exc)
+                if "temperature" in payload and _NO_TEMPERATURE.search(last_error):
+                    _refuses_temperature.add(model)
+                    continue  # at once, without it; happens once per model
                 if not self._pinned and not swapped and _UNAVAILABLE.search(last_error):
                     # Retired or renamed under us: drop it and use the next step now.
                     from . import models

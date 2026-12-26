@@ -150,6 +150,54 @@ class ModelsTests(unittest.TestCase):
         models.qualify(catalog, worker_for=lambda m: taken.append(m) or worker(GOOD), now=NOW + 60)
         self.assertEqual(taken, ["s/small"] * models.EXAM_RUNS, "re-taken, and a pass must repeat")
 
+    def test_running_out_of_credits_fails_no_model_and_keeps_the_ladder(self):
+        catalog = [model("s/small", 2e-8), model("m/mid", 2e-7)]
+        models.qualify(catalog, worker_for=lambda m: worker(GOOD), now=NOW)
+        asked = []
+
+        def broke(mid):
+            def take(system, user):
+                asked.append(mid)
+                raise llm.WorkerModelError("api: Gateway request failed (HTTP 402): a positive credit balance is needed")
+            return take
+        newer = [model("n/new", 1e-8), model("n/new-2", 1.5e-8), *catalog]
+        state = models.qualify(newer, worker_for=broke, now=NOW + 60)
+        self.assertEqual(asked, ["n/new"], "the next model would be refused too")
+        self.assertNotIn("n/new", state["exams"])
+        self.assertEqual(models.ladder(), ["s/small", "m/mid"])
+        with patch.object(models, "fetch_catalog", return_value=newer, side_effect=None) as fetch, \
+                patch.object(models, "qualify") as qualify:
+            state["ladder"] = []
+            models._save(state)
+            models.ensure_fresh(background=False, now=NOW + 120)
+            fetch.assert_not_called()  # not on every heartbeat
+            models.ensure_fresh(background=False, now=NOW + 61 + models.RETRY_AFTER)
+            qualify.assert_called_once()
+
+    def test_a_model_whose_provider_is_down_is_examined_later(self):
+        catalog = [model("s/small", 2e-8), model("m/mid", 2e-7)]
+        models.qualify(catalog, worker_for=lambda m: worker(GOOD), now=NOW)
+
+        def worker_for(mid):
+            def down(system, user):
+                raise llm.WorkerModelError("api: Gateway request failed (HTTP 503): overloaded")
+            return worker(GOOD) if mid == "m/mid" else down
+        later = NOW + models.EXAM_VALID + 60
+        state = models.qualify([model("n/new", 1e-8, released=later), *catalog], worker_for=worker_for, now=later)
+        self.assertEqual(state["ladder"], ["s/small", "m/mid"], "a qualified model keeps its step")
+        self.assertNotIn("n/new", state["exams"])
+
+    def test_a_kept_result_that_was_the_accounts_failure_is_taken_again(self):
+        catalog = [model("s/small", 2e-8)]
+        models._save({"exams": {"s/small": {
+            "passed": False, "at": NOW, "version": models.EXAM_VERSION, "runs": 1,
+            "failures": ["plan: error: api: Gateway request failed (HTTP 402): credits [answer: {}]"]}}})
+        self.assertEqual(models.qualify(catalog, worker_for=lambda m: worker(GOOD), now=NOW + 60)["ladder"], ["s/small"])
+
+    def test_batch_only_models_are_not_candidates(self):
+        catalog = [model("a/one-batch", 1e-8), model("a/one", 2e-8)]
+        self.assertEqual([m["id"] for m in models.candidates(catalog, NOW)], ["a/one"])
+
     def test_exam_uses_the_real_worker_prompts(self):
         from omarchy_ai.runtime.executors.system_agent import SYSTEM_PROMPT
         from omarchy_ai.runtime.runtime import PLAN_PROMPT
@@ -204,6 +252,22 @@ class WorkerModelAutoTests(unittest.TestCase):
         self.assertEqual(WorkerModel(transport=transport).complete("s", "u"), {"ok": True})
         self.assertEqual(sent, ["s/small", "m/mid"])
         self.assertEqual(models.ladder(), ["m/mid"])
+
+    def test_a_model_that_refuses_a_temperature_is_asked_without_one(self):
+        self.addCleanup(llm._refuses_temperature.clear)
+        sent = []
+
+        def transport(payload, timeout):
+            sent.append((payload["model"], "temperature" in payload))
+            if "temperature" in payload:
+                raise RuntimeError("Gateway request failed (HTTP 400): temperature is controlled by reasoning_effort "
+                                   "for this model; omit it or use 1.0.")
+            return {"choices": [{"message": {"content": '{"ok": true}'}}]}
+        wm = WorkerModel(transport=transport)
+        self.assertEqual(wm.complete("s", "u", retries=0), {"ok": True})
+        wm.complete("s", "u", retries=0)
+        self.assertEqual(sent, [("s/small", True), ("s/small", False), ("s/small", False)])
+        self.assertEqual(models.ladder(), ["s/small", "m/mid"], "not dropped as retired")
 
     def test_a_pinned_model_is_used_as_is(self):
         sent = []

@@ -40,6 +40,7 @@ import urllib.request
 from pathlib import Path
 
 from ..config import STATE_DIR
+from ..core import retry
 
 log = logging.getLogger(__name__)
 
@@ -49,6 +50,7 @@ CATALOG_TTL = 24 * 3600
 REQUALIFY_EVERY = 7 * 24 * 3600
 EXAM_VALID = 30 * 24 * 3600
 DEMOTION = 30 * 24 * 3600
+RETRY_AFTER = 1800            # after a pass the account or the network cut short
 MAX_EXAMS_PER_PASS = 30       # bounds the cost of one qualification pass
 MAX_MODEL_AGE = 2 * 365 * 24 * 3600
 MIN_CONTEXT = 128_000
@@ -102,6 +104,8 @@ def candidates(catalog: list[dict], now: float | None = None) -> list[dict]:
         except (TypeError, ValueError):
             priced = False
         released = m.get("released") or m.get("created") or 0
+        if m["id"].endswith("-batch"):
+            continue  # batch jobs only: a chat request gets "model not found"
         if (m.get("type") == "language" and priced
                 and {"tool-use", "structured-output"} <= set(m.get("tags") or [])
                 and "response_format" in (m.get("supported_parameters") or [])
@@ -268,8 +272,43 @@ def exam() -> list[tuple]:
     ]
 
 
+class NotExamined(Exception):
+    """The exam could not be taken; it says nothing about the model.
+    `everyone`: the next model would meet the same (credits, key, network)."""
+
+    def __init__(self, reason: str, everyone: bool):
+        super().__init__(reason)
+        self.everyone = everyone
+
+
+_ACCOUNT = re.compile(r"HTTP 40[12]\b|payment required|insufficient[_ ]funds|credit balance|out of credits|"
+                      r"no credits|unauthori[sz]ed", re.I)
+
+
+def _not_examined(text: str) -> NotExamined | None:
+    """2026-12-19: a request refused for want of credits (HTTP 402) was kept
+    as the model's own failed exam for 30 days. A timeout does count: a
+    worker that slow is no use."""
+    if _ACCOUNT.search(text):
+        return NotExamined(text, everyone=True)
+    kind = retry.classify_text(text).kind
+    if kind in (retry.NOT_SENT, retry.TRANSPORT):
+        return NotExamined(text, everyone=True)
+    if kind in (retry.RATE_LIMITED, retry.SERVER) or re.search(r"HTTP 403\b", text):
+        return NotExamined(text, everyone=False)
+    return None
+
+
+def _usable(result: dict | None, now: float) -> bool:
+    """A kept exam result that still says something about the model."""
+    return bool(result) and now - result.get("at", 0) <= EXAM_VALID and result.get("version") == EXAM_VERSION \
+        and not any(": error: " in f and _not_examined(f.split(": error: ", 1)[1])
+                    for f in result.get("failures", []))
+
+
 def examine(model_id: str, worker=None) -> dict:
-    """Run the exam on one model. `worker(system, user) -> dict` is injectable."""
+    """Run the exam on one model. `worker(system, user) -> dict` is injectable.
+    Raises NotExamined when the service, not the model, failed."""
     import copy
     from .executors.system_agent import normalize_step
     if worker is None:
@@ -288,6 +327,8 @@ def examine(model_id: str, worker=None) -> dict:
                 answer = normalize_step(answer) if follow_up else (answer if isinstance(answer, dict) else {})
                 problem = check(answer)
             except Exception as exc:  # noqa: BLE001 -- an unusable model is a failed exam
+                if (unknown := _not_examined(str(exc))) is not None:
+                    raise unknown from exc
                 answer, problem = {}, f"error: {str(exc)[:160]}"
             took = time.monotonic() - started
             slowest = max(slowest, took)
@@ -323,6 +364,7 @@ def qualify(catalog: list[dict] | None = None, *, worker_for=None, now: float | 
     demoted = {k: v for k, v in state.get("demoted", {}).items() if now - v < DEMOTION}
     broken = set(state.get("unavailable", []))
     ladder, floor, spent = [], 0.0, 0
+    cut_short = ""
     for m in candidates(catalog, now):
         if len(ladder) >= LADDER_SIZE:
             break
@@ -330,27 +372,51 @@ def qualify(catalog: list[dict] | None = None, *, worker_for=None, now: float | 
         if mid in demoted or mid in broken or price < floor:
             continue
         result = exams.get(mid)
-        stale = not result or now - result.get("at", 0) > EXAM_VALID or result.get("version") != EXAM_VERSION
-        if stale:
+        if not _usable(result, now):
             result = None
+        skip = False
         while result is None or (result["passed"] and result.get("runs", 1) < EXAM_RUNS):
             if spent >= MAX_EXAMS_PER_PASS:
                 break
             spent += 1
-            again = examine(mid, worker_for(mid) if worker_for else None)
+            try:
+                again = examine(mid, worker_for(mid) if worker_for else None)
+            except NotExamined as exc:
+                log.warning("worker model exam: %s not examined: %s", mid, str(exc)[:200])
+                skip, cut_short = True, str(exc) if exc.everyone else ""
+                break
             if result is not None:  # a repeat: both runs must pass
                 again.update(runs=result.get("runs", 1) + 1, slowest=max(again["slowest"], result["slowest"]))
             result = exams[mid] = again
             log.info("worker model exam: %s %s (run %d) %s", mid, "passed" if result["passed"] else "failed",
                      result.get("runs", 1), "; ".join(result["failures"]))
+        if cut_short:
+            break
+        if skip:
+            # Its provider is down now: a qualified model keeps its step.
+            if mid in state.get("ladder", []):
+                ladder.append(mid)
+                floor = price * PRICE_STEP
+            continue
         if result is None or result.get("runs", 1) < EXAM_RUNS and result["passed"]:
             break  # out of exam budget; the next pass continues from here
         if result["passed"]:
             ladder.append(mid)
             floor = price * PRICE_STEP
     ids = sorted(m["id"] for m in catalog)
+    if cut_short:
+        # Nothing was learned about the remaining models: keep the last good
+        # ladder and what was examined, and go on later.
+        with _lock:
+            state = _load()
+            state.update(exams=exams, demoted=demoted, retry_at=now + RETRY_AFTER)
+            _save(state)
+        log.warning("worker model qualification cut short; ladder stays %s: %s",
+                    " -> ".join(state.get("ladder", [])) or "(none qualified)", cut_short[:200])
+        return state
     with _lock:
         state = _load()
+        state.pop("retry_at", None)
         state.update(exams=exams, demoted=demoted, ladder=ladder, qualified_at=now, catalog_checked_at=now,
                      catalog_ids_hash=hash_ids(ids),
                      prices={m["id"]: cost(m) for m in catalog if m["id"] in ladder},
@@ -371,6 +437,8 @@ def ensure_fresh(*, background: bool = True, now: float | None = None) -> None:
     with _lock:
         state = _load()
     if state.get("ladder") and now - state.get("catalog_checked_at", 0) < CATALOG_TTL:
+        return
+    if now < state.get("retry_at", 0):
         return
 
     def work():
