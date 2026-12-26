@@ -229,6 +229,25 @@ class ControlTests(WorkerCase):
                 "cancelled",
             )
 
+    def test_a_cancel_before_the_tool_is_known_to_the_runner_stops_it(self):
+        tool = Tool(block=True)
+        pool = self.workers(tool)
+        run, reached, go_on = self.runner.run, threading.Event(), threading.Event()
+
+        def slow_start(*args, **kwargs):
+            reached.set()
+            go_on.wait(5)
+            return run(*args, **kwargs)
+
+        with patch.object(self.runner, "run", slow_start):
+            worker = pool.start("browser", "find the kettle")
+            self.assertTrue(reached.wait(5))
+            self.assertTrue(pool.cancel(worker.id)["ok"])
+            go_on.set()
+            self.assertTrue(pool.join(worker.id, 5))
+        self.assertEqual(tool.calls, [])
+        self.assertEqual(worker.status, workers.CANCELLED)
+
     def test_service_refuses_beyond_the_bound(self):
         pool = self.workers(Tool(block=True), limit=1)
         with patch.object(service, "_workers", pool):

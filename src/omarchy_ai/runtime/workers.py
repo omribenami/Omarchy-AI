@@ -51,7 +51,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import quote_plus
 
-from ..core import outbox, statefile
+from ..core import cancel, outbox, statefile
 from ..execution import provenance
 
 log = logging.getLogger(__name__)
@@ -364,7 +364,7 @@ class Workers:
                 return
         try:
             result = None
-            ran = False
+            began = threading.Event()
             while True:
                 with self._lock:
                     if worker.status == CANCELLED:
@@ -373,8 +373,7 @@ class Workers:
                     worker.status, worker.updated = RUNNING, time.time()
                     self._save()
                 self._progress(worker, "redirected" if revision else "started")
-                result = self._call(worker, resume=ran)
-                ran = True
+                result = self._call(worker, revision, began)
                 with self._lock:
                     if worker.status == CANCELLED:
                         return
@@ -400,8 +399,19 @@ class Workers:
         finally:
             lock.release()
 
-    def _call(self, worker: Worker, *, resume: bool):
+    def _call(self, worker: Worker, revision: int, began: threading.Event):
+        """One run of its tool; `began` is set once the tool really starts
+        (a later run continues on its page)."""
         from ..core import approvals, conversations, effects
+
+        def unless_stopped(execute, name: str, args: dict):
+            # The runner knows this call by now, so a cancel or redirect from
+            # here on stops it. One that came before found nothing to stop:
+            # the tool ran to its end and kept the browser.
+            if worker.status == CANCELLED or worker.revision != revision:
+                raise cancel.Cancelled("stopped before it began")
+            began.set()
+            return execute(name, args)
 
         conversations.CURRENT.set(worker.conversation)
         origin = worker.origin or f"worker:{worker.id}"
@@ -413,8 +423,9 @@ class Workers:
         ):
             return self.runner.run(
                 TOOL[worker.kind],
-                _args(worker, resume),
+                _args(worker, began.is_set()),
                 execute=self.execute,
+                wrap=unless_stopped,
                 owner=self._handles.get(worker.id),
                 tag=worker.id,
             )
