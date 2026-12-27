@@ -52,6 +52,7 @@ import logging
 import os
 import secrets
 import socket
+import sys
 import time
 import wave
 from concurrent.futures import ThreadPoolExecutor
@@ -1095,6 +1096,12 @@ class Satellite:
                              self.config.satellite_host, woke[0], heard, level, floor)
                     consecutive = fresh()
                     continue
+                if _user_on_phone():
+                    # One word, one answer. Live 2026-12-26 15:50: the phone and this speaker both
+                    # woke, and each worked on the same request in a conversation of its own.
+                    log.info("wake word left to the phone on %s: %s (%s)", self.config.satellite_host, woke[0], heard)
+                    consecutive = fresh()
+                    continue
                 log.info("wake word detected: %s on %s (%s, microphone=satellite)", woke[0], woke[1], heard)
                 self._wake_level = level
                 self._capture("wake", self._capture_ring)
@@ -1350,6 +1357,22 @@ class Satellite:
         while True:
             await adapter._audio.get()
 
+    async def _phone_watch(self, adapter, woke: float) -> None:
+        """The phone woke on the same word a moment later: returns, which ends
+        this conversation, once both microphones hear speech at the same time.
+        A phone in use in another room leaves this one alone."""
+        together = 0
+        while time.monotonic() - woke < PHONE_WATCH_SECONDS:
+            await asyncio.sleep(0.1)
+            now = time.monotonic()
+            here = now >= self._spoke_until and any(
+                now - at < 0.3 and rms >= adapter._voice_rms for at, rms, _ in list(adapter._mic_levels)[-15:])
+            together = together + 1 if here and _phone_hears_speech() else 0
+            if together >= 3:
+                log.info("satellite: the user is talking to the phone; leaving it to answer")
+                return
+        await adapter._hangup.wait()
+
     async def _silence_watch(self, adapter, started: float) -> None:
         """Nobody at the speaker any more: back to the wake word. A desktop
         call stays open until told to stop; a microphone in a room must not."""
@@ -1454,6 +1477,8 @@ class Satellite:
                                    adapter._stuck_turn_recovery(session), adapter._task_status(session),
                                    adapter._speaker_watch(session), self._drain_audio(adapter), self._speech_watch(),
                                    self._silence_watch(adapter, time.monotonic()), adapter._hangup.wait()]
+                        if not proactive:
+                            workers.append(self._phone_watch(adapter, woke))
                         if self.config.jev_fast_path:
                             workers.append(adapter._fast_path())
                         if self.config.early_actions:
@@ -1535,6 +1560,22 @@ class Satellite:
         return conversations.desktop("satellite", host)
 
 
+def _phone_calls():
+    """phone/gemini.py if a call ever used it: importing it here would hold up the wake word."""
+    return sys.modules.get("omarchy_ai.phone.gemini")
+
+
+def _user_on_phone() -> bool:
+    phone = _phone_calls()
+    return phone is not None and phone.user_on_phone()
+
+
+def _phone_hears_speech() -> bool:
+    phone = _phone_calls()
+    return phone is not None and phone.speech_on_phone()
+
+
+PHONE_WATCH_SECONDS = 20.0  # after the wake word: a call that woke on it is up and talked to by then
 MAX_TALK_LEVELS = 200_000  # frames of one conversation kept for its level summary
 
 

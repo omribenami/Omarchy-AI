@@ -347,6 +347,14 @@ def _runtime_context(config: Config) -> str:
         )
     if "forge" in lists:
         parts.append(
+            "FINDING A 3D MODEL: one forge operation search with a short English name of the thing. It looks "
+            "in the user's library, then the model sites, then the web. Never ask permission to look online. "
+            "Results: tell the closest ones and go on with those; never design while there are results, unless "
+            "the user says none fits. Nothing found at all: call operation design at once and say so. A request "
+            "for a model "
+            "is never a product to buy. Several results at once: operation show with their ids in model_ids."
+        )
+        parts.append(
             "HY300Pro review: show starts in Playground. Stay there until asked to proceed. "
             "Zoom works at every stage via forge operation viewer, target projector, cmd zoom, "
             "args {factor:1.15} for a little closer. Rotate with cmd rotate and args {yaw:30}. "

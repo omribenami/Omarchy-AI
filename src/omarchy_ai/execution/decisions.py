@@ -248,6 +248,16 @@ def _send(action: dict, by: str = "tap") -> tuple[bool, str]:
     return False, message
 
 
+_outputs: dict[str, tuple[str, str]] = {}  # approved action -> (provenance, what its tool answered)
+
+
+def take_output(aid: str) -> tuple[str, str]:
+    """What the tool of an approved action answered, once: (provenance, text).
+    The card only says done. Live 2026-12-26 17:59: a browser search approved
+    by voice came back to her as "done ✓", so she made its results up."""
+    return _outputs.pop(aid, ("", ""))
+
+
 def _run_tool(action: dict, by: str = "tap") -> tuple[bool, str]:
     """A tool call the user approved on its card (ask_tap, or a prepared
     Composio action), once, under the action's origin (core/effects.py), with the
@@ -265,6 +275,9 @@ def _run_tool(action: dict, by: str = "tap") -> tuple[bool, str]:
         if cid:
             conversations.add_card(cid, pending_actions.uncertain_card(current))
         return False, str(current.get("message") or "")
+    for old in list(_outputs)[:-7]:
+        _outputs.pop(old, None)
+    _outputs[aid] = (provenance.of(tool, arguments), str(result.message or ""))
     message = (f"{action['title']}: done ✓" if result.ok else
                f"{action['title']} failed: {provenance.clip(result.message, 200)}")
     pending_actions.finish(aid, "done" if result.ok else "failed", message)

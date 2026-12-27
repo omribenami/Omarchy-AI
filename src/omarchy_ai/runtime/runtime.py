@@ -779,7 +779,12 @@ class TaskRuntime(PlanningMixin, DirectingMixin, CertifyMixin, RecoveryMixin):
         if task is None:
             return {"ok": False, "message": "no such task"}
         if task.status in TERMINAL:
-            return {"ok": False, "message": f"task {task.id} already {task.status}"}
+            return {
+                "ok": False,
+                "message": f"task {task.id} already {task.status}: it had ended before this, so nothing was "
+                "cancelled, and whatever it made is still there. Tell the user that; removing what it made is "
+                "a separate action.",
+            }
         event = self._cancel.get(task.id)
         if event:
             event.set()

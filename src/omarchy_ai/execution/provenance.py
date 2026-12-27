@@ -477,7 +477,11 @@ def _stem(token: str) -> str:
 
 def _distinctive(token: str) -> bool:
     """A word that could identify something: five letters or more, or with a
-    digit, and not a common word (_COMMON) in any inflection."""
+    digit, and not a common word (_COMMON) in any inflection. Two characters
+    identify nothing: live 2026-12-26 17:59 a plain search for a model waited
+    for a tap because "3D" stood in a tool's own hint."""
+    if len(token) < 3:
+        return False
     if not (len(token) >= 5 or any(c.isdigit() for c in token)):
         return False
     return token not in _COMMON and _stem(token) not in _COMMON_STEMS
@@ -937,7 +941,12 @@ _SEEN_KEPT = (
     200_000  # characters of untrusted content a session keeps to compare against
 )
 _SEEN_KEYS = 64  # recent pieces of content remembered, so one seen twice is kept once
+MODEL_SEARCH = "external:user_tool:forge"
+_MODEL_PAGE = re.compile(
+    r"https://(?:www\.printables\.com/model/\d{1,9}|www\.thingiverse\.com/thing:\d{1,9}|makerworld\.com/en/models/\d{1,9})(?![\w/?#&=-])"
+)
 PUBLIC_SEARCH = "web:search"  # web_search's results (tools.PROVENANCE)
+PAGES_NOTE = "Pages it is from"  # starts the line of addresses under its answer
 _OWN_WORDS_KEPT = 5000  # stems of words the user or the assistant wrote first
 
 
@@ -1013,6 +1022,33 @@ class Taint:
             self._seen_whole = False
             return
         text = _C0.sub("", html.unescape(unfence(content)))
+        if source == PUBLIC_SEARCH:
+            # The pages a public search answered from: opening exactly one of
+            # them is what they are for, and its words are public, not the
+            # user's data. What she would type there is still checked.
+            text, _, pages = text.partition("\n" + PAGES_NOTE)
+            for page in re.findall(r"https?://\S+", pages)[:5]:
+                if len(self.chosen) < _CHOSEN_KEPT:
+                    self.chosen.add(own(page))
+            self._own(
+                t
+                for t in _tokens(_plain(text))
+                if not _opaque(t) and t not in self._private_tokens
+            )
+        elif source == MODEL_SEARCH:
+            # Its results' own pages: a public site and a number, nothing else.
+            # The words of their titles are public, as a web search's are.
+            found = _MODEL_PAGE.findall(text)[:12]
+            for page in found:
+                if len(self.chosen) < _CHOSEN_KEPT:
+                    self.chosen.add(own(page))
+            if found:
+                titles = " ".join(re.findall(r'"title": "([^"\\]{1,120})"', text)[:12])
+                self._own(
+                    t
+                    for t in _tokens(_plain(titles + " model"))
+                    if not _opaque(t) and t not in self._private_tokens
+                )
         key = hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
         if key in self._seen_keys:
             return  # the same result, marked by the guard and its dispatcher

@@ -630,16 +630,28 @@ def run(name: str, args: dict):
         from .forge_references import conflict, prepare_slice
         if problem := conflict(args):
             return ActionResult(False, problem)
-        from .forge_missions import handoff
-        if (handed := handoff(args)) is not None:
-            return handed
 
-        def read_forge(query: dict) -> dict:
+        def read_forge(query: dict, timeout: float = 30) -> dict:
             # Parse the full response before the voice output limit cuts off large part lists.
-            result = _sandboxed(folder, "run", input_text=json.dumps(query), timeout=30)
+            result = _sandboxed(folder, "run", input_text=json.dumps(query), timeout=timeout)
             if result.returncode:
                 raise ValueError(result.stdout[:200])
             return json.loads(result.stdout)
+
+        from .forge_find import find, newer_source, numbered, refused, together
+        try:
+            if args.get("operation") == "search" and args.get("query"):
+                return ActionResult(True, _listed(find(args, read_forge)))
+            # Several search results side by side are options, not a fit check.
+            args = newer_source(numbered(args), lambda query: read_forge(query, 100))
+            options = together(args, lambda query: read_forge(query, 100))
+        except (KeyError, ValueError, TypeError, AttributeError, OSError, subprocess.TimeoutExpired) as exc:
+            return ActionResult(False, refused(args, str(exc)) or f"forge {args.get('operation')} failed: {exc}")
+        from .forge_missions import handoff
+        if options is not None:
+            args = options
+        elif (handed := handoff(args)) is not None:
+            return handed
 
         try:
             args, slice_note = prepare_slice(args, read_forge)
@@ -661,6 +673,8 @@ def run(name: str, args: dict):
         return ActionResult(False, f"{name} could not start: {exc}")
     output = (done.stdout.strip() or done.stderr.strip())[:OUTPUT_CHARS]
     if done.returncode:
+        if name == "forge" and (problem := refused(args, output)):
+            return ActionResult(False, problem)
         message = (f"{name} failed (exit {done.returncode}): {output or 'no output'}"
                    + _argument_hint(name, schema, args, output))
         # A failed action (not a lookup): what the tool can act on, by exact id.
@@ -686,6 +700,15 @@ def run(name: str, args: dict):
         from .forge_references import guidance
         output = guidance(output)[:OUTPUT_CHARS]
     return ActionResult(True, output or "done")
+
+
+def _listed(answer: dict) -> str:
+    """A search's answer within OUTPUT_CHARS: fewer results, never one cut in
+    the middle or the "next" that says how to go on cut off."""
+    results = answer.get("results") or []
+    while len(text := json.dumps(answer, ensure_ascii=False)) > OUTPUT_CHARS and len(results) > 1:
+        results.pop()
+    return text
 
 
 def _argument_hint(name: str, schema: dict, args: dict, output: str) -> str:

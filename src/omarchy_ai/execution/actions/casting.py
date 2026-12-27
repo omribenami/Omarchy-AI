@@ -271,7 +271,39 @@ def _start_casting(tv_addr: str) -> ActionResult:
     ):
         registry.mark_connected(host)
         tv_overlay.hide_tracking()
-        return ActionResult(True, f"already casting to {tv_addr}")
+        # Mirroring goes on behind another screen on the TV. Live 2026-12-26 21:34:
+        # "already casting" while the projector showed a 3D model, and she said the
+        # browser was up there.
+        front = _in_front(tv_addr)
+        if front and _RECEIVER not in front:
+            # Without signaling_host: the running stream is kept, not connected again.
+            _run(
+                [
+                    "adb",
+                    "-s",
+                    tv_addr,
+                    "shell",
+                    "am",
+                    "start",
+                    "-n",
+                    _RECEIVER,
+                    "--activity-clear-top",
+                ],
+                timeout=12,
+            )
+            time.sleep(1.5)
+            front = _in_front(tv_addr)
+            if _RECEIVER not in front:
+                log.error("cast to %s is not in front: %s", host, front)
+                return ActionResult(
+                    False,
+                    f"the computer's screen is sent to {tv_addr}, but the TV still shows something else: {front[:160]}",
+                )
+            return ActionResult(
+                True, f"the computer's screen is in front on {tv_addr} again"
+            )
+        shown = "" if front else "; what the TV shows now could not be checked"
+        return ActionResult(True, f"already casting to {tv_addr}{shown}")
 
     def failed(message):
         registry.mark_failed(host)
@@ -402,17 +434,28 @@ def _start_casting(tv_addr: str) -> ActionResult:
     return ActionResult(True, f"casting connected to the TV at {tv_addr}{note}")
 
 
-def _leave_receiver(tv_addr: str) -> None:
-    """Back to what the TV showed before the cast, if the receiver is still in front."""
-    shell = ["adb", "-s", tv_addr, "shell"]
+_RECEIVER = "ai.omarchy.receiver/.MainActivity"
+
+
+def _in_front(tv_addr: str) -> str:
+    """The TV's line about the screen in front, or "" when it cannot be read."""
     r = _run(
         [
-            *shell,
+            "adb",
+            "-s",
+            tv_addr,
+            "shell",
             "dumpsys activity activities | grep -m1 -E 'mResumedActivity|topResumedActivity'",
         ],
         timeout=8,
     )
-    if r.ok and "ai.omarchy.receiver/.MainActivity" in r.message:
+    return r.message.strip() if r.ok and "ActivityRecord" in r.message else ""
+
+
+def _leave_receiver(tv_addr: str) -> None:
+    """Back to what the TV showed before the cast, if the receiver is still in front."""
+    shell = ["adb", "-s", tv_addr, "shell"]
+    if _RECEIVER in _in_front(tv_addr):
         _run([*shell, "input", "keyevent", "BACK"], timeout=8)
 
 

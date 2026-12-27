@@ -88,7 +88,9 @@ def show_browser(args: dict) -> ActionResult:
             return ActionResult(False, "the assistant browser has no open page")
         browser_control._front(tab)
         browser_control.tidy_blank_tabs()
-        return ActionResult(True, f"assistant browser is on the user's screen; {browser_control._state(tab)}")
+        return ActionResult(True, "the assistant browser is in front on this computer's own monitor only, "
+                                  "not on a projector, TV, tablet or phone (start_casting mirrors this screen to a "
+                                  f"TV or projector); {browser_control._state(tab)}")
     except Exception as exc:  # noqa: BLE001
         return ActionResult(False, f"could not show the assistant browser: {exc}")
 

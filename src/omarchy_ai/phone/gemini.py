@@ -52,8 +52,8 @@ SHARE_FILE_DECLARATION = {
 }
 SHOW_ON_SCREEN_DECLARATION = {
     'name': 'show_on_screen',
-    'description': ('Show pictures or a web page on the screen of this phone call, in front of the voice view, '
-                    'while you keep talking. Use it whenever seeing helps the user decide or understand: search '
+    'description': ('Show pictures or a web page on the phone: in a call, in front of the voice view while you keep '
+                    'talking; in a typed chat, in the chat itself. This is how you send a picture. Use it whenever seeing helps the user decide or understand: search '
                     'results with pictures, a photo, a camera snapshot, a diagram, a 3D model viewer page. '
                     'Pictures appear numbered 1..N in the order given, so the user can answer "number 2". '
                     'Each image is a web address (https://...) or the absolute path of a picture file on this '
@@ -77,6 +77,46 @@ _calls: list = []
 _calls_lock = threading.Lock()
 # Calls that can show something on the phone's call screen: (their loop, emit).
 _screens: list = []
+# The same calls with a saved conversation: (its id, adapter).
+_chats: list = []
+# Said once in a typed phone chat, after voice/text_chat.py TEXT_NOTE.
+PHONE_CHAT_NOTE = (
+    " Everything they ask you to send goes into this chat: pictures and pages with show_on_screen, files (an exported "
+    "STL too) with share_file, links as the full https:// address from a tool result. A site's name is not a link: "
+    "without the address, look it up first. Never say something is on a screen unless a tool result says which one."
+)
+JUST_OPENED_SECONDS = 6.0  # both devices woke on one word: the call is up within 1-4 s
+SAME_SPEECH_SECONDS = 2.0
+
+
+class Ear:
+    """What the microphone of the voice call in progress hears, for a speaker
+    that heard the same words (voice/satellite.py)."""
+
+    def __init__(self):
+        self.opened = self.loud = float('-inf')
+
+    def hears(self) -> bool:
+        """The user is talking to the phone: its call has just opened, or
+        speech is arriving on its microphone now."""
+        now = time.monotonic()
+        return now - self.opened < JUST_OPENED_SECONDS or now - self.loud < SAME_SPEECH_SECONDS
+
+
+_ears: list = []
+
+
+def speech_on_phone() -> bool:
+    """Speech is arriving on a call's microphone right now."""
+    now = time.monotonic()
+    with _calls_lock:
+        return any(now - ear.loud < 0.3 for ear in _ears)
+
+
+def user_on_phone() -> bool:
+    with _calls_lock:
+        ears = list(_ears)
+    return any(ear.hears() for ear in ears)
 
 
 def display(events: list) -> int:
@@ -92,7 +132,22 @@ def display(events: list) -> int:
             sent += 1
         except RuntimeError:  # its loop already closed
             pass
+    with _calls_lock:
+        # Only the chat whose own request is running: a speaker's search is not this chat's.
+        chats = [cid for cid, adapter in _chats if adapter._running_blocking or adapter._running_background]
+    for cid in chats:
+        _keep_in_background(cid, events)
     return sent
+
+
+def _keep_in_background(cid: str, events: list, pictures: list | None = None) -> None:
+    def keep():
+        from . import chat_media
+        try:
+            chat_media.keep(cid, events, pictures)
+        except Exception:  # noqa: BLE001 -- the call goes on without them
+            log.warning('Display not kept in the chat %s', cid, exc_info=True)
+    threading.Thread(target=keep, daemon=True, name='chat-media').start()
 
 
 def _end_previous_calls(timeout: float = 3.0) -> None:
@@ -348,9 +403,18 @@ async def _serve(config, sdp, answer, cancelled, conversation='', identity=None)
             except (KeyError, OSError, ValueError) as exc:
                 return ActionResult(False, f"Could not attach file: {exc}")
         adapter.extra_tools['share_file'] = share_file
+    # Text mode sends no sound: its chat is typed from the first message on.
+    typed = conversations.source(conversation) == 'phone-text' if conversation else False
+    ear = Ear()
+    chat = (conversation, adapter)
     call = (asyncio.get_running_loop(), adapter, threading.Event())
     with _calls_lock:
         _calls.append(call)
+        if conversation:
+            _chats.append(chat)
+        _ears.append(ear)
+        if not typed:
+            ear.opened = time.monotonic()
     priority.call_started()
 
     def emit(event):
@@ -374,11 +438,31 @@ async def _serve(config, sdp, answer, cancelled, conversation='', identity=None)
 
     def show_on_screen(args):
         from ..execution.actions import ActionResult
+        from . import chat_media
         from . import display as phone_display
+        args, dropped = dict(args or {}), 0
         try:
-            events = phone_display.events(dict(args or {}))
+            events = phone_display.events(args)
+            pictures = chat_media.load(events)
+            if None in pictures:
+                dropped = pictures.count(None)
+                raw = args['images'] if isinstance(args['images'], list) else [args['images']]
+                args['images'] = [item for item, picture in zip(raw, pictures) if picture is not None]
+                pictures = [picture for picture in pictures if picture is not None]
+                if not pictures and not args.get('url'):
+                    return ActionResult(False, 'Nothing shown: there is no picture at any of those addresses. Take '
+                                               'picture addresses from a tool result, never from memory.')
+                events = phone_display.events(args)
         except phone_display.DisplayError as exc:
             return ActionResult(False, f"Nothing shown: {exc}")
+        lost = f' {dropped} other address(es) had no picture and were left out.' if dropped else ''
+        if typed:
+            if events[0]['type'] == 'omarchy.display.close':
+                return ActionResult(True, 'Nothing to take off: this is a typed chat.')
+            kept = chat_media.keep(conversation, events, pictures) if conversation else 0
+            if not kept:
+                return ActionResult(False, 'Nothing was added to the chat.' + lost)
+            return ActionResult(True, f'{kept} item(s) are in the chat now, numbered in the order given.{lost}')
         if channel is None or channel.readyState != 'open':
             return ActionResult(False, "Nothing shown: this call has no screen link (the phone app is too old or still connecting).")
         for event in events:
@@ -387,7 +471,10 @@ async def _serve(config, sdp, answer, cancelled, conversation='', identity=None)
             return ActionResult(True, 'Taken off the phone screen.')
         count = len(events[0].get('images') or [])
         what = f'{count} picture(s), numbered 1-{count}' if count else 'the page'
-        return ActionResult(True, f'Showing {what} on the phone screen, in front of the call. The user can see it now.')
+        if conversation:
+            _keep_in_background(conversation, events, pictures)
+        return ActionResult(True, f'Showing {what} on the phone screen, in front of the call. The user can see it now.'
+                                  + lost)
     adapter.extra_tools['show_on_screen'] = show_on_screen
 
     @peer.on('track')
@@ -421,7 +508,7 @@ async def _serve(config, sdp, answer, cancelled, conversation='', identity=None)
     track = None
 
     async def send_audio(session):
-        nonlocal track
+        nonlocal track, typed
         if track is None:  # kept across a model fallback: the call itself stays up
             track = await incoming.get()
         resampler = av.AudioResampler(format='s16', layout='mono', rate=16000)
@@ -458,6 +545,9 @@ async def _serve(config, sdp, answer, cancelled, conversation='', identity=None)
                     samples = np.frombuffer(pcm, dtype='<i2').astype(np.float32)
                     rms = float(np.sqrt(np.mean(samples * samples))) if samples.size else 0.0
                     now = time.monotonic()
+                    if rms >= PHONE_SPLICE_ABORT_RMS:
+                        ear.loud = now
+                        typed = False  # a voice call, even in a chat that began typed
                     adapter._mic_levels.append((now, rms, int(np.max(np.abs(samples))) if samples.size else 0))
                     for part in adapter._gate(pcm, rms, now):
                         await session.send_realtime_input(audio=types.Blob(data=part, mime_type='audio/pcm;rate=16000'))
@@ -465,6 +555,7 @@ async def _serve(config, sdp, answer, cancelled, conversation='', identity=None)
             adapter._hangup.set()
 
     async def send_text(session):
+        nonlocal typed
         told = False
         while True:
             kind, text, attachment_ids = await messages.get()
@@ -477,13 +568,14 @@ async def _serve(config, sdp, answer, cancelled, conversation='', identity=None)
                 # One of the user's own extensions took it (voice/extensions.py).
                 emit({'type': 'response.event', 'event': {'type': 'response.completed'}})
                 continue
+            typed = True
             if not told:
                 # Only Text mode types, and it plays no audio: tell her once
                 # so replies are written to be read (turn_complete=False adds
                 # context without a reply of its own; probed 2026-09-26).
                 from ..voice.text_chat import TEXT_NOTE
                 await session.send_client_content(
-                    turns={'role': 'user', 'parts': [{'text': '[Context, not a request]' + TEXT_NOTE}]},
+                    turns={'role': 'user', 'parts': [{'text': '[Context, not a request]' + TEXT_NOTE + PHONE_CHAT_NOTE}]},
                     turn_complete=False)
                 told = True
             attachment_meta, parts = await _attachment_parts(
@@ -637,6 +729,10 @@ async def _serve(config, sdp, answer, cancelled, conversation='', identity=None)
                     _calls.remove(call)
                 if screen in _screens:
                     _screens.remove(screen)
+                if chat in _chats:
+                    _chats.remove(chat)
+                if ear in _ears:
+                    _ears.remove(ear)
             call[2].set()
 
 

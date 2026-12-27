@@ -748,6 +748,28 @@ def _forge_display_args(args: dict, request: str) -> dict | None:
         return {"operation": "playground"}
     if args.get("operation") not in ("show", "playground"):
         return args
+    listed = list(dict.fromkeys(re.findall(r"\bm_[a-z0-9]+\b|\b\d{4,}\b", request)))
+    if not listed:
+        from .forge_find import named
+
+        found = named(request)
+        listed = [str(r["id"]) for r in found]
+        if (
+            len(found) == 1
+            and args.get("operation") == "show"
+            and found[0].get("source")
+        ):
+            drop = ("model_id", "model_ids", "query", "result")
+            args = {k: v for k, v in args.items() if k not in drop}
+            return {**args, "source": found[0]["source"], "id": listed[0]}
+    if len(listed) > 1 and not (args.get("scene") or args.get("gcode_id")):
+        # The ids she wrote herself, search results included (forge_find.together).
+        # Live 2026-12-26 17:13: three were asked for; the filler swapped in one
+        # unrelated library model, and that is what the projector showed.
+        args = {
+            k: v for k, v in args.items() if k not in ("model_id", "query", "result")
+        }
+        return {**args, "model_ids": listed}
     words = request.strip().casefold()
     if re.match(
         r"^(?:please )?(?:clear|empty) (?:the )?(?:playground |assembly )?scene and (?:show|keep) only\b",

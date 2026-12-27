@@ -23,6 +23,17 @@ Rules for every release:
 
 ### Highlights
 
+- Ask me for a 3D model and I look in your own library, then online, and if
+  nothing fits I start designing it, without asking you at each step. I can
+  also show several search results side by side.
+- In a typed chat on the phone, pictures now arrive in the chat itself, and
+  links are full addresses you can tap. Pictures I show during a call stay in
+  that conversation too.
+- When your phone and a speaker both hear you call me, only the phone
+  answers.
+- Looking something up online no longer waits for your approval because of a
+  word like "3D", and when you approve something by voice I get its actual
+  result.
 - MyApi has shut down, so everything that used it is gone: its bar icon,
   its tools, and the email and calendar triggers. Your connected services
   go through Composio. Tokens your own tools need now live in a local vault

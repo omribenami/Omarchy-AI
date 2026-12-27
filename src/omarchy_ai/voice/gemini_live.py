@@ -1018,6 +1018,8 @@ class GeminiLiveSession:
     # Jev's bar for "these words approve that card".
     VOICE_APPROVE_P = 0.9
 
+    APPROVED_OUTPUT_CHARS = 4000
+
     async def _voice_approve(self, text: str) -> bool:
         """The owner, recognized (their voice, or their own phone), says yes
         to a card waiting in this conversation: it runs as if tapped
@@ -1088,12 +1090,25 @@ class GeminiLiveSession:
             ok,
             message[:160],
         )
+        source, output = decisions.take_output(action["id"])
+        result = ""
+        if ok and output:
+            output = provenance.clip(output, self.APPROVED_OUTPUT_CHARS)
+            if provenance.untrusted(source):
+                self._input_guard.taint.mark(source, output)
+                output = (
+                    output
+                    if provenance.fenced(output)
+                    else provenance.fence(output, source)
+                )
+            result = f"\nWhat it returned (answer only from this):\n{output}\n"
         self._announcements.put_nowait(
             {
                 "notice": (
                     f"[Automatic notice, not from the user] The user approved {action.get('title')!r} by voice and it "
-                    f"{'ran' if ok else 'did not run'}: {provenance.unfence(message)[:300]} Tell them the outcome in one "
-                    "sentence, in their language, and carry on with what it was for. Do not call it again."
+                    f"{'ran' if ok else 'did not run'}: {provenance.unfence(message)[:300]}{result} Tell them the "
+                    "outcome in one sentence, in their language, and carry on with what it was for. Do not call it "
+                    "again."
                 )
             }
         )
