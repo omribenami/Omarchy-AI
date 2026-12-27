@@ -635,6 +635,8 @@ class GeminiLiveSession:
         # Session-scoped capabilities (for example phone-chat file sharing).
         # They are declared only by that session and never enter the global action catalog.
         self.extra_tools: dict[str, Callable[[dict], ActionResult]] = {}
+        # Looks at a call before it runs; an answer means it does not (phone/app_call.py).
+        self.before_tool: Callable[[str, dict], ActionResult | None] | None = None
         if self._voices is not None:
             self.extra_tools["remember_voice"] = self._remember_voice
         self._echo = EchoCancellation()
@@ -3240,6 +3242,8 @@ class GeminiLiveSession:
         owner recognized by their voice (the user, 2026-11-14: "unlocking the
         screen should work without my fingerprint when she recognizes my
         voice"). run_action itself refuses it: an unknown voice cannot unlock."""
+        if self.before_tool and (refused := self.before_tool(name, args)):
+            return refused
         if name == "unlock_screen" and (
             self.from_paired_phone or self.identity().recognized_owner
         ):

@@ -16,6 +16,7 @@ CHANNELS = {
     "satellite": ("the voice speaker", False),
     "phone-voice": ("the phone app, by voice", False),
     "phone-text": ("the phone app, typing", False),
+    "app-voice": ("an app they are inside of (a headset workshop), by voice, about what that app shows", False),
     "desktop-voice": ("this computer's microphone", True),
     "desktop-text": ("this computer's chat window, typing", True),
     "system": ("no one: a scheduled or background job", False),

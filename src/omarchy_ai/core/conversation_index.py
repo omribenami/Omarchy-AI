@@ -58,8 +58,10 @@ BATCH = 8
 DEPTH = 50  # candidates per ranking before fusion
 LIMIT = 3
 SKIP_SOURCES = frozenset({"inbound", "system", "test-satellite"})
-OWNER_SOURCES = frozenset({"phone-voice", "phone-text"})  # the owner's own phone
-VOICE_SOURCES = frozenset({"phone-voice", "satellite", "desktop-voice"})
+OWNER_SOURCES = frozenset(
+    {"phone-voice", "phone-text", "app-voice"}
+)  # the owner's own phone or headset
+VOICE_SOURCES = frozenset({"phone-voice", "app-voice", "satellite", "desktop-voice"})
 
 _WORD = re.compile(r"\w{2,}")
 # Hebrew words that say nothing about which conversation a question wants

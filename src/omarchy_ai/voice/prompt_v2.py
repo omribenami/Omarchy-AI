@@ -233,7 +233,7 @@ def normalize_surface(surface: str | None) -> str:
     value = (surface or "voice").strip().lower().replace("_", "-")
     if value in {"chat", "text", "desktop-text"}:
         return "chat"
-    if value in {"phone", "phone-voice", "phone-text"}:
+    if value in {"phone", "phone-voice", "phone-text", "app-voice"}:
         return "phone"
     return "voice"
 

@@ -389,16 +389,17 @@ SHARE_FILE_TOOL = {
 
 
 def _relay_offer(
-    config: Config, offer_sdp: str, conversation: str = "", identity=None
+    config: Config, offer_sdp: str, conversation: str = "", identity=None, app=None
 ) -> str:
     """POSTs the browser's SDP offer to OpenAI (server-side, real key) and
     returns the answer SDP — same request shape as the desktop LiveSession,
     built from the same build_session_config so the two can't drift.
-    `identity`: who the phone belongs to (identity_for_cookie)."""
+    `identity`: who the phone belongs to (identity_for_cookie).
+    `app`: the app the call comes from (app_call.py), with Gemini only."""
     if config.provider == "gemini":
         from .gemini import relay_offer
 
-        return relay_offer(config, offer_sdp, conversation, identity)
+        return relay_offer(config, offer_sdp, conversation, identity, app)
     from ..voice.prompt_version import prompt_surface
 
     with prompt_surface("phone"):
@@ -1401,11 +1402,20 @@ class _Handler(BaseHTTPRequestHandler):
         except (json.JSONDecodeError, KeyError):
             self._send_json(400, {"error": 'expected {"sdp": "..."}'})
             return
+        from . import app_call
+
+        try:
+            app = app_call.parse(data.get("app"))
+        except ValueError as exc:
+            self._send_json(400, {"error": str(exc)})
+            return
         try:
             # The call's conversation: the one the phone reopened, or a new one.
             from ..core import conversations
 
             source = "phone-text" if data.get("mode") == "text" else "phone-voice"
+            if app is not None:
+                source = app_call.CHANNEL
             conversation = conversations.continue_or_create(
                 data.get("conversation_id"), source
             )
@@ -1419,6 +1429,7 @@ class _Handler(BaseHTTPRequestHandler):
                 offer_sdp,
                 conversation,
                 identity_for_cookie(self.headers.get("Cookie", "")),
+                app,
             )
         except urllib.error.HTTPError as e:
             detail = e.read().decode(errors="replace")

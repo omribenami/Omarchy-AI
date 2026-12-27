@@ -1645,6 +1645,7 @@ EFFECT_CLASSES = {
     "remember_voice": REVERSIBLE,
     "share_file": IRREVERSIBLE,
     "show_on_screen": REVERSIBLE,
+    "in_app_action": REVERSIBLE,
 }
 
 
@@ -1767,6 +1768,8 @@ PROVENANCE = {
     "remember_voice": _SYS,
     "share_file": _SYS,
     "show_on_screen": _SYS,
+    # its answers hold titles from the app's library, some written by strangers
+    "in_app_action": "external:app",
 }
 
 
@@ -1853,6 +1856,7 @@ USER_TOOL_DEADLINE = (
     900.0  # a user tool waits up to 600 s for its install approval, then runs 120 s
 )
 DEADLINES = {
+    "in_app_action": 60.0,  # above phone/app_call.py SECONDS
     # one or two hyprctl/wtype/wpctl/tmux calls (10 s each at most)
     **dict.fromkeys(
         (
@@ -1998,6 +2002,7 @@ DEADLINES = {
 # anything not clearly independent of the screen is on it.
 DESKTOP, ASSISTANT, CAMERA = "desktop", "assistant", "camera"
 RESOURCES = {
+    "in_app_action": "app",  # the app a call comes from (phone/app_call.py)
     **dict.fromkeys(
         (
             "desktop_task",
@@ -2149,6 +2154,7 @@ def deadline(name: str) -> float:
 # a tool not named here is quick.
 QUICK_SECONDS = 1.0
 EXPECTED = {
+    "in_app_action": 2.0,
     "desktop_task": 25.0,
     "browser_task": 40.0,
     "web_search": 2.0,

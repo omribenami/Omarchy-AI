@@ -61,7 +61,8 @@ def ends_session(name: str, args: dict) -> bool:
 # then handed off; the model took the handoff for a failure and sent
 # use_tool -> volume_down, and the volume went down twice.
 REPEAT_SECONDS = 10.0
-_NO_REPEAT_CHECK = frozenset({"type_text", "press_key", "submit_sudo_password"})
+# "next", "undo" and the like in an app are meant each time (phone/app_call.py).
+_NO_REPEAT_CHECK = frozenset({"type_text", "press_key", "submit_sudo_password", "in_app_action"})
 _ASKS_REPEAT = re.compile(
     r"\b(twice|thrice|times|once more|two|three|four|five|six|seven|eight|nine|ten|couple|few|several)\b"
     r"|\d|פעמיים|פעמים|שוב ושוב|שתי|שני|שלוש|ארבע|חמש",
